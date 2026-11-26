@@ -65,6 +65,18 @@ docs/      medições e decisões
   ./scripts/reset-v4l2loopback.sh   # usa pkexec
   ```
 
+- **Trocar a resolução derruba o ffplay/Cheese/Chrome**: o formato do
+  `/dev/video10` fica preso ao primeiro leitor. Feche **todos** os apps que
+  usam a câmera antes de trocar o modo (confira com `fuser -v /dev/video10`).
+  Depois reabra com o `scripts/view.sh`, que lê o modo publicado pelo daemon:
+
+  ```bash
+  ./scripts/view.sh
+  ```
+
+  Se ainda falhar, reinicie o daemon e, em último caso, recarregue o módulo
+  com `./scripts/reset-v4l2loopback.sh`.
+
 - **Imagem girada**: monte o celular na horizontal. A rotação automática no
   host ainda não está implementada (M2).
 - **Cheese não lista a Camify**: feche e reabra o Cheese com o daemon já

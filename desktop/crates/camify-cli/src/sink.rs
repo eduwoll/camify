@@ -5,7 +5,8 @@
 //! decodificado com `write(2)`. Em `--dry-run`, nada é aberto e os frames são
 //! descartados.
 
-use std::fs::{File, OpenOptions};
+use std::cell::Cell;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::raw::{c_int, c_ulong, c_void};
@@ -20,6 +21,10 @@ const V4L2_COLORSPACE_SRGB: u32 = 8;
 const V4L2_PIX_FMT_NV12: u32 = 0x3231_564E;
 /// `VIDIOC_S_FMT` em x86_64 (`_IOWR('V', 5, struct v4l2_format)`).
 const VIDIOC_S_FMT: c_ulong = 0xC0D0_5605;
+/// `VIDIOC_G_FMT` em x86_64 (`_IOWR('V', 4, struct v4l2_format)`).
+const VIDIOC_G_FMT: c_ulong = 0xC0D0_5604;
+/// `V4L2_BUF_TYPE_VIDEO_CAPTURE` (lado leitor).
+const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 /// Tamanho de `struct v4l2_format` no kernel Linux (x86_64).
 const V4L2_FORMAT_SIZE: usize = 208;
 
@@ -94,54 +99,21 @@ impl Sink {
             .open(path)
             .map_err(|e| open_error(path, &e))?;
 
-        let sizeimage_u64 = width as u64 * height as u64 * 3 / 2;
-        let sizeimage = u32::try_from(sizeimage_u64)
-            .map_err(|_| format!("resolução grande demais para v4l2: {width}x{height}"))?;
-
-        let pix = V4l2PixFormat {
-            width,
-            height,
-            pixelformat: V4L2_PIX_FMT_NV12,
-            field: V4L2_FIELD_NONE,
-            bytesperline: width,
-            sizeimage,
-            colorspace: V4L2_COLORSPACE_SRGB,
-            ..Default::default()
-        };
-
-        let mut format = V4l2Format {
-            type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            _pad: 0,
-            union_bytes: [0u8; V4L2_FORMAT_SIZE - 8],
-        };
-
-        // Copia os campos da pix_format para o início da união.
-        let pix_bytes = unsafe {
-            std::slice::from_raw_parts(
-                &pix as *const V4l2PixFormat as *const u8,
-                std::mem::size_of::<V4l2PixFormat>(),
-            )
-        };
-        format.union_bytes[..pix_bytes.len()].copy_from_slice(pix_bytes);
-
         let fd = file.as_raw_fd();
-        // SAFETY: `format` aponta para uma struct de 208 bytes com o layout
-        // esperado por VIDIOC_S_FMT; o fd é válido enquanto `file` vive.
-        let result = unsafe {
-            ioctl(
-                fd,
-                VIDIOC_S_FMT,
-                &mut format as *mut V4l2Format as *mut c_void,
-            )
-        };
-
-        if result < 0 {
-            let err = io::Error::last_os_error();
+        // SAFETY: fd é válido enquanto `file` vive; set_format monta a struct
+        // de 208 bytes com o layout esperado por VIDIOC_S_FMT.
+        if let Err(err) = set_format(fd, width, height) {
             return Err(sfmt_error(path, &err));
         }
 
+        write_mode_file(width, height);
         println!("[sink] {path} configurado: {width}x{height} NV12");
-        Ok(Self::V4l2(V4l2Sink { file }))
+        Ok(Self::V4l2(V4l2Sink {
+            file,
+            width,
+            height,
+            frames: Cell::new(0),
+        }))
     }
 
     /// Escreve um frame NV12 completo.
@@ -156,12 +128,105 @@ impl Sink {
 /// Handle do dispositivo v4l2loopback já configurado.
 pub struct V4l2Sink {
     file: File,
+    width: u32,
+    height: u32,
+    frames: Cell<u64>,
 }
 
 impl V4l2Sink {
     fn write_frame(&self, frame: &[u8]) -> io::Result<()> {
+        // Leitores podem configurar outro tamanho no loopback. Reafirmamos o
+        // formato do produtor periodicamente para não entregar frames
+        // incompatíveis com o que o próximo leitor espera.
+        let n = self.frames.get() + 1;
+        self.frames.set(n);
+        if n % 60 == 0 {
+            self.ensure_format();
+        }
         write_all(self.file.as_raw_fd(), frame)
     }
+
+    fn ensure_format(&self) {
+        let Some((w, h)) = capture_size(self.file.as_raw_fd()) else {
+            return;
+        };
+        if w == self.width && h == self.height {
+            return;
+        }
+        eprintln!(
+            "[sink] /dev/video10 estava em {w}x{h}; reafirmando {}x{}",
+            self.width, self.height
+        );
+        if let Err(err) = set_format(self.file.as_raw_fd(), self.width, self.height) {
+            eprintln!("[sink] falha ao reafirmar o formato: {err}");
+        }
+    }
+}
+
+/// Lê o tamanho atual do lado de captura (o que os leitores veem).
+fn capture_size(fd: c_int) -> Option<(u32, u32)> {
+    let mut format = V4l2Format {
+        type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        _pad: 0,
+        union_bytes: [0u8; V4L2_FORMAT_SIZE - 8],
+    };
+    let rc = unsafe {
+        ioctl(
+            fd,
+            VIDIOC_G_FMT,
+            &mut format as *mut V4l2Format as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let width = u32::from_ne_bytes(format.union_bytes[0..4].try_into().ok()?);
+    let height = u32::from_ne_bytes(format.union_bytes[4..8].try_into().ok()?);
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some((width, height))
+    }
+}
+
+/// Reaplica o formato NV12 no lado de saída (produtor).
+fn set_format(fd: c_int, width: u32, height: u32) -> io::Result<()> {
+    let sizeimage = width as u64 * height as u64 * 3 / 2;
+    let sizeimage = u32::try_from(sizeimage)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "resolução grande demais"))?;
+    let pix = V4l2PixFormat {
+        width,
+        height,
+        pixelformat: V4L2_PIX_FMT_NV12,
+        field: V4L2_FIELD_NONE,
+        bytesperline: width,
+        sizeimage,
+        colorspace: V4L2_COLORSPACE_SRGB,
+        ..Default::default()
+    };
+    let mut format = V4l2Format {
+        type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+        _pad: 0,
+        union_bytes: [0u8; V4L2_FORMAT_SIZE - 8],
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            &pix as *const V4l2PixFormat as *const u8,
+            std::mem::size_of::<V4l2PixFormat>(),
+        )
+    };
+    format.union_bytes[..bytes.len()].copy_from_slice(bytes);
+    let rc = unsafe {
+        ioctl(
+            fd,
+            VIDIOC_S_FMT,
+            &mut format as *mut V4l2Format as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `write(2)` em loop, tratando escritas parciais e EINTR.
@@ -187,6 +252,13 @@ fn write_all(fd: c_int, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Publica o modo atual para o `scripts/view.sh` (evita pedir o tamanho errado).
+fn write_mode_file(width: u32, height: u32) {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let path = format!("{dir}/camify.mode");
+    let _ = fs::write(path, format!("{width}x{height}\n"));
+}
+
 fn open_error(path: &str, err: &io::Error) -> String {
     format!(
         "não foi possível abrir {path}: {err} (errno {}).\n  \
@@ -201,7 +273,10 @@ fn open_error(path: &str, err: &io::Error) -> String {
 fn sfmt_error(path: &str, err: &io::Error) -> String {
     format!(
         "VIDIOC_S_FMT falhou em {path}: {err} (errno {}).\n  \
-         O dispositivo pode não ser um v4l2loopback ou já estar em uso.\n  \
+         O dispositivo pode não ser um v4l2loopback, estar em uso, ou um
+         visualizador (ffplay/Cheese/Chrome) ainda estar aberto com o formato
+         antigo. Feche-o e tente de novo; se persistir, rode
+         scripts/reset-v4l2loopback.sh.\n  \
          Carregue/recrie o dispositivo com:\n    \
          ./scripts/v4l2loopback.sh\n  \
          ou, manualmente:\n    \
