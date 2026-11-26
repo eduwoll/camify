@@ -283,6 +283,11 @@ class CameraStreamer(
             when {
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     try {
+                        Log.d(
+                            "Camify",
+                            "encoder=${codec.name} outLatency=" +
+                                codec.outputFormat.getInteger("latency", -1)
+                        )
                         val csd = extractCsd(codec.outputFormat)
                         if (csd != null) {
                             sender.sendCodecConfig(csd)
@@ -475,7 +480,7 @@ class CameraStreamer(
         val cameraHandler = handler ?: Handler(Looper.getMainLooper())
 
         try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             builder.addTarget(surface)
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)

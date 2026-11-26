@@ -42,6 +42,17 @@ Observações:
 - O host descarta P-frames até o primeiro keyframe com CSD, permitindo conectar
   no meio de um GOP sem travar o decoder.
 
+## Tuning testado (sem ganho)
+
+| Tentativa | Resultado |
+|---|---|
+| `KEY_LATENCY=0` | ignorado (output format reporta -1) |
+| Exposição manual 10 ms + ISO 800 | latência idêntica; imagem mais escura |
+| `TEMPLATE_RECORD` em vez de `TEMPLATE_PREVIEW` | sem mudança |
+
+Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
+Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
+
 ## Pendente
 
 - Sink `v4l2loopback` (aguardando carregar o módulo com `sudo`).

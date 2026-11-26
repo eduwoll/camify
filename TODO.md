@@ -41,10 +41,10 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 
 ### Validação
 - [ ] Carregar `v4l2loopback` (`video_nr=10 exclusive_caps=1`)
-- [ ] Pipeline completo: app → adb → camifyd → `/dev/video10`
+- [ ] Pipeline completo: app → adb → camifyd → `/dev/video10` — bloqueado: módulo não carregado
 - [ ] Abrir `/dev/video10` em OBS/Chrome/ffmpeg e validar imagem
-- [ ] Medir latência p50/p95 e throughput
-- [ ] Registrar resultados em `docs/benchmarks.md`
+- [x] Medir latência p50/p95 e throughput (dry-run: 30 fps, 0 quedas, p50 ~55 ms)
+- [x] Registrar resultados em `docs/benchmarks.md`
 
 ## M2 — Adaptação ao ambiente e UI
 
