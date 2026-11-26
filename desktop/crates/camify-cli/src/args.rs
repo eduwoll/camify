@@ -24,12 +24,15 @@ OPÇÕES:
     --device <SERIAL>  Serial do aparelho para `adb -s <SERIAL>`
     --dry-run          Processa e descarta os frames (não abre o v4l2)
     --launch           Inicia o app Camify no celular com autostart
+    --mode <ID>        Reinicia o app num modo específico (ex.:
+                       640x480@30:raw ou 1920x1080@30:h264)
     -h, --help         Mostra esta ajuda
 
 EXEMPLOS:
     camifyd
     camifyd --v4l2 /dev/video10 --device R58M123ABC
     camifyd --launch --dry-run
+    camifyd --mode 640x480@30:raw --dry-run
 
 O módulo v4l2loopback não é carregado automaticamente. Se o dispositivo
 não existir, rode:
@@ -43,6 +46,7 @@ pub struct Args {
     pub v4l2: String,
     pub dry_run: bool,
     pub launch: bool,
+    pub mode: Option<String>,
     pub device: Option<String>,
 }
 
@@ -60,6 +64,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         v4l2: DEFAULT_V4L2.to_string(),
         dry_run: false,
         launch: false,
+        mode: None,
         device: None,
     };
 
@@ -70,6 +75,16 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "--dry-run" => args.dry_run = true,
             "--launch" => args.launch = true,
+            "--mode" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--mode exige um identificador (ex.: 640x480@30:raw)".to_string())?;
+                if value.trim().is_empty() {
+                    return Err("--mode não pode ser vazio".to_string());
+                }
+                args.mode = Some(value.clone());
+            }
             "--port" => {
                 i += 1;
                 let value = raw

@@ -10,29 +10,45 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
+import android.util.Log
+import java.util.concurrent.Executors
 
 /**
  * Foreground service tipo "camera": mantém a captura e o socket ativos.
+ * Aceita troca de modo em runtime sem reiniciar o processo.
  */
 class StreamService : Service() {
     companion object {
         const val ACTION_START = "com.camify.app.action.START"
         const val ACTION_STOP = "com.camify.app.action.STOP"
+        const val ACTION_SET_MODE = "com.camify.app.action.SET_MODE"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
 
         private const val CHANNEL_ID = "camify"
         private const val NOTIFICATION_ID = 1
+
+        /** Espera o Camera2 concluir o close antes de reabrir o device. */
+        private const val MODE_SWITCH_SETTLE_MS = 300L
     }
 
     private var sender: FrameSender? = null
     private var source: VideoSource? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private var cameraId: String = "0"
     private var stopping = false
+
+    /** Serializa start/stop/troca de modo numa única thread de controle. */
+    private val transitionLock = Any()
+    private val control = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "camify-control").apply { isDaemon = true }
+    }
+
+    @Volatile private var destroyed = false
+
+    /** Identifica o stream atual; erros de um stream antigo são ignorados. */
+    private var generation = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,73 +58,152 @@ class StreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopEverything()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> submit { stopEverything() }
+
+            ACTION_SET_MODE -> {
+                val modeId = intent.getStringExtra(EXTRA_MODE)
+                submit { setMode(modeId) }
+            }
+
+            else -> submit { startStreaming(intent) }
         }
-        startStreaming(intent)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
-        stopEverything()
+        destroyed = true
+        // Espera uma transição em andamento e garante a limpeza.
+        synchronized(transitionLock) {
+            releaseStream()
+            Status.running = false
+            Status.modeId = ""
+        }
+        control.shutdownNow()
         super.onDestroy()
     }
 
+    private fun submit(block: () -> Unit) {
+        try {
+            control.execute {
+                if (destroyed) return@execute
+                synchronized(transitionLock) {
+                    if (destroyed) return@execute
+                    block()
+                }
+            }
+        } catch (_: Exception) {
+            // Serviço já sendo encerrado.
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Início / troca de modo
+    // ------------------------------------------------------------------
+
     private fun startStreaming(intent: Intent?) {
+        if (sender != null) return
+        startStreaming(
+            requestedCamera = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: cameraId,
+            requestedMode = intent?.getStringExtra(EXTRA_MODE)
+        )
+    }
+
+    private fun startStreaming(requestedCamera: String, requestedMode: String?) {
         if (sender != null) return
         stopping = false
 
         // Precisa entrar em foreground rapidamente. Se o sistema recusar
         // (por exemplo, permissão de câmera revogada), encerra sem crash.
-        try {
-            startForegroundCompat("Iniciando câmera…")
-        } catch (t: Throwable) {
-            Status.lastError =
-                "Falha ao iniciar serviço: ${t.message ?: t.javaClass.simpleName}"
-            stopSelf()
-            return
-        }
+        if (!enterForeground("Iniciando câmera…")) return
+        if (!checkCameraPermission()) return
 
-        if (checkSelfPermission(Manifest.permission.CAMERA) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            fail("Permissão de câmera não concedida")
-            return
-        }
-
-        val cameraId = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: "0"
-        val requestedMode = intent?.getStringExtra(EXTRA_MODE)
-
-        val cameras = try {
-            Capabilities.enumerate(this)
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        val camera = cameras.firstOrNull { it.id == cameraId } ?: cameras.firstOrNull()
-        if (camera == null) {
+        val camera = resolveCamera(requestedCamera) ?: run {
             fail("Nenhuma câmera disponível")
             return
         }
-        val mode = resolveMode(camera, requestedMode)
-        if (mode == null) {
+        val mode = resolveMode(camera, requestedMode) ?: run {
             fail("Nenhum modo compatível com ${camera.label}")
             return
         }
 
         Status.reset()
+        launchStream(camera, mode)
+        updateNotification()
+    }
+
+    /**
+     * Troca o modo com o serviço já rodando: derruba source + sender atuais
+     * (fecha o ServerSocket, o host reconecta) e sobe o novo par.
+     */
+    private fun setMode(requested: String?) {
+        if (requested.isNullOrBlank()) return
+
+        if (sender == null) {
+            // Serviço parado: apenas inicia já no modo pedido.
+            Log.d("Camify", "set_mode (parado) -> $requested")
+            startStreaming(requestedCamera = cameraId, requestedMode = requested)
+            return
+        }
+
+        val camera = resolveCamera(cameraId) ?: run {
+            fail("Câmera indisponível para trocar de modo")
+            return
+        }
+        val mode = resolveMode(camera, requested) ?: run {
+            fail("Modo $requested indisponível em ${camera.label}")
+            return
+        }
+
+        val previous = Status.modeId
+        if (mode.id == previous) {
+            Log.d("Camify", "set_mode ignorado (já ativo): ${mode.id}")
+            return
+        }
+
+        Log.d("Camify", "set_mode $previous -> ${mode.id} (camera=${camera.id})")
+
+        // Invalida callbacks do stream antigo antes de derrubá-lo.
+        generation++
+        releaseStream()
+
+        // Camera2 fecha o device de forma assíncrona; evita CAMERA_IN_USE.
+        try {
+            Thread.sleep(MODE_SWITCH_SETTLE_MS)
+        } catch (_: InterruptedException) {
+            return
+        }
+        if (destroyed) return
+
+        Status.clearError()
+        launchStream(camera, mode)
+        updateNotification()
+        Log.d("Camify", "set_mode ok: ${Status.modeId}")
+    }
+
+    /** Cria sender + source para o modo pedido e inicia a transmissão. */
+    private fun launchStream(camera: CameraInfo, mode: Mode) {
+        cameraId = camera.id
         Status.cameraLabel = camera.label
         Status.modeLabel = mode.label
+        Status.modeId = mode.id
         Status.running = true
+
+        val streamGeneration = ++generation
+        // Keyframe vai para a source deste stream, não para uma antiga.
+        var currentSource: VideoSource? = null
 
         val frameSender = FrameSender(
             cameraId = camera.id,
             facing = camera.facing.wire,
             mode = mode,
             modes = camera.modes,
-            onKeyframeRequest = { source?.requestKeyframe() },
+            onKeyframeRequest = { currentSource?.requestKeyframe() },
             onError = { message ->
-                mainHandler.post { fail(message) }
+                // Serializa a falha com stop/troca; erros antigos são ignorados.
+                submit {
+                    if (streamGeneration == generation) fail(message)
+                }
             }
         )
         sender = frameSender
@@ -127,7 +222,9 @@ class StreamService : Service() {
                 mode = mode,
                 sender = frameSender,
                 onError = { message ->
-                    mainHandler.post { fail(message) }
+                    submit {
+                        if (streamGeneration == generation) fail(message)
+                    }
                 }
             )
         } else {
@@ -137,14 +234,46 @@ class StreamService : Service() {
                 mode = mode,
                 sender = frameSender,
                 onError = { message ->
-                    mainHandler.post { fail(message) }
+                    submit {
+                        if (streamGeneration == generation) fail(message)
+                    }
                 }
             )
         }
+        currentSource = videoSource
         source = videoSource
         videoSource.start()
 
-        updateNotification()
+        Log.d("Camify", "stream_start mode=${mode.id} camera=${camera.id}")
+    }
+
+    private fun enterForeground(text: String): Boolean = try {
+        startForegroundCompat(text)
+        true
+    } catch (t: Throwable) {
+        Status.lastError =
+            "Falha ao iniciar serviço: ${t.message ?: t.javaClass.simpleName}"
+        stopSelf()
+        false
+    }
+
+    private fun checkCameraPermission(): Boolean {
+        if (checkSelfPermission(Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return true
+        }
+        fail("Permissão de câmera não concedida")
+        return false
+    }
+
+    private fun resolveCamera(id: String): CameraInfo? {
+        val cameras = try {
+            Capabilities.enumerate(this)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        return cameras.firstOrNull { it.id == id } ?: cameras.firstOrNull()
     }
 
     /** Resolve o modo pedido pelo extra `mode` (id novo ou label antigo). */
@@ -166,11 +295,8 @@ class StreamService : Service() {
         stopEverything()
     }
 
-    private fun stopEverything() {
-        if (stopping) return
-        stopping = true
-        Status.running = false
-
+    /** Para source e sender atuais, mantendo o serviço em foreground. */
+    private fun releaseStream() {
         val currentSource = source
         source = null
         runCatching { currentSource?.stop() }
@@ -183,8 +309,22 @@ class StreamService : Service() {
         Status.fps = 0
         Status.kbps = 0
         Status.latencyMs = -1
+    }
 
-        stopForeground(STOP_FOREGROUND_REMOVE)
+    private fun stopEverything() {
+        if (stopping) return
+        stopping = true
+        generation++
+        Status.running = false
+        Status.modeId = ""
+
+        releaseStream()
+
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+            // Serviço pode já estar saindo.
+        }
         stopSelf()
     }
 

@@ -53,6 +53,16 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Troca de modo em runtime (2026-11-26)
+
+- `camifyd --mode 640x480@30:raw` com o app em H.264: troca em ~0,5 s
+  (`set_mode ok`), fecha o socket, o daemon reconecta e recebe handshake raw.
+- O inverso (`--mode 1920x1080@30:h264`) também funciona.
+- A câmera frontal é preservada na troca (`camera=1`).
+- `am start` precisa de `FLAG_ACTIVITY_SINGLE_TOP` (0x20000000) para cair em
+  `onNewIntent`; sem isso o pedido de modo era ignorado.
+- Reenviar o mesmo modo é idempotente (log `modo já ativo`), sem loop.
+
 ## Modo raw NV12 (2026-11-26)
 
 S20 FE expõe raw 640×480 (960×540 não está na lista de `YUV_420_888`).

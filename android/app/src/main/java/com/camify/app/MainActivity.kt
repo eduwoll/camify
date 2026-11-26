@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import android.widget.AdapterView
@@ -43,6 +44,7 @@ class MainActivity : Activity() {
 
     private var cameras: List<CameraInfo> = emptyList()
     private var modes: List<Mode> = emptyList()
+    private var modesCameraId: String? = null
     private var pendingAutostart = false
     private var permissionRequested = false
     private var startRequestedAt = 0L
@@ -86,6 +88,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         pendingAutostart = intent.getBooleanExtra("autostart", false)
+        Log.d("Camify", "onNewIntent autostart=$pendingAutostart mode=${intent.getStringExtra("mode")}")
         if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
             maybeAutostart()
         }
@@ -214,6 +217,7 @@ class MainActivity : Activity() {
 
     private fun loadCameras() {
         uiError = null
+        modesCameraId = null
         cameras = try {
             Capabilities.enumerate(this)
         } catch (_: Throwable) {
@@ -270,7 +274,11 @@ class MainActivity : Activity() {
 
     private fun populateModes(position: Int) {
         if (position !in cameras.indices) return
-        modes = cameras[position].modes
+        val camera = cameras[position]
+        // Evita recriar o adapter (e perder a seleção) para a mesma câmera.
+        if (modesCameraId == camera.id && modes === camera.modes) return
+        modesCameraId = camera.id
+        modes = camera.modes
         val labels = if (modes.isEmpty()) listOf("Sem modos") else modes.map { it.label }
         modeSpinner.adapter = ArrayAdapter(
             this,
@@ -330,18 +338,86 @@ class MainActivity : Activity() {
         if (!pendingAutostart) return
         if (!hasPermission(Manifest.permission.CAMERA)) return
         pendingAutostart = false
-        val wantedMode = intent?.getStringExtra("mode")
-        if (wantedMode != null && modes.isNotEmpty()) {
-            var idx = modes.indexOfFirst { it.id == wantedMode }
-            if (idx < 0) {
-                // Compatibilidade: label antigo sem codec, sempre H.264.
-                idx = modes.indexOfFirst {
-                    it.codec == Codec.H264 && it.legacyLabel == wantedMode
-                }
+
+        val requested = intent?.getStringExtra("mode")
+        val resolved = resolveRequestedMode(requested)
+        Log.d(
+            "Camify",
+            "maybeAutostart requested=$requested resolved=${resolved?.second?.id} " +
+                "running=${Status.running} active=${Status.modeId}"
+        )
+
+        // Serviço já rodando: troca o modo em runtime (derruba o socket atual).
+        if (Status.running) {
+            val targetId = resolved?.second?.id ?: requested
+            if (targetId.isNullOrBlank()) return
+            if (Status.modeId == targetId) {
+                Log.d("Camify", "autostart: modo já ativo $targetId")
+                return
             }
-            if (idx >= 0) modeSpinner.setSelection(idx)
+            Log.d("Camify", "autostart: trocando ${Status.modeId} -> $targetId")
+            val setModeIntent = Intent(this, StreamService::class.java)
+                .setAction(StreamService.ACTION_SET_MODE)
+                .putExtra(StreamService.EXTRA_MODE, targetId)
+            try {
+                startService(setModeIntent)
+            } catch (t: Throwable) {
+                showError(
+                    "Falha ao trocar de modo: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+            return
         }
-        startStream()
+
+        // Parado: seleciona o modo pedido no spinner e inicia.
+        if (resolved != null) {
+            selectCameraAndMode(resolved.first, resolved.second)
+            startStream(resolved.first, resolved.second)
+        } else {
+            startStream()
+        }
+    }
+
+    /** Resolve o extra `mode` em (câmera, modo): id novo ou label antigo. */
+    private fun resolveRequestedMode(requested: String?): Pair<CameraInfo, Mode>? {
+        if (requested.isNullOrBlank()) return null
+
+        // Prefira a câmera já selecionada; depois a frontal (webcam).
+        val selectedId = cameras.getOrNull(cameraSpinner.selectedItemPosition)?.id
+        val ordered = cameras.sortedBy { c ->
+            when {
+                c.id == selectedId -> 0
+                c.facing == Facing.FRONT -> 1
+                else -> 2
+            }
+        }
+        for (camera in ordered) {
+            camera.modes.firstOrNull { it.id == requested }
+                ?.let { return camera to it }
+        }
+        // Compatibilidade: label antigo "WxH@FPS", sempre H.264.
+        for (camera in cameras) {
+            camera.modes.firstOrNull {
+                it.codec == Codec.H264 && it.legacyLabel == requested
+            }?.let { return camera to it }
+        }
+        for (camera in cameras) {
+            camera.modes.firstOrNull { it.label == requested }
+                ?.let { return camera to it }
+        }
+        return null
+    }
+
+    private fun selectCameraAndMode(camera: CameraInfo, mode: Mode) {
+        val cameraIndex = cameras.indexOfFirst { it.id == camera.id }
+        if (cameraIndex < 0) return
+
+        populateModes(cameraIndex)
+        if (cameraSpinner.selectedItemPosition != cameraIndex) {
+            cameraSpinner.setSelection(cameraIndex)
+        }
+        val modeIndex = camera.modes.indexOfFirst { it.id == mode.id }
+        if (modeIndex >= 0) modeSpinner.setSelection(modeIndex)
     }
 
     // ------------------------------------------------------------------
@@ -368,6 +444,16 @@ class MainActivity : Activity() {
             ?: camera.modes.firstOrNull()
         if (mode == null) {
             showError("Nenhum modo compatível com ${camera.label}.")
+            return
+        }
+        startStream(camera, mode)
+    }
+
+    /** Início com câmera/modo explícitos (autostart), sem depender do spinner. */
+    private fun startStream(camera: CameraInfo, mode: Mode) {
+        if (Status.running) return
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            requestNeededPermissions()
             return
         }
 

@@ -77,18 +77,27 @@ pub fn forward(device: &Option<String>, port: u16) -> Result<(), String> {
 }
 
 /// Inicia a Activity principal do app já em modo autostart.
-pub fn launch(device: &Option<String>) -> Result<(), String> {
-    let output = adb(device)
-        .args([
-            "shell",
-            "am",
-            "start",
-            "-n",
-            "com.camify.app/.MainActivity",
-            "--ez",
-            "autostart",
-            "true",
-        ])
+///
+/// O app trata `mode` em runtime (ACTION_SET_MODE) e derruba o socket, então
+/// não é preciso force-stop: reenviar o mesmo modo é idempotente.
+pub fn launch(device: &Option<String>, mode: Option<&str>) -> Result<(), String> {
+    let mut command = adb(device);
+    command.args([
+        "shell",
+        "am",
+        "start",
+        "-f",
+        "0x20000000", // FLAG_ACTIVITY_SINGLE_TOP: entrega em onNewIntent
+        "-n",
+        "com.camify.app/.MainActivity",
+        "--ez",
+        "autostart",
+        "true",
+    ]);
+    if let Some(mode) = mode {
+        command.args(["--es", "mode", mode]);
+    }
+    let output = command
         .output()
         .map_err(|e| format!("não foi possível executar `adb shell am start`: {e}"))?;
 

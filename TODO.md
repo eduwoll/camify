@@ -52,10 +52,10 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Probe de throughput ao conectar
 - [ ] UI de modos com “Auto (recomendado)” e latência/banda estimadas
 - [x] Modo raw NV12 (640×480 no S20 FE; 960×540 não é exposto pela câmera frontal)
-- [ ] Troca de modo em runtime (reinício controlado do encoder)
+- [x] Troca de modo em runtime (reinício controlado do encoder)
 - [ ] Rotação/orientação da imagem (host ou app)
 - [x] Estatísticas na tela do celular e no daemon
-- [ ] Reconexão/queda de cabo sem matar o daemon
+- [x] Reconexão/queda de cabo sem matar o daemon
 
 ## M3 — Produto no Linux
 

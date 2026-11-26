@@ -11,6 +11,9 @@ object Status {
     @Volatile var cameraLabel: String = ""
     @Volatile var modeLabel: String = ""
 
+    /** Id do modo ativo ("WxH@FPS:codec"), usado para troca em runtime. */
+    @Volatile var modeId: String = ""
+
     @Volatile var fps: Int = 0
     @Volatile var kbps: Int = 0
 
@@ -26,6 +29,7 @@ object Status {
         clientConnected = false
         cameraLabel = ""
         modeLabel = ""
+        modeId = ""
         fps = 0
         kbps = 0
         framesSent = 0

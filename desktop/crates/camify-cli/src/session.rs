@@ -91,9 +91,12 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
         args.port, args.port
     );
 
-    if args.launch {
-        adb::launch(&args.device)?;
-        println!("[adb] app iniciado com autostart=true");
+    if args.launch || args.mode.is_some() {
+        adb::launch(&args.device, args.mode.as_deref())?;
+        match args.mode.as_deref() {
+            Some(mode) => println!("[adb] app reiniciado no modo {mode}"),
+            None => println!("[adb] app iniciado com autostart=true"),
+        }
     }
 
     let stream = connect_with_retry(args.port)?;
