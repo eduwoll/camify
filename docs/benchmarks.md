@@ -53,6 +53,17 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## HEVC/MPEG-4 no A57 (2026-11-26)
+
+| Codec | Encoder | Resolução | Bitrate | p50 | Decode host |
+|---|---|---|---|---|---|
+| H.264 | `c2.exynos.h264.encoder` | 1080p30 | 8 Mbps | ~110–127 ms | ~21 ms |
+| HEVC | `c2.exynos.hevc.encoder` | 1080p30 | 5,2 Mbps | **~104 ms** | ~24 ms |
+| MPEG-4 | — | — | — | — | **não exposto** |
+
+O A57 (Android 17/Exynos) expôs H.264, HEVC e raw; **nenhum encoder MPEG-4**.
+HEVC ficou com latência ligeiramente menor e 35% menos bitrate que H.264.
+
 ## HEVC e MPEG-4 (2026-11-26)
 
 S20 FE, front camera, sink fixo 1080p, viewer GStreamer `sync=false`.
