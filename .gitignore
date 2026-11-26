@@ -1,0 +1,20 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.apk
+*.aab
+
+# Rust
+desktop/target/
+**/*.rs.bk
+
+# Capturas e artefatos
+*.nv12
+*.h264
+*.log
+/tmp/
+.cache/

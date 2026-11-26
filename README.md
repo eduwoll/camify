@@ -1,0 +1,54 @@
+# Camify
+
+Transforma um Android em webcam USB com foco em baixa latência.
+
+- **Android**: captura Camera2 → encoder H.264 por hardware → socket local (ADB).
+- **Desktop Linux**: daemon Rust recebe os frames, decodifica e publica em
+  `v4l2loopback`, que aparece como webcam para OBS, Chrome, Firefox, Zoom etc.
+
+## Estado atual
+
+Fatia vertical M1: **H.264 1080p30 sobre USB 2.0 (ADB)**.
+O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
+
+## Requisitos
+
+- Android 11+ (testado em Galaxy S20 FE 5G, Android 13)
+- `adb` no host e depuração USB ativada
+- Linux com `v4l2loopback` (o módulo precisa ser carregado com `sudo`)
+- `ffmpeg` no host
+- Rust stable e JDK 17 para compilar
+
+## Uso rápido
+
+```bash
+# 1. câmera virtual
+./scripts/v4l2loopback.sh          # mostra o comando sudo se necessário
+
+# 2. app Android
+./scripts/build-android.sh
+./scripts/install-android.sh
+# abra o Camify no celular e toque em "Iniciar"
+
+# 3. daemon
+cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10
+```
+
+Depois selecione **Camify** como câmera no OBS/Chrome/Zoom.
+
+## Estrutura
+
+```
+android/   app Android (Kotlin, Camera2 + MediaCodec, sem AndroidX no M1)
+desktop/   workspace Rust (camify-core, camify-cli)
+protocol/  especificação do protocolo de transporte
+scripts/   setup, build, v4l2loopback
+docs/      medições e decisões
+```
+
+## Limitações conhecidas
+
+- S20 FE expõe no máximo 1080p30 no Camera2; 60 fps não existe nesse aparelho.
+- Com USB 2.0 o raw só cabe em resoluções pequenas; 720p/1080p usam H.264.
+- Latência glass-to-glass esperada em 1080p30: ~55–70 ms (o intervalo de frame
+  de 33 ms domina). O daemon mede e reporta os valores reais.

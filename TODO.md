@@ -1,0 +1,85 @@
+# Camify — TODO
+
+Objetivo: transformar o Android em webcam USB com a menor latência possível.
+Ambiente de referência: Linux Mint 22.3, Galaxy S20 FE 5G (1080p30 máx.), USB 2.0
+(480 Mbps) por enquanto, `v4l2loopback` como câmera virtual.
+
+Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação externa
+
+---
+
+## M0 — Base do monorepo
+
+- [x] Criar `TODO.md`, `README.md`, `.gitignore` e `git init`
+- [x] Estrutura de diretórios do monorepo (`android/`, `desktop/`, `protocol/`, `scripts/`, `docs/`)
+- [x] Especificação do protocolo em `protocol/PROTOCOL.md`
+- [x] Toolchain: rustup + Gradle wrapper + Android platform 35
+- [x] `local.properties` e `scripts/dev-setup.sh`
+
+## M1 — Fatia vertical H.264 1080p30 (USB 2.0)
+
+### Android
+- [ ] Projeto Gradle (Kotlin, sem AndroidX/Compose no M1)
+- [ ] Manifesto: permissões, Activity, foreground service `camera`
+- [ ] `Protocol.kt`: header de 32 bytes, handshake texto, tipos de frame
+- [ ] `Capabilities.kt`: enumeração de câmeras e modos reais (Camera2 + MediaCodec)
+- [ ] `CameraStreamer.kt`: Camera2 → MediaCodec input surface
+- [ ] Encoder H.264 low-latency (CBR, GOP 1 s, sem B-frames, `KEY_LATENCY`)
+- [ ] `FrameSender.kt`: ServerSocket 127.0.0.1:5000, handshake, fila com descarte
+- [ ] Controle: `request_keyframe`, `ping/pong`
+- [ ] UI mínima: seleção de câmera/modo, iniciar/parar, estatísticas
+- [ ] Compilar APK e instalar no S20 FE
+
+### Desktop (Rust, sem crates externas no M1)
+- [ ] Cargo workspace (`camify-core`, `camify-cli`)
+- [ ] `camify-core`: parse/serialize do header, AVCC→Annex B, métricas
+- [ ] `camify-cli`: adb forward, conexão, handshake, leitura de frames
+- [ ] Decode via `ffmpeg` low-delay (`-flags low_delay -threads 1`)
+- [ ] Sink `v4l2loopback` (ioctl `VIDIOC_S_FMT` + `write()`)
+- [ ] Medição de latência sensor→host (ping/pong) e fps/bitrate
+- [ ] Reconexão automática e `--dry-run`
+
+### Validação
+- [ ] Carregar `v4l2loopback` (`video_nr=10 exclusive_caps=1`)
+- [ ] Pipeline completo: app → adb → camifyd → `/dev/video10`
+- [ ] Abrir `/dev/video10` em OBS/Chrome/ffmpeg e validar imagem
+- [ ] Medir latência p50/p95 e throughput
+- [ ] Registrar resultados em `docs/benchmarks.md`
+
+## M2 — Adaptação ao ambiente e UI
+
+- [ ] Handshake de capacidades completo + seleção automática de modo
+- [ ] Probe de throughput ao conectar
+- [ ] UI de modos com “Auto (recomendado)” e latência/banda estimadas
+- [ ] Modo raw NV12 (640×480 e 960×540) no mesmo sink
+- [ ] Troca de modo em runtime (reinício controlado do encoder)
+- [ ] Estatísticas na tela do celular e no daemon
+- [ ] Reconexão/queda de cabo sem matar o daemon
+
+## M3 — Produto no Linux
+
+- [ ] Transporte AOA (libusb/nusb) sem depender de `adb`
+- [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
+- [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
+- [ ] Tray/UI desktop (egui) e autostart
+- [ ] Documentação de uso e solução de problemas
+- [ ] Matriz de testes: OBS, Chrome, Firefox, Zoom, Teams
+
+## M4 — Futuro
+
+- [ ] Raw 1080p30 quando o link USB 3.0 for confirmado
+- [ ] NVDEC (`h264_cuvid`) e comparação de latência
+- [ ] Áudio (UAC ou fonte virtual no PipeWire)
+- [ ] Spike 1080p120 high-speed → 60 fps no host
+- [ ] Windows (Media Foundation virtual camera) e macOS
+- [ ] Modo UVC nativo via root/configfs (opcional, fora do produto)
+
+---
+
+## Decisões registradas
+
+- Sem root; UVC nativo fica fora do escopo.
+- H.264 é o caminho principal em USB 2.0; raw só em resoluções pequenas.
+- Teto do S20 FE no Camera2: **1080p30** (120/240 fps só em sessão high-speed restrita).
+- v4l2loopback exige `sudo` para carregar; script com `pkexec`/`modprobe.d`.
+- Rust sem dependências externas no M1 para não depender de crates.io.
