@@ -47,6 +47,7 @@ class MainActivity : Activity() {
     private var modesCameraId: String? = null
     private var pendingAutostart = false
     private var permissionRequested = false
+    private var syncingCamera = false
     private var startRequestedAt = 0L
     private var uiError: String? = null
 
@@ -95,6 +96,7 @@ class MainActivity : Activity() {
         if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
             maybeAutostart()
         }
+        maybeSwitchCamera()
     }
 
     // ------------------------------------------------------------------
@@ -253,7 +255,22 @@ class MainActivity : Activity() {
                     position: Int,
                     id: Long
                 ) {
-                    if (!Status.running) populateModes(position)
+                    if (syncingCamera) return
+                    if (!Status.running) {
+                        populateModes(position)
+                        return
+                    }
+                    val cam = cameras.getOrNull(position) ?: return
+                    if (cam.id == Status.cameraId) return
+                    Log.d("Camify", "switch_camera (UI) -> ${cam.id}")
+                    startService(
+                        Intent(this@MainActivity, StreamService::class.java)
+                            .setAction(StreamService.ACTION_SET_CAMERA)
+                            .putExtra(StreamService.EXTRA_CAMERA_ID, cam.id)
+                    )
+                    populateModes(position)
+                    val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
+                    if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -315,7 +332,10 @@ class MainActivity : Activity() {
         }
 
         // Notificação não bloqueia o autostart.
-        if (!needsCamera) maybeAutostart()
+        if (!needsCamera) {
+            maybeAutostart()
+            maybeSwitchCamera()
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -335,6 +355,34 @@ class MainActivity : Activity() {
 
         if (cameras.isEmpty()) loadCameras()
         maybeAutostart()
+        maybeSwitchCamera()
+    }
+
+    /** Extra opcional `camera=<id>` para trocar de câmera (também usado em testes). */
+    private fun maybeSwitchCamera() {
+        val id = intent?.getStringExtra("camera") ?: return
+        intent?.removeExtra("camera")
+        if (cameras.isEmpty()) return
+        val camera = cameras.firstOrNull { it.id == id } ?: return
+
+        val idx = cameras.indexOf(camera)
+        if (idx >= 0 && idx != cameraSpinner.selectedItemPosition) {
+            syncingCamera = true
+            cameraSpinner.setSelection(idx)
+            syncingCamera = false
+            populateModes(idx)
+            val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
+            if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
+        }
+
+        if (!Status.running) return
+        if (camera.id == Status.cameraId) return
+        Log.d("Camify", "switch_camera (extra) -> ${camera.id}")
+        startService(
+            Intent(this, StreamService::class.java)
+                .setAction(StreamService.ACTION_SET_CAMERA)
+                .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
+        )
     }
 
     private fun maybeAutostart() {
@@ -359,7 +407,7 @@ class MainActivity : Activity() {
                 return
             }
             Log.d("Camify", "autostart: trocando ${Status.modeId} -> $targetId")
-            val setModeIntent = Intent(this, StreamService::class.java)
+            val setModeIntent = Intent(this@MainActivity, StreamService::class.java)
                 .setAction(StreamService.ACTION_SET_MODE)
                 .putExtra(StreamService.EXTRA_MODE, targetId)
             try {
@@ -465,7 +513,7 @@ class MainActivity : Activity() {
         errorView.visibility = View.GONE
         startRequestedAt = SystemClock.elapsedRealtime()
 
-        val intent = Intent(this, StreamService::class.java)
+        val intent = Intent(this@MainActivity, StreamService::class.java)
             .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
             .putExtra(StreamService.EXTRA_MODE, mode.id)
         try {
@@ -478,12 +526,12 @@ class MainActivity : Activity() {
 
     private fun stopStream() {
         startRequestedAt = 0L
-        val intent = Intent(this, StreamService::class.java)
+        val intent = Intent(this@MainActivity, StreamService::class.java)
             .setAction(StreamService.ACTION_STOP)
         try {
             startService(intent)
         } catch (_: Throwable) {
-            stopService(Intent(this, StreamService::class.java))
+            stopService(Intent(this@MainActivity, StreamService::class.java))
         }
     }
 
@@ -536,8 +584,21 @@ class MainActivity : Activity() {
 
         startButton.isEnabled = !running && cameras.isNotEmpty()
         stopButton.isEnabled = running
-        cameraSpinner.isEnabled = !running
+        cameraSpinner.isEnabled = cameras.isNotEmpty()
         modeSpinner.isEnabled = !running && modes.isNotEmpty()
+
+        // Mantém o spinner na câmera que o serviço realmente está usando.
+        if (running && Status.cameraId.isNotEmpty()) {
+            val idx = cameras.indexOfFirst { it.id == Status.cameraId }
+            if (idx >= 0 && idx != cameraSpinner.selectedItemPosition) {
+                syncingCamera = true
+                cameraSpinner.setSelection(idx)
+                populateModes(idx)
+                val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
+                if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
+                syncingCamera = false
+            }
+        }
     }
 
     private fun showError(message: String) {

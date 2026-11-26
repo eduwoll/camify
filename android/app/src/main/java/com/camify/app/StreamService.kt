@@ -23,6 +23,7 @@ class StreamService : Service() {
         const val ACTION_START = "com.camify.app.action.START"
         const val ACTION_STOP = "com.camify.app.action.STOP"
         const val ACTION_SET_MODE = "com.camify.app.action.SET_MODE"
+        const val ACTION_SET_CAMERA = "com.camify.app.action.SET_CAMERA"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
@@ -64,6 +65,11 @@ class StreamService : Service() {
             ACTION_SET_MODE -> {
                 val modeId = intent.getStringExtra(EXTRA_MODE)
                 submit { setMode(modeId) }
+            }
+
+            ACTION_SET_CAMERA -> {
+                val newCamera = intent.getStringExtra(EXTRA_CAMERA_ID)
+                submit { setCamera(newCamera) }
             }
 
             else -> submit { startStreaming(intent) }
@@ -181,24 +187,79 @@ class StreamService : Service() {
         Log.d("Camify", "set_mode ok: ${Status.modeId}")
     }
 
+    /**
+     * Troca a câmera mantendo o FrameSender/socket. Em H.264 reaproveita o
+     * encoder (troca só a sessão Camera2); em raw recria apenas o source.
+     * Exige que a nova câmera suporte o modo ativo, para o host não precisar
+     * renegociar codec/resolução.
+     */
+    private fun setCamera(requestedId: String?) {
+        if (requestedId.isNullOrBlank()) return
+        if (sender == null) {
+            cameraId = requestedId
+            return
+        }
+
+        val camera = resolveCamera(requestedId) ?: run {
+            fail("Câmera $requestedId indisponível")
+            return
+        }
+        if (camera.id == cameraId) return
+
+        val modeId = Status.modeId
+        val mode = camera.modes.firstOrNull { it.id == modeId }
+        if (mode == null) {
+            Status.lastError =
+                "Modo ${modeId.ifBlank { "?" }} indisponível em ${camera.label}. " +
+                    "Pare a transmissão para trocar."
+            return
+        }
+
+        Log.d("Camify", "set_camera $cameraId -> ${camera.id} mode=$modeId")
+        val current = source
+        if (current is CameraStreamer) {
+            // Mesmo encoder e mesmo socket; só a sessão Camera2 muda.
+            current.switchCamera(camera.id)
+        } else {
+            runCatching { current?.stop() }
+            source = null
+            try {
+                Thread.sleep(MODE_SWITCH_SETTLE_MS)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (destroyed) return
+            val fs = sender ?: return
+            val newSource = buildSource(camera, mode, fs, generation)
+            source = newSource
+            newSource.start()
+        }
+
+        cameraId = camera.id
+        Status.cameraId = camera.id
+        Status.cameraLabel = camera.label
+        sender?.sendText("camera=${camera.id} facing=${camera.facing.wire}")
+        updateNotification()
+        Log.d("Camify", "set_camera ok: ${camera.id}")
+    }
+
     /** Cria sender + source para o modo pedido e inicia a transmissão. */
     private fun launchStream(camera: CameraInfo, mode: Mode) {
         cameraId = camera.id
+        Status.cameraId = camera.id
         Status.cameraLabel = camera.label
         Status.modeLabel = mode.label
         Status.modeId = mode.id
         Status.running = true
 
         val streamGeneration = ++generation
-        // Keyframe vai para a source deste stream, não para uma antiga.
-        var currentSource: VideoSource? = null
 
         val frameSender = FrameSender(
             cameraId = camera.id,
             facing = camera.facing.wire,
             mode = mode,
             modes = camera.modes,
-            onKeyframeRequest = { currentSource?.requestKeyframe() },
+            onKeyframeRequest = { source?.requestKeyframe() },
             onError = { message ->
                 // Serializa a falha com stop/troca; erros antigos são ignorados.
                 submit {
@@ -215,36 +276,43 @@ class StreamService : Service() {
             return
         }
 
-        val videoSource: VideoSource = if (mode.codec == Codec.RAW) {
-            RawCapture(
-                context = applicationContext,
-                cameraId = camera.id,
-                mode = mode,
-                sender = frameSender,
-                onError = { message ->
-                    submit {
-                        if (streamGeneration == generation) fail(message)
-                    }
-                }
-            )
-        } else {
-            CameraStreamer(
-                context = applicationContext,
-                cameraId = camera.id,
-                mode = mode,
-                sender = frameSender,
-                onError = { message ->
-                    submit {
-                        if (streamGeneration == generation) fail(message)
-                    }
-                }
-            )
-        }
-        currentSource = videoSource
+        val videoSource = buildSource(camera, mode, frameSender, streamGeneration)
         source = videoSource
         videoSource.start()
 
         Log.d("Camify", "stream_start mode=${mode.id} camera=${camera.id}")
+    }
+
+    /** Constrói o source do modo (sem iniciar). */
+    private fun buildSource(
+        camera: CameraInfo,
+        mode: Mode,
+        frameSender: FrameSender,
+        streamGeneration: Int
+    ): VideoSource = if (mode.codec == Codec.RAW) {
+        RawCapture(
+            context = applicationContext,
+            cameraId = camera.id,
+            mode = mode,
+            sender = frameSender,
+            onError = { message ->
+                submit {
+                    if (streamGeneration == generation) fail(message)
+                }
+            }
+        )
+    } else {
+        CameraStreamer(
+            context = applicationContext,
+            cameraId = camera.id,
+            mode = mode,
+            sender = frameSender,
+            onError = { message ->
+                submit {
+                    if (streamGeneration == generation) fail(message)
+                }
+            }
+        )
     }
 
     private fun enterForeground(text: String): Boolean = try {
@@ -317,6 +385,7 @@ class StreamService : Service() {
         generation++
         Status.running = false
         Status.modeId = ""
+        Status.cameraId = ""
 
         releaseStream()
 

@@ -8,6 +8,7 @@ object Status {
     @Volatile var running: Boolean = false
     @Volatile var clientConnected: Boolean = false
 
+    @Volatile var cameraId: String = ""
     @Volatile var cameraLabel: String = ""
     @Volatile var modeLabel: String = ""
 
@@ -27,6 +28,7 @@ object Status {
     fun reset() {
         running = false
         clientConnected = false
+        cameraId = ""
         cameraLabel = ""
         modeLabel = ""
         modeId = ""

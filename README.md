@@ -70,6 +70,9 @@ docs/      medições e decisões
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.
+- **Trocar de câmera com a transmissão ativa**: o spinner de câmera fica
+  habilitado; a troca mantém o socket e o encoder, com uma pausa curta de
+  ~1 s. A nova câmera precisa suportar o modo ativo.
 - **Selecionar um modo não inicia a transmissão**: a escolha só é aplicada ao
   tocar em **Iniciar**.
 - **A câmera virtual é sempre 1920x1080**: trocar a resolução no celular não

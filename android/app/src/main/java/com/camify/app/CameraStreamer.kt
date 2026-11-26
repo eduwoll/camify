@@ -26,7 +26,7 @@ import kotlin.concurrent.thread
  */
 class CameraStreamer(
     private val context: Context,
-    private val cameraId: String,
+    private var cameraId: String,
     private val mode: Mode,
     private val sender: FrameSender,
     private val onError: (String) -> Unit
@@ -38,6 +38,9 @@ class CameraStreamer(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var running = false
+    /** Invalida callbacks de uma câmera/sessão antiga durante a troca. */
+    @Volatile private var cameraGen = 0
+    @Volatile private var switchingKeyframe = false
     private var cameraThread: HandlerThread? = null
     private var handler: Handler? = null
     private var cameraDevice: CameraDevice? = null
@@ -88,6 +91,7 @@ class CameraStreamer(
             return
         }
         running = false
+        cameraGen++
 
         stopCamera()
 
@@ -384,6 +388,7 @@ class CameraStreamer(
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
+        val gen = ++cameraGen
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val thread = HandlerThread("camify-camera").apply { start() }
         cameraThread = thread
@@ -395,17 +400,23 @@ class CameraStreamer(
 
         manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
+                if (gen != cameraGen || !running) {
+                    runCatching { device.close() }
+                    return
+                }
                 attachCamera(device)
             }
 
             override fun onDisconnected(device: CameraDevice) {
                 runCatching { device.close() }
+                if (gen != cameraGen) return
                 detachCamera(device)
                 fail("Câmera desconectada")
             }
 
             override fun onError(device: CameraDevice, error: Int) {
                 runCatching { device.close() }
+                if (gen != cameraGen) return
                 detachCamera(device)
                 fail("Erro da câmera ($error)")
             }
@@ -473,6 +484,7 @@ class CameraStreamer(
     }
 
     private fun createSession(device: CameraDevice) {
+        val gen = cameraGen
         val surface = inputSurface ?: run {
             fail("Surface de entrada indisponível")
             return
@@ -496,10 +508,15 @@ class CameraStreamer(
             device.createCaptureSession(listOf(surface), object :
                 CameraCaptureSession.StateCallback() {
                 override fun onConfigured(configured: CameraCaptureSession) {
+                    if (gen != cameraGen || !running) {
+                        runCatching { configured.close() }
+                        return
+                    }
                     applySession(configured, request, cameraHandler)
                 }
 
                 override fun onConfigureFailed(configured: CameraCaptureSession) {
+                    if (gen != cameraGen) return
                     fail("Falha ao configurar a sessão de captura")
                 }
             }, cameraHandler)
@@ -521,6 +538,10 @@ class CameraStreamer(
         session = configured
         try {
             configured.setRepeatingRequest(request, null, cameraHandler)
+            if (switchingKeyframe) {
+                switchingKeyframe = false
+                requestKeyframe()
+            }
         } catch (e: Exception) {
             fail("Falha ao iniciar captura: ${e.message ?: e.javaClass.simpleName}")
         }
@@ -539,6 +560,36 @@ class CameraStreamer(
         mainHandler.post {
             stop()
             onError(message)
+        }
+    }
+
+    /**
+     * Troca a câmera mantendo o encoder, o drain thread e o socket.
+     * Há uma pausa curta enquanto o Camera2 fecha/abre; um keyframe é pedido
+     * ao final para o host retomar o decode sem reconectar.
+     */
+    fun switchCamera(newId: String) {
+        if (!running || newId == cameraId) return
+        Log.d("Camify", "switch_camera $cameraId -> $newId")
+
+        cameraGen++ // invalida callbacks da câmera antiga
+        stopCamera()
+        cameraThread?.let { thread ->
+            runCatching { thread.quitSafely() }
+            runCatching { thread.join(500) }
+        }
+        cameraThread = null
+        handler = null
+        cameraId = newId
+        switchingKeyframe = true
+
+        thread(name = "camify-camera-switch", isDaemon = true) {
+            try {
+                Thread.sleep(300)
+            } catch (_: InterruptedException) {
+                return@thread
+            }
+            if (running) openCamera()
         }
     }
 

@@ -131,6 +131,25 @@ class FrameSender(
         }
     }
 
+    /** Envia um texto de status ao host (ex.: câmera trocada). */
+    fun sendText(text: String) {
+        if (!running || !Status.clientConnected) return
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val frame = OutFrame(
+            type = Protocol.TYPE_TEXT,
+            format = Protocol.FORMAT_NONE,
+            flags = 0,
+            ptsUs = 0L,
+            width = mode.w,
+            height = mode.h,
+            payload = bytes
+        )
+        if (!controlQueue.offer(frame)) {
+            controlQueue.poll()
+            controlQueue.offer(frame)
+        }
+    }
+
     @Synchronized
     fun stop() {
         if (!running && serverSocket == null && clientSocket == null) return

@@ -53,6 +53,18 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Troca de câmera em runtime (2026-11-26)
+
+- H.264: a sessão Camera2 é trocada no mesmo encoder/socket (`cameraGen`
+  invalida callbacks antigos; keyframe é pedido ao reconectar a sessão).
+- Raw: apenas o source é recriado; `FrameSender`/socket permanecem.
+- O host **não reconecta**; aparece um vale de ~4–6 fps por ~1 s e depois
+  volta a 30 fps. O daemon recebe `TEXT camera=<id> facing=<...>`.
+- Exige que a nova câmera suporte o modo ativo; caso contrário o serviço
+  recusa e mantém a câmera atual.
+- Testado no A57: 1→0→1 em 1080p30 H.264 e 1→0 em raw 640x480, 0 quedas,
+  mesma sessão TCP.
+
 ## 720p raw no A57 (2026-11-26)
 
 | Métrica | Valor |
