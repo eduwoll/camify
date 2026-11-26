@@ -21,12 +21,16 @@ height=1080
 fps=30
 bitrate=8000000
 codec=avc
-mode=1920x1080@30:8000000
-modes=1920x1080@30:8000000,1280x720@30:4000000,640x480@30:2000000
+mode=1920x1080@30:8000000:h264
+modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,960x540@30:23328000:raw,640x480@30:13824000:raw
 ```
 
-- `modes` é uma lista `WxH@FPS:BITRATE` separada por vírgulas.
-- `mode` é o modo ativo no início do stream.
+- `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas.
+- `CODEC` é `h264` ou `raw`.
+- `mode` é o modo ativo no início do stream (mesmo formato da lista).
+- `codec` é `avc` ou `raw` e descreve o modo ativo.
+- No modo raw o payload é **NV12 compacto** (sem padding de linha), e o
+  `bitrate` anunciado é a banda bruta (`W*H*3/2*FPS*8`).
 
 ## Frame binário
 
