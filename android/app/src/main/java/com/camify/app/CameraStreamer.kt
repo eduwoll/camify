@@ -311,7 +311,7 @@ class CameraStreamer(
                             ptsUs = if (info.presentationTimeUs > 0) {
                                 info.presentationTimeUs
                             } else {
-                                SystemClock.elapsedRealtimeNanos() / 1000
+                                System.nanoTime() / 1000
                             }
                         }
                     } catch (e: Exception) {

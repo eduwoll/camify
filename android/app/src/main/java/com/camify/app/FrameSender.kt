@@ -287,7 +287,7 @@ class FrameSender(
                 if (frame.type == Protocol.TYPE_VIDEO) {
                     Status.framesSent++
                     if (frame.ptsUs > 0) {
-                        val nowUs = SystemClock.elapsedRealtimeNanos() / 1000
+                        val nowUs = System.nanoTime() / 1000
                         if (nowUs >= frame.ptsUs) {
                             val sample = ((nowUs - frame.ptsUs) / 1000).toInt()
                             val previous = Status.latencyMs
@@ -333,7 +333,7 @@ class FrameSender(
         val hostTs = ByteBuffer.wrap(pingPayload, 0, 8)
             .order(ByteOrder.LITTLE_ENDIAN)
             .long
-        val deviceTs = SystemClock.elapsedRealtimeNanos() / 1000
+        val deviceTs = System.nanoTime() / 1000
 
         val body = ByteBuffer.allocate(16)
             .order(ByteOrder.LITTLE_ENDIAN)

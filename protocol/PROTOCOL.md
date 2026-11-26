@@ -51,8 +51,8 @@ Tipos:
 | Valor | Nome | Direção | Payload |
 |---|---|---|---|
 | 1 | TEXT | ambos | comando UTF-8, ex. `request_keyframe` |
-| 2 | VIDEO | device→host | access unit H.264 em AVCC |
-| 3 | CODEC_CONFIG | device→host | CSD AVCC (SPS/PPS com tamanho de 4 bytes) |
+| 2 | VIDEO | device→host | access unit H.264 (Annex B ou AVCC) |
+| 3 | CODEC_CONFIG | device→host | CSD H.264 (Annex B ou AVCC) |
 | 4 | PING | host→device | 8 bytes: `host_ts_us` |
 | 5 | PONG | device→host | 16 bytes: `host_ts_us`, `device_ts_us` |
 
@@ -60,13 +60,15 @@ Formatos: `0` = n/a, `1` = H.264 AVCC, `2` = NV12.
 
 ## Conversão para o decoder
 
-O host converte AVCC → Annex B (trocando o prefixo de 4 bytes por
-`00 00 00 01`) e prefixa o CSD (SPS/PPS) em cada keyframe. Isso torna o stream
-resiliente a reconexões e reinícios do decoder.
+O encoder do MediaCodec em alguns aparelhos (Qualcomm/Samsung) emite Annex B
+(`00 00 00 01`), outros emitem AVCC (tamanho de 4 bytes). O host detecta e
+normaliza para Annex B, e prefixa o CSD (SPS/PPS) em cada keyframe. Isso torna o
+stream resiliente a reconexões e reinícios do decoder.
 
 ## Relógios e latência
 
-`pts_us` é `SystemClock.elapsedRealtimeNanos()/1000` (monotônico desde o boot).
+`pts_us` está na base de `System.nanoTime()` (CLOCK_MONOTONIC), a mesma do
+`SENSOR_TIMESTAMP` do Camera2. O PONG devolve `device_ts_us` nessa mesma base.
 O host estima o offset com PING/PONG usando a amostra de menor RTT:
 
 ```
