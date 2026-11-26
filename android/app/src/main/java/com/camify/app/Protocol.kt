@@ -104,8 +104,9 @@ object Protocol {
 
     fun isKeyframe(flags: Int): Boolean = flags and FLAG_KEYFRAME != 0
 
-    fun modeToken(width: Int, height: Int, fps: Int, bitrate: Int): String =
-        "${width}x${height}@$fps:$bitrate"
+    /** Token de modo: "WxH@FPS:BITRATE:CODEC" (codec = h264/raw). */
+    fun modeToken(width: Int, height: Int, fps: Int, bitrate: Int, codec: String): String =
+        "${width}x${height}@$fps:$bitrate:$codec"
 
     /**
      * Monta o handshake textual (UTF-8), encerrado por uma linha vazia.
@@ -120,6 +121,7 @@ object Protocol {
         height: Int,
         fps: Int,
         bitrate: Int,
+        codec: String,
         mode: String,
         modes: List<String>
     ): ByteArray {
@@ -137,7 +139,7 @@ object Protocol {
         sb.append("height=").append(height).append('\n')
         sb.append("fps=").append(fps).append('\n')
         sb.append("bitrate=").append(bitrate).append('\n')
-        sb.append("codec=avc").append('\n')
+        sb.append("codec=").append(clean(codec)).append('\n')
         sb.append("mode=").append(clean(mode)).append('\n')
         sb.append("modes=").append(modes.joinToString(",") { clean(it) }).append('\n')
         sb.append('\n')

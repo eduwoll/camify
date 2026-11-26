@@ -30,7 +30,7 @@ class CameraStreamer(
     private val mode: Mode,
     private val sender: FrameSender,
     private val onError: (String) -> Unit
-) {
+) : VideoSource {
     companion object {
         private const val DEQUEUE_TIMEOUT_US = 10_000L
     }
@@ -51,7 +51,7 @@ class CameraStreamer(
     private var antibanding: Int = CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
 
     @Synchronized
-    fun start() {
+    override fun start() {
         if (running) return
         running = true
         try {
@@ -68,7 +68,7 @@ class CameraStreamer(
     }
 
     /** Pedido de keyframe (usado pelo handshake/PING do host). */
-    fun setKeyframe() {
+    override fun requestKeyframe() {
         if (!running) return
         val codec = encoder ?: return
         try {
@@ -81,7 +81,7 @@ class CameraStreamer(
     }
 
     @Synchronized
-    fun stop() {
+    override fun stop() {
         if (!running && cameraDevice == null && session == null &&
             encoder == null && inputSurface == null
         ) {
@@ -316,9 +316,9 @@ class CameraStreamer(
                             isCodecConfig =
                                 info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
                             ptsUs = if (info.presentationTimeUs > 0) {
-                                info.presentationTimeUs
+                                Clock.toElapsedUs(info.presentationTimeUs)
                             } else {
-                                System.nanoTime() / 1000
+                                Clock.elapsedUs()
                             }
                         }
                     } catch (e: Exception) {
@@ -331,7 +331,7 @@ class CameraStreamer(
                     if (payload != null && payload.isNotEmpty()) {
                         frameCount++
                         if (frameCount % 30L == 1L) {
-                            val latMs = (System.nanoTime() / 1000 - ptsUs) / 1000
+                            val latMs = (Clock.elapsedUs() - ptsUs) / 1000
                             Log.d("Camify", "enc_lat=${latMs}ms key=$isKeyframe size=${payload.size}")
                         }
                         if (isCodecConfig) {

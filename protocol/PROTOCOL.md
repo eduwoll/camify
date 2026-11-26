@@ -22,7 +22,7 @@ fps=30
 bitrate=8000000
 codec=avc
 mode=1920x1080@30:8000000:h264
-modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,960x540@30:23328000:raw,640x480@30:13824000:raw
+modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,960x540@30:186624000:raw,640x480@30:110592000:raw
 ```
 
 - `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas.
@@ -71,8 +71,9 @@ stream resiliente a reconexões e reinícios do decoder.
 
 ## Relógios e latência
 
-`pts_us` está na base de `System.nanoTime()` (CLOCK_MONOTONIC), a mesma do
-`SENSOR_TIMESTAMP` do Camera2. O PONG devolve `device_ts_us` nessa mesma base.
+`pts_us` está na base de `SystemClock.elapsedRealtimeNanos()` (CLOCK_BOOTTIME),
+em µs. O app converte o PTS do MediaCodec (CLOCK_MONOTONIC) e o timestamp do
+ImageReader para essa base. O PONG devolve `device_ts_us` na mesma base.
 O host estima o offset com PING/PONG usando a amostra de menor RTT:
 
 ```

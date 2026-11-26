@@ -70,13 +70,18 @@ class FrameSender(
         statsThread = thread(name = "camify-stats", isDaemon = true) { statsLoop() }
     }
 
-    /** Enfileira um access unit H.264 (AVCC). */
-    fun sendVideo(bytes: ByteArray, ptsUs: Long, keyframe: Boolean) {
+    /** Enfileira um frame de vídeo (H.264 AVCC ou NV12 compacto). */
+    fun sendVideo(
+        bytes: ByteArray,
+        ptsUs: Long,
+        keyframe: Boolean,
+        format: Int = Protocol.FORMAT_H264
+    ) {
         if (!running || !Status.clientConnected) return
         val flags = if (keyframe) Protocol.FLAG_KEYFRAME else 0
         val frame = OutFrame(
             type = Protocol.TYPE_VIDEO,
-            format = Protocol.FORMAT_H264,
+            format = format,
             flags = flags,
             ptsUs = ptsUs,
             width = mode.w,
@@ -201,19 +206,21 @@ class FrameSender(
 
             Status.clientConnected = true
 
-            // Reenvia o CSD para quem acabou de conectar.
-            lastCsd?.let { csd ->
-                queue.offer(
-                    OutFrame(
-                        type = Protocol.TYPE_CODEC_CONFIG,
-                        format = Protocol.FORMAT_H264,
-                        flags = 0,
-                        ptsUs = 0L,
-                        width = mode.w,
-                        height = mode.h,
-                        payload = csd.copyOf()
+            // CSD só existe no modo H.264.
+            if (mode.codec == Codec.H264) {
+                lastCsd?.let { csd ->
+                    queue.offer(
+                        OutFrame(
+                            type = Protocol.TYPE_CODEC_CONFIG,
+                            format = Protocol.FORMAT_H264,
+                            flags = 0,
+                            ptsUs = 0L,
+                            width = mode.w,
+                            height = mode.h,
+                            payload = csd.copyOf()
+                        )
                     )
-                )
+                }
             }
 
             writer = thread(name = "camify-writer", isDaemon = true) {
@@ -221,8 +228,10 @@ class FrameSender(
             }
             writerThread = writer
 
-            // Garante um ponto de entrada decodificável para o host.
-            runCatching { onKeyframeRequest() }
+            // Garante um ponto de entrada decodificável (só faz sentido em H.264).
+            if (mode.codec == Codec.H264) {
+                runCatching { onKeyframeRequest() }
+            }
 
             readerLoop(socket, input, out)
         } catch (_: Exception) {
@@ -251,6 +260,7 @@ class FrameSender(
         height = mode.h,
         fps = mode.fps,
         bitrate = mode.bitrate,
+        codec = if (mode.codec == Codec.H264) "avc" else "raw",
         mode = mode.token,
         modes = modes.map { it.token }
     )
@@ -288,7 +298,7 @@ class FrameSender(
                 if (frame.type == Protocol.TYPE_VIDEO) {
                     Status.framesSent++
                     if (frame.ptsUs > 0) {
-                        val nowUs = System.nanoTime() / 1000
+                        val nowUs = Clock.elapsedUs()
                         if (nowUs >= frame.ptsUs) {
                             val sample = ((nowUs - frame.ptsUs) / 1000).toInt()
                             val previous = Status.latencyMs
@@ -337,7 +347,7 @@ class FrameSender(
         val hostTs = ByteBuffer.wrap(pingPayload, 0, 8)
             .order(ByteOrder.LITTLE_ENDIAN)
             .long
-        val deviceTs = System.nanoTime() / 1000
+        val deviceTs = Clock.elapsedUs()
 
         val body = ByteBuffer.allocate(16)
             .order(ByteOrder.LITTLE_ENDIAN)

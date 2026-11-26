@@ -332,7 +332,13 @@ class MainActivity : Activity() {
         pendingAutostart = false
         val wantedMode = intent?.getStringExtra("mode")
         if (wantedMode != null && modes.isNotEmpty()) {
-            val idx = modes.indexOfFirst { it.label == wantedMode }
+            var idx = modes.indexOfFirst { it.id == wantedMode }
+            if (idx < 0) {
+                // Compatibilidade: label antigo sem codec, sempre H.264.
+                idx = modes.indexOfFirst {
+                    it.codec == Codec.H264 && it.legacyLabel == wantedMode
+                }
+            }
             if (idx >= 0) modeSpinner.setSelection(idx)
         }
         startStream()
@@ -372,7 +378,7 @@ class MainActivity : Activity() {
 
         val intent = Intent(this, StreamService::class.java)
             .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
-            .putExtra(StreamService.EXTRA_MODE, mode.label)
+            .putExtra(StreamService.EXTRA_MODE, mode.id)
         try {
             startForegroundService(intent)
         } catch (t: Throwable) {

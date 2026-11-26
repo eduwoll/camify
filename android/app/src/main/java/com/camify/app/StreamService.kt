@@ -30,7 +30,7 @@ class StreamService : Service() {
     }
 
     private var sender: FrameSender? = null
-    private var streamer: CameraStreamer? = null
+    private var source: VideoSource? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var stopping = false
 
@@ -90,8 +90,7 @@ class StreamService : Service() {
             fail("Nenhuma câmera disponível")
             return
         }
-        val mode = camera.modes.firstOrNull { it.label == requestedMode }
-            ?: camera.modes.firstOrNull()
+        val mode = resolveMode(camera, requestedMode)
         if (mode == null) {
             fail("Nenhum modo compatível com ${camera.label}")
             return
@@ -107,7 +106,7 @@ class StreamService : Service() {
             facing = camera.facing.wire,
             mode = mode,
             modes = camera.modes,
-            onKeyframeRequest = { streamer?.setKeyframe() },
+            onKeyframeRequest = { source?.requestKeyframe() },
             onError = { message ->
                 mainHandler.post { fail(message) }
             }
@@ -121,19 +120,45 @@ class StreamService : Service() {
             return
         }
 
-        val cameraStreamer = CameraStreamer(
-            context = applicationContext,
-            cameraId = camera.id,
-            mode = mode,
-            sender = frameSender,
-            onError = { message ->
-                mainHandler.post { fail(message) }
-            }
-        )
-        streamer = cameraStreamer
-        cameraStreamer.start()
+        val videoSource: VideoSource = if (mode.codec == Codec.RAW) {
+            RawCapture(
+                context = applicationContext,
+                cameraId = camera.id,
+                mode = mode,
+                sender = frameSender,
+                onError = { message ->
+                    mainHandler.post { fail(message) }
+                }
+            )
+        } else {
+            CameraStreamer(
+                context = applicationContext,
+                cameraId = camera.id,
+                mode = mode,
+                sender = frameSender,
+                onError = { message ->
+                    mainHandler.post { fail(message) }
+                }
+            )
+        }
+        source = videoSource
+        videoSource.start()
 
         updateNotification()
+    }
+
+    /** Resolve o modo pedido pelo extra `mode` (id novo ou label antigo). */
+    private fun resolveMode(camera: CameraInfo, requested: String?): Mode? {
+        if (requested.isNullOrBlank()) return camera.modes.firstOrNull()
+
+        camera.modes.firstOrNull { it.id == requested }?.let { return it }
+
+        // Compatibilidade: label antigo "WxH@FPS", sempre H.264.
+        camera.modes.firstOrNull {
+            it.codec == Codec.H264 && it.legacyLabel == requested
+        }?.let { return it }
+        return camera.modes.firstOrNull { it.label == requested }
+            ?: camera.modes.firstOrNull()
     }
 
     private fun fail(message: String) {
@@ -146,9 +171,9 @@ class StreamService : Service() {
         stopping = true
         Status.running = false
 
-        val currentStreamer = streamer
-        streamer = null
-        runCatching { currentStreamer?.stop() }
+        val currentSource = source
+        source = null
+        runCatching { currentSource?.stop() }
 
         val currentSender = sender
         sender = null
