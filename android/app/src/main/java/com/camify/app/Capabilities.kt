@@ -93,7 +93,7 @@ object Capabilities {
         BaseMode(640, 480, 2_000_000)
     )
 
-    private val RAW_BASES = listOf(640 to 480, 960 to 540)
+    private val RAW_BASES = listOf(1280 to 720, 960 to 540, 640 to 480)
 
     /** 60 primeiro; 30 como fallback. */
     private val FPS_CANDIDATES = listOf(60, 30)

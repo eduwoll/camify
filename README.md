@@ -65,6 +65,8 @@ docs/      medições e decisões
   ./scripts/reset-v4l2loopback.sh   # usa pkexec
   ```
 
+- **720p raw**: existe na lista, mas exige ~41,5 MB/s; satura o USB 2.0 e
+  fica com latência pior que H.264 1080p. Use USB 3.0 para esse modo.
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.

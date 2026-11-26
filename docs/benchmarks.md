@@ -53,6 +53,23 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## 720p raw no A57 (2026-11-26)
+
+| Métrica | Valor |
+|---|---|
+| Modo | 1280x720@30 raw NV12 |
+| Banda exigida | 41,5 MB/s (332 Mbps) |
+| Banda medida | ~40 MB/s (320 Mbps) |
+| fps no host | ~29 |
+| p50 sensor→host | ~176 ms |
+| p95 | ~218 ms |
+| Quedas | 0 (fila 2, último frame vence) |
+
+O USB 2.0/ADB entrega ~39–40 MB/s e o modo pede 41,5 MB/s, então o link fica
+saturado e o fps cai para ~29. Com fila 8 a latência crescia para 243 ms+;
+com fila 2 e descarte do frame antigo ela estabiliza em ~176 ms. Ainda assim é
+pior que H.264 1080p no A57 (~106 ms). 720p raw só compensa em USB 3.0.
+
 ## Enumeração de modos (2026-11-26)
 
 Os modos agora são derivados de `StreamConfigurationMap.getOutputMinFrameDuration`

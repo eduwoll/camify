@@ -32,7 +32,7 @@ class FrameSender(
     private val onError: (String) -> Unit
 ) {
     companion object {
-        private const val QUEUE_CAPACITY = 64
+        private const val QUEUE_CAPACITY = 2
         private const val MAX_INBOUND_PAYLOAD = 8 * 1024 * 1024
         private const val SEND_BUFFER = 512 * 1024
         private const val RECV_BUFFER = 64 * 1024
