@@ -188,6 +188,27 @@ pub fn is_keyframe(flags: u8) -> bool {
     flags & FLAG_KEYFRAME != 0
 }
 
+/// Retorna `true` se os dados já estão em Annex B (começam com start code).
+pub fn is_annexb(data: &[u8]) -> bool {
+    data.starts_with(&[0x00, 0x00, 0x00, 0x01]) || data.starts_with(&[0x00, 0x00, 0x01])
+}
+
+/// Normaliza H.264 para Annex B, aceitando AVCC ou Annex B na entrada.
+///
+/// Alguns encoders (Qualcomm/Samsung) emitem Annex B direto do MediaCodec,
+/// outros emitem AVCC. O daemon aceita os dois para não depender do aparelho.
+pub fn to_annexb(data: &[u8], out: &mut Vec<u8>) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    if is_annexb(data) {
+        out.extend_from_slice(data);
+        true
+    } else {
+        avcc_to_annexb(data, out)
+    }
+}
+
 /// Converte uma sequência de NALs em AVCC para Annex B, anexando em `out`.
 ///
 /// Cada NAL em AVCC é precedido por um tamanho de 4 bytes big-endian. A saída
@@ -547,6 +568,21 @@ mod tests {
         // Vazio é uma sequência válida de zero NALs.
         assert!(avcc_to_annexb(&[], &mut out));
         assert_eq!(out, original);
+    }
+
+    #[test]
+    fn to_annexb_aceita_annexb_e_avcc() {
+        let annexb = [0u8, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68];
+        let mut out = Vec::new();
+        assert!(is_annexb(&annexb));
+        assert!(to_annexb(&annexb, &mut out));
+        assert_eq!(out, annexb);
+
+        let avcc = [0u8, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 1, 0x68];
+        let mut out2 = Vec::new();
+        assert!(!is_annexb(&avcc));
+        assert!(to_annexb(&avcc, &mut out2));
+        assert_eq!(out2, [0u8, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68]);
     }
 
     #[test]

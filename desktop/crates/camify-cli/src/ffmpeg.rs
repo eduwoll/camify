@@ -11,12 +11,12 @@ pub const FFMPEG_ARGS: &[&str] = &[
     "-hide_banner",
     "-loglevel",
     "error",
-    "-fflags",
-    "nobuffer",
+    // `-fflags nobuffer` foi removido: com H.264 ele descarta quase todos os
+    // frames. O baixo atraso vem de low_delay + um único thread de decode.
     "-flags",
     "low_delay",
     "-probesize",
-    "32",
+    "32k",
     "-analyzeduration",
     "0",
     "-threads",

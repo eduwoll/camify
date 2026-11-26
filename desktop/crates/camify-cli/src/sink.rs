@@ -62,6 +62,7 @@ struct V4l2Format {
 
 // Garante em tempo de compilação que o layout bate com o esperado pelo kernel.
 const _: () = assert!(std::mem::size_of::<V4l2Format>() == V4L2_FORMAT_SIZE);
+const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() == 48);
 const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() <= V4L2_FORMAT_SIZE - 4);
 
 /// Sink efetivo dos frames NV12.

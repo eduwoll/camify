@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use camify_core::{
-    avcc_to_annexb, is_keyframe, ClockOffset, FrameFormat, FrameHeader, FrameType, LatencyStats,
-    RateCounter, HEADER_SIZE,
+    is_annexb, is_keyframe, to_annexb, ClockOffset, FrameFormat, FrameHeader, FrameType,
+    LatencyStats, RateCounter, HEADER_SIZE,
 };
 
 use crate::args::Args;
@@ -286,6 +286,7 @@ fn run_stream(
                 stdout,
                 sink,
                 frame_size,
+                ffmpeg_pid,
                 metrics_thread,
                 stop_thread,
                 error_thread,
@@ -296,7 +297,7 @@ fn run_stream(
         let metrics_thread = metrics.clone();
         let stop_thread = stop.clone();
         spawned = threads.spawn("stats", move || {
-            stats_loop(metrics_thread, stop_thread, ffmpeg_pid)
+            stats_loop(metrics_thread, stop_thread)
         });
     }
 
@@ -415,6 +416,9 @@ struct Metrics {
     video_bytes: AtomicU64,
     drops: AtomicU64,
     output_frames: AtomicU64,
+    /// CPU (utime+stime) do ffmpeg acumulada por frame decodificado, em µs.
+    decode_us: AtomicU64,
+    decode_frames: AtomicU64,
     clock_ready: AtomicBool,
     rtt_us: AtomicU64,
     latency: Mutex<LatencyStats>,
@@ -429,6 +433,8 @@ impl Metrics {
             video_bytes: AtomicU64::new(0),
             drops: AtomicU64::new(0),
             output_frames: AtomicU64::new(0),
+            decode_us: AtomicU64::new(0),
+            decode_frames: AtomicU64::new(0),
             clock_ready: AtomicBool::new(false),
             rtt_us: AtomicU64::new(0),
             latency: Mutex::new(LatencyStats::new()),
@@ -563,11 +569,13 @@ fn reader_loop(
                     continue;
                 }
 
+                let origem = if is_annexb(&payload) { "Annex B" } else { "AVCC" };
                 let mut converted = Vec::with_capacity(payload.len() + 8);
-                if avcc_to_annexb(&payload, &mut converted) && !converted.is_empty() {
+                if to_annexb(&payload, &mut converted) && !converted.is_empty() {
                     println!(
-                        "[csd] CODEC_CONFIG: {} bytes AVCC -> {} bytes Annex B",
+                        "[csd] CODEC_CONFIG: {} bytes {} -> {} bytes Annex B",
                         payload.len(),
+                        origem,
                         converted.len()
                     );
                     csd = Some(converted);
@@ -594,10 +602,11 @@ fn reader_loop(
                 }
 
                 annex.clear();
-                if !avcc_to_annexb(&payload, &mut annex) {
+                if !to_annexb(&payload, &mut annex) {
                     metrics.drops.fetch_add(1, Ordering::Relaxed);
                     eprintln!(
-                        "[vídeo] access unit AVCC inválido ({} bytes); pedindo keyframe",
+                        "[vídeo] access unit H.264 inválido ({} bytes, nem AVCC nem Annex B); \
+                         pedindo keyframe",
                         payload.len()
                     );
                     send_text(&tx, "request_keyframe");
@@ -779,11 +788,13 @@ fn output_loop(
     mut stdout: ChildStdout,
     mut sink: Sink,
     frame_size: usize,
+    ffmpeg_pid: u32,
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 ) {
     let mut frame = vec![0u8; frame_size];
+    let mut last_cpu_us = procstat::cpu_us(ffmpeg_pid);
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -792,6 +803,18 @@ fn output_loop(
 
         match stdout.read_exact(&mut frame) {
             Ok(()) => {
+                // Tempo de decode: CPU do ffmpeg (utime+stime) gasta até este
+                // frame sair do decoder, descontando a amostra anterior.
+                if let Some(cpu_now) = procstat::cpu_us(ffmpeg_pid) {
+                    if let Some(previous) = last_cpu_us {
+                        metrics
+                            .decode_us
+                            .fetch_add(cpu_now.saturating_sub(previous), Ordering::Relaxed);
+                        metrics.decode_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                    last_cpu_us = Some(cpu_now);
+                }
+
                 if let Err(err) = sink.write_frame(&frame) {
                     fail(
                         &stop,
@@ -818,13 +841,8 @@ fn output_loop(
 }
 
 /// Thread de estatísticas (amostra a cada 1 s, imprime a cada 2 s).
-///
-/// O tempo de decode é o custo de CPU do ffmpeg (utime + stime) dividido pelos
-/// frames decodificados no intervalo; não inclui espera de I/O nem fila.
-fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>, ffmpeg_pid: u32) {
+fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>) {
     let mut ticks: u64 = 0;
-    let mut last_cpu_us = procstat::cpu_us(ffmpeg_pid);
-    let mut last_decoded = metrics.output_frames.load(Ordering::Relaxed);
 
     loop {
         if !sleep_interruptible(STATS_PERIOD, Some(&stop)) {
@@ -838,34 +856,13 @@ fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>, ffmpeg_pid: u32) {
 
         // RateCounter é amostrado a cada 1 s; a impressão fica a cada 2 s.
         if ticks % 2 == 1 {
-            let cpu_now = procstat::cpu_us(ffmpeg_pid);
-            let decoded_now = metrics.output_frames.load(Ordering::Relaxed);
-
-            let decode_ms = match (cpu_now, last_cpu_us) {
-                (Some(current), Some(previous)) => {
-                    let frames = decoded_now.saturating_sub(last_decoded);
-                    if frames > 0 {
-                        Some(
-                            current.saturating_sub(previous) as f64
-                                / frames as f64
-                                / 1000.0,
-                        )
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            print_stats(&metrics, fps, kbps, decode_ms);
-            last_cpu_us = cpu_now;
-            last_decoded = decoded_now;
+            print_stats(&metrics, fps, kbps);
         }
         ticks = ticks.wrapping_add(1);
     }
 }
 
-fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, decode_ms: Option<f64>) {
+fn print_stats(metrics: &Metrics, fps: f64, kbps: f64) {
     let received = metrics.video_frames.load(Ordering::Relaxed);
     let decoded = metrics.output_frames.load(Ordering::Relaxed);
     let drops = metrics.drops.load(Ordering::Relaxed);
@@ -875,9 +872,15 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, decode_ms: Option<f64>) {
         (latency.p50(), latency.p95())
     };
 
-    let decode = match decode_ms {
-        Some(ms) => format!("{ms:5.2} ms"),
-        None => "  -- ms".to_string(),
+    let decode_frames = metrics.decode_frames.swap(0, Ordering::Relaxed);
+    let decode_us = metrics.decode_us.swap(0, Ordering::Relaxed);
+    let decode = if decode_frames > 0 {
+        format!(
+            "{:5.2} ms",
+            (decode_us as f64 / decode_frames as f64) / 1000.0
+        )
+    } else {
+        "  -- ms".to_string()
     };
 
     let rtt = if metrics.clock_ready.load(Ordering::Relaxed) {
