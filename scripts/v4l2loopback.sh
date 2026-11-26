@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Carrega o v4l2loopback como /dev/video10 com o rótulo "Camify".
-# Precisa de root apenas na primeira vez (ou após reboot).
+# Usa pkexec (polkit) para obter root; nunca sudo.
 set -euo pipefail
 
 VIDEO_NR="${VIDEO_NR:-10}"
@@ -15,12 +15,18 @@ fi
 
 if [ "$(id -u)" -eq 0 ]; then
   $CMD
-elif sudo -n true 2>/dev/null; then
-  sudo $CMD
+elif command -v pkexec >/dev/null 2>&1; then
+  pkexec sh -c "$CMD"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "pkexec retornou $rc (126 = autorização negada/cancelada)."
+    echo "Execute manualmente: pkexec sh -c '$CMD'"
+    exit "$rc"
+  fi
 else
-  echo "O módulo v4l2loopback precisa ser carregado com root. Execute:"
+  echo "O módulo v4l2loopback precisa de root. Execute:"
   echo
-  echo "  sudo $CMD"
+  echo "  pkexec sh -c '$CMD'"
   echo
   echo "Depois confirme com: ls -l $DEV"
   exit 1

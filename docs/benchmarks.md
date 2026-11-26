@@ -99,7 +99,7 @@ baixa latência e para links USB 3.0 no futuro.
 
 ## Pendente
 
-- Sink `v4l2loopback` (aguardando carregar o módulo com `sudo`).
+- Sink `v4l2loopback` (carregado com `pkexec`).
 - Glass-to-glass físico (câmera de 240 fps ou LED + fotodiodo).
 - Comparação de tuning do encoder (`latency=0`, `TEMPLATE_RECORD`, operating rate).
 

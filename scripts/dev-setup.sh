@@ -17,7 +17,7 @@ check() {
 }
 
 check "adb" adb "instale android-tools-adb"
-check "ffmpeg" ffmpeg "sudo apt install ffmpeg"
+check "ffmpeg" ffmpeg "instale ffmpeg pelo gerenciador de pacotes"
 check "java" java "instale JDK 17"
 check "cargo" cargo "curl https://sh.rustup.rs -sSf | sh"
 check "gradle wrapper" ./scripts/build-android.sh "wrapper em android/gradlew"

@@ -82,5 +82,5 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - Sem root; UVC nativo fica fora do escopo.
 - H.264 é o caminho principal em USB 2.0; raw só em resoluções pequenas.
 - Teto do S20 FE no Camera2: **1080p30** (120/240 fps só em sessão high-speed restrita).
-- v4l2loopback exige `sudo` para carregar; script com `pkexec`/`modprobe.d`.
+- v4l2loopback exige root (`pkexec`); script e `modprobe.d`.
 - Rust sem dependências externas no M1 para não depender de crates.io.

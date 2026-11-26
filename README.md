@@ -15,7 +15,7 @@ O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
 
 - Android 11+ (testado em Galaxy S20 FE 5G, Android 13)
 - `adb` no host e depuração USB ativada
-- Linux com `v4l2loopback` (o módulo precisa ser carregado com `sudo`)
+- Linux com `v4l2loopback` (o módulo precisa ser carregado com `pkexec`)
 - `ffmpeg` no host
 - Rust stable e JDK 17 para compilar
 
@@ -23,7 +23,7 @@ O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
 
 ```bash
 # 1. câmera virtual
-./scripts/v4l2loopback.sh          # mostra o comando sudo se necessário
+./scripts/v4l2loopback.sh          # usa pkexec; mostra o comando se necessário
 
 # 2. app Android
 ./scripts/build-android.sh

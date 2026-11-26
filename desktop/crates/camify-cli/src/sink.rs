@@ -193,7 +193,7 @@ fn open_error(path: &str, err: &io::Error) -> String {
          Verifique se o módulo v4l2loopback está carregado e se você tem \
          acesso ao grupo `video`:\n    \
          ./scripts/v4l2loopback.sh\n    \
-         sudo usermod -aG video \"$USER\"   # depois faça logout/login",
+         pkexec usermod -aG video \"$USER\"   # depois faça logout/login",
         err.raw_os_error().unwrap_or(-1)
     )
 }
@@ -205,7 +205,7 @@ fn sfmt_error(path: &str, err: &io::Error) -> String {
          Carregue/recrie o dispositivo com:\n    \
          ./scripts/v4l2loopback.sh\n  \
          ou, manualmente:\n    \
-         sudo modprobe v4l2loopback video_nr=10 card_label=Camify \
+         pkexec modprobe v4l2loopback video_nr=10 card_label=Camify \
          exclusive_caps=1 max_buffers=4",
         err.raw_os_error().unwrap_or(-1)
     )
