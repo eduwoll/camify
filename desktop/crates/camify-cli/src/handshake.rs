@@ -11,6 +11,86 @@ const MAX_LINE: usize = 8192;
 /// Quantidade máxima de linhas antes da linha vazia.
 const MAX_LINES: usize = 128;
 
+/// Codec efetivo do stream, derivado do handshake.
+///
+/// O protocolo usa `codec=avc|raw`; os itens de `mode`/`modes` usam
+/// `h264|raw`. Ambos são aceitos e normalizados para este enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCodec {
+    /// H.264 (Annex B ou AVCC), decodificado pelo ffmpeg.
+    H264,
+    /// NV12 compacto, escrito direto no sink.
+    Raw,
+}
+
+impl StreamCodec {
+    /// Interpreta um valor de codec do handshake.
+    ///
+    /// Aceita `avc`/`h264` (equivalentes, por compatibilidade) e `raw`.
+    /// Valores desconhecidos retornam `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "avc" | "h264" => Some(Self::H264),
+            "raw" => Some(Self::Raw),
+            _ => None,
+        }
+    }
+
+    /// Nome curto para logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Raw => "NV12 raw",
+        }
+    }
+}
+
+/// Um modo suportado, no formato `WxH@FPS:BITRATE[:CODEC]`.
+///
+/// O terceiro campo (`CODEC`) é opcional por retrocompatibilidade: quando
+/// ausente, assume-se H.264, que era o único caminho do M1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub bitrate: u32,
+    pub codec: StreamCodec,
+}
+
+impl StreamMode {
+    /// Faz o parsing de um item `WxH@FPS:BITRATE[:CODEC]`.
+    ///
+    /// Retorna `None` para qualquer item malformado, sem entrar em pânico.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let (size, rest) = value.split_once(':')?;
+        let (dimensions, fps) = size.split_once('@')?;
+        let (width, height) = dimensions.split_once('x')?;
+
+        let width: u32 = width.trim().parse().ok()?;
+        let height: u32 = height.trim().parse().ok()?;
+        let fps: f64 = fps.trim().parse().ok()?;
+        if !fps.is_finite() || fps <= 0.0 {
+            return None;
+        }
+
+        let (bitrate, codec) = match rest.split_once(':') {
+            Some((bitrate, codec)) => (bitrate.trim().parse().ok()?, StreamCodec::parse(codec)?),
+            // Handshakes antigos: sem o campo de codec, assumem H.264.
+            None => (rest.trim().parse().ok()?, StreamCodec::H264),
+        };
+
+        Some(Self {
+            width,
+            height,
+            fps,
+            bitrate,
+            codec,
+        })
+    }
+}
+
 /// Handshake já validado. Os campos desconhecidos são preservados.
 #[derive(Debug, Clone)]
 pub struct Handshake {
@@ -23,6 +103,47 @@ impl Handshake {
     /// Valor de um campo (chaves são normalizadas para minúsculas).
     pub fn field(&self, key: &str) -> Option<&str> {
         self.fields.get(&key.to_ascii_lowercase()).map(String::as_str)
+    }
+
+    /// Codec declarado explicitamente em `codec=`, se reconhecido.
+    ///
+    /// `None` cobre tanto a ausência do campo quanto um valor desconhecido;
+    /// nesse caso o chamador pode usar [`Self::codec_hint`] ou o formato do
+    /// primeiro frame como fallback.
+    pub fn declared_codec(&self) -> Option<StreamCodec> {
+        self.field("codec").and_then(StreamCodec::parse)
+    }
+
+    /// Modo ativo em `mode=`, se presente e válido.
+    pub fn mode(&self) -> Option<StreamMode> {
+        self.field("mode").and_then(StreamMode::parse)
+    }
+
+    /// Lista de modos de `modes=`, ignorando itens malformados.
+    pub fn modes(&self) -> Vec<StreamMode> {
+        self.field("modes")
+            .map(|value| value.split(',').filter_map(StreamMode::parse).collect())
+            .unwrap_or_default()
+    }
+
+    /// Pista de codec sem precisar ler frames.
+    ///
+    /// Prefere `codec`; se ausente, usa o codec do `mode` ativo; por fim,
+    /// o primeiro item de `modes`. `None` significa que o handshake não traz
+    /// nenhuma informação de codec e a sessão deve olhar o primeiro frame.
+    pub fn codec_hint(&self) -> Option<StreamCodec> {
+        self.declared_codec()
+            .or_else(|| self.mode().map(|mode| mode.codec))
+            .or_else(|| {
+                self.field("modes")
+                    .and_then(|value| value.split(',').find_map(StreamMode::parse))
+                    .map(|mode| mode.codec)
+            })
+    }
+
+    /// Codec ativo, com fallback final para H.264 (comportamento do M1).
+    pub fn active_codec(&self) -> StreamCodec {
+        self.codec_hint().unwrap_or(StreamCodec::H264)
     }
 
     /// Campo numérico `u32`, se presente e válido.
@@ -181,5 +302,97 @@ mod tests {
     fn rejeita_sem_linha_vazia() {
         let data = b"CAMIFY 1\nwidth=1920\nheight=1080\n";
         assert!(read(&mut Cursor::new(data)).is_err());
+    }
+
+    #[test]
+    fn handshake_novo_com_codec_e_modos() {
+        let data = b"CAMIFY 1\n\
+                     width=1920\nheight=1080\nfps=30\nbitrate=8000000\n\
+                     codec=avc\n\
+                     mode=1920x1080@30:8000000:h264\n\
+                     modes=1920x1080@30:8000000:h264,960x540@30:23328000:raw\n\n";
+        let handshake = read(&mut Cursor::new(data)).expect("handshake válido");
+
+        assert_eq!(handshake.declared_codec(), Some(StreamCodec::H264));
+        assert_eq!(handshake.active_codec(), StreamCodec::H264);
+
+        let mode = handshake.mode().expect("mode válido");
+        assert_eq!(mode.width, 1920);
+        assert_eq!(mode.height, 1080);
+        assert_eq!(mode.fps, 30.0);
+        assert_eq!(mode.bitrate, 8_000_000);
+        assert_eq!(mode.codec, StreamCodec::H264);
+
+        let modes = handshake.modes();
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].codec, StreamCodec::H264);
+        assert_eq!(modes[1].width, 960);
+        assert_eq!(modes[1].height, 540);
+        assert_eq!(modes[1].bitrate, 23_328_000);
+        assert_eq!(modes[1].codec, StreamCodec::Raw);
+    }
+
+    #[test]
+    fn handshake_antigo_sem_codec_assume_h264() {
+        let data = b"CAMIFY 1\n\
+                     width=1920\nheight=1080\nfps=30\nbitrate=8000000\n\
+                     mode=1920x1080@30:8000000\n\
+                     modes=1920x1080@30:8000000,1280x720@30:4000000\n\n";
+        let handshake = read(&mut Cursor::new(data)).expect("handshake válido");
+
+        assert_eq!(handshake.declared_codec(), None);
+        assert_eq!(handshake.codec_hint(), Some(StreamCodec::H264));
+        assert_eq!(handshake.active_codec(), StreamCodec::H264);
+
+        let modes = handshake.modes();
+        assert_eq!(modes.len(), 2);
+        assert!(modes.iter().all(|mode| mode.codec == StreamCodec::H264));
+    }
+
+    #[test]
+    fn handshake_raw_com_modo_raw() {
+        let data = b"CAMIFY 1\n\
+                     width=640\nheight=480\nfps=30\nbitrate=13824000\n\
+                     codec=raw\n\
+                     mode=640x480@30:13824000:raw\n\
+                     modes=640x480@30:13824000:raw,960x540@30:23328000:raw\n\n";
+        let handshake = read(&mut Cursor::new(data)).expect("handshake válido");
+
+        assert_eq!(handshake.declared_codec(), Some(StreamCodec::Raw));
+        assert_eq!(handshake.active_codec(), StreamCodec::Raw);
+        assert_eq!(handshake.mode().map(|mode| mode.codec), Some(StreamCodec::Raw));
+        assert!(handshake
+            .modes()
+            .iter()
+            .all(|mode| mode.codec == StreamCodec::Raw));
+    }
+
+    #[test]
+    fn codec_ausente_sem_modo_fica_sem_pista() {
+        let data = b"CAMIFY 1\nwidth=640\nheight=480\n\n";
+        let handshake = read(&mut Cursor::new(data)).expect("handshake válido");
+
+        // Sem `codec`, `mode` ou `modes`, a sessão decide pelo 1º frame.
+        assert_eq!(handshake.declared_codec(), None);
+        assert_eq!(handshake.codec_hint(), None);
+        assert_eq!(handshake.active_codec(), StreamCodec::H264);
+    }
+
+    #[test]
+    fn parse_de_modos_aceita_aliases_e_rejeita_invalidos() {
+        assert_eq!(StreamCodec::parse("avc"), Some(StreamCodec::H264));
+        assert_eq!(StreamCodec::parse("H264"), Some(StreamCodec::H264));
+        assert_eq!(StreamCodec::parse("RAW"), Some(StreamCodec::Raw));
+        assert_eq!(StreamCodec::parse("vp9"), None);
+
+        let mode = StreamMode::parse("960x540@30:23328000:raw").expect("modo raw");
+        assert_eq!(mode.codec, StreamCodec::Raw);
+        assert_eq!(mode.fps, 30.0);
+
+        assert!(StreamMode::parse("960x540@30").is_none());
+        assert!(StreamMode::parse("960x540@0:1000:raw").is_none());
+        assert!(StreamMode::parse("960x540@30:1000:vp9").is_none());
+        assert!(StreamMode::parse("960x540:1000:h264").is_none());
+        assert!(StreamMode::parse("960X540@30:1000").is_none());
     }
 }

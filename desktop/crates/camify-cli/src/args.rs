@@ -10,8 +10,9 @@ pub const DEFAULT_V4L2: &str = "/dev/video10";
 pub const USAGE: &str = "\
 camifyd — daemon desktop do Camify
 
-Recebe H.264 do app Android via `adb forward`, decodifica com ffmpeg e
-publica NV12 em um dispositivo v4l2loopback (câmera virtual).
+Recebe H.264 ou NV12 raw do app Android via `adb forward`, decodifica o
+H.264 com ffmpeg quando necessário e publica NV12 em um dispositivo
+v4l2loopback (câmera virtual).
 
 USO:
     camifyd [OPÇÕES]
@@ -21,7 +22,7 @@ OPÇÕES:
     --v4l2 <DISPOSITIVO>
                        Sink v4l2loopback (padrão: /dev/video10)
     --device <SERIAL>  Serial do aparelho para `adb -s <SERIAL>`
-    --dry-run          Decodifica e descarta os frames (não abre o v4l2)
+    --dry-run          Processa e descarta os frames (não abre o v4l2)
     --launch           Inicia o app Camify no celular com autostart
     -h, --help         Mostra esta ajuda
 

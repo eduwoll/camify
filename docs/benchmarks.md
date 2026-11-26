@@ -53,12 +53,32 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Modo raw NV12 (2026-11-26)
+
+S20 FE expõe raw 640×480 (960×540 não está na lista de `YUV_420_888`).
+
+| Métrica | 640×480@30 raw | 1920×1080@30 H.264 |
+|---|---|---|
+| fps | 30 | 30 |
+| Banda | 110–113 Mbps | 8–9 Mbps |
+| `send_lat` no aparelho | 57–60 ms | 55–58 ms |
+| p50 sensor→host | 72–74 ms | 56–59 ms |
+| Decode no host | nenhum | ~22 ms |
+| Glass-to-glass estimado | ~73 ms | ~80 ms |
+
+O frame raw de 460.800 bytes leva ~15 ms para atravessar o ADB/USB 2.0
+(24 MB/s). Por isso o ganho de latência sobre o H.264 é pequeno, com qualidade
+muito menor. O H.264 1080p continua sendo o padrão; o raw fica como opção de
+baixa latência e para links USB 3.0 no futuro.
+
 ## Sink v4l2loopback (2026-11-26)
 
 - Módulo: `v4l2loopback video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=4`.
 - Formato anunciado: `nv12 1920x1080` (confirmado por `ffmpeg -list_formats`).
 - `ffmpeg` capturou 1 frame → PNG 1920x1080 válido (imagem real da câmera).
 - GStreamer (`v4l2src num-buffers=30 ! fakesink`) consumiu 30 buffers sem erro.
+- Após um kill do daemon durante a escrita, o loopback pode ficar sem CAPTURE;
+  recarregar o módulo resolve. Evitar matar o daemon no meio de um capture.
 - Bugs encontrados e corrigidos:
   * `struct v4l2_format` precisa da união no offset **8** (padding de 4 bytes);
     com offset 4 o kernel lia `1080x8192`.

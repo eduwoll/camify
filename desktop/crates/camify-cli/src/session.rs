@@ -1,14 +1,16 @@
-//! Ciclo de vida de uma sessão: adb -> handshake -> ffmpeg -> sink.
+//! Ciclo de vida de uma sessão: adb -> handshake -> (ffmpeg | raw) -> sink.
 //!
-//! Cada sessão cria as threads de leitura do socket, escrita no socket (PING e
-//! comandos), saída do ffmpeg (sink v4l2) e estatísticas. Qualquer falha levanta
-//! a flag `stop`; o `run` então faz o teardown ordenado (mata o ffmpeg, derruba
-//! o socket e junta as threads) e devolve o motivo. O loop externo em `main`
-//! reconecta após 2 s.
+//! No codec H.264 o vídeo passa pelo ffmpeg; em NV12 raw o leitor escreve
+//! direto no sink, sem processo de decode. Cada sessão cria as threads de
+//! leitura do socket, escrita no socket (PING e comandos), saída do ffmpeg
+//! (quando houver) e estatísticas. Qualquer falha levanta a flag `stop`; o
+//! `run` então faz o teardown ordenado (mata o ffmpeg, derruba o socket e
+//! junta as threads) e devolve o motivo. O loop externo em `main` reconecta
+//! após 2 s.
 
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::process::{ChildStdin, ChildStdout};
+use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,7 +23,7 @@ use camify_core::{
 };
 
 use crate::args::Args;
-use crate::handshake::{self, Handshake};
+use crate::handshake::{self, Handshake, StreamCodec};
 use crate::sink::Sink;
 use crate::util::{lock, sleep_interruptible, unix_us};
 use crate::{adb, ffmpeg, procstat, signals};
@@ -32,6 +34,9 @@ const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Fatia de espera usada ao sondar o primeiro frame quando o handshake não
+/// declara codec. Mantém Ctrl+C responsivo mesmo sem tráfego.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Tentativas de conexão ao socket encaminhado pelo adb.
 const CONNECT_ATTEMPTS: usize = 10;
 /// Intervalo entre tentativas de conexão.
@@ -165,7 +170,7 @@ fn connect_with_retry(port: u16) -> Result<TcpStream, String> {
 fn run_stream(
     args: &Args,
     stream: TcpStream,
-    reader: BufReader<TcpStream>,
+    mut reader: BufReader<TcpStream>,
     handshake: Handshake,
 ) -> SessionEnd {
     let width = handshake.u32_field("width").unwrap_or(0);
@@ -181,59 +186,100 @@ fn run_stream(
             "resolução {width}x{height} não cabe nos campos u16 do header"
         ));
     }
-    if width % 2 != 0 || height % 2 != 0 {
-        return SessionEnd::Failed(format!(
-            "resolução {width}x{height} é ímpar; NV12 exige largura/altura pares"
-        ));
-    }
 
-    let frame_size = match (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(3))
-        .map(|value| value / 2)
-    {
-        Some(size) if size > 0 => size,
-        _ => return SessionEnd::Failed("tamanho de frame NV12 inválido".to_string()),
-    };
-
-    print_session_header(args, &handshake, frame_size);
-
-    let sink = match Sink::open(&args.v4l2, width, height, args.dry_run) {
-        Ok(sink) => sink,
+    let frame_size = match nv12_frame_size(width, height) {
+        Ok(size) => size,
         Err(message) => return SessionEnd::Failed(message),
     };
 
-    let mut child = match ffmpeg::spawn() {
-        Ok(child) => child,
-        Err(message) => return SessionEnd::Failed(message),
-    };
-
-    let stdin = match child.stdin.take() {
-        Some(stdin) => stdin,
-        None => {
-            ffmpeg::kill(&mut child);
-            return SessionEnd::Failed("ffmpeg não expôs stdin".to_string());
+    // O codec vem do handshake. Se ele não trouxer nenhuma pista (`codec`,
+    // `mode` nem `modes`), olhamos o formato do primeiro frame. O frame
+    // sondado é preservado e processado normalmente depois, sem perda.
+    let (codec, pending) = if handshake.codec_hint().is_some() {
+        (handshake.active_codec(), None)
+    } else {
+        match probe_codec(&mut reader) {
+            Ok(probe) => (probe.codec, probe.pending),
+            Err(message) => return SessionEnd::Failed(message),
         }
     };
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            ffmpeg::kill(&mut child);
-            return SessionEnd::Failed("ffmpeg não expôs stdout".to_string());
+
+    print_session_header(args, &handshake, frame_size, codec);
+
+    // O sink é aberto com as dimensões do handshake nos dois caminhos.
+    let mut sink = match Sink::open(&args.v4l2, width, height, args.dry_run) {
+        Ok(sink) => Some(sink),
+        Err(message) => return SessionEnd::Failed(message),
+    };
+
+    let mut child: Option<Child> = None;
+    let mut output: Option<(ChildStdout, Sink, u32)> = None;
+
+    let target = match codec {
+        StreamCodec::H264 => {
+            let mut spawned = match ffmpeg::spawn() {
+                Ok(child) => child,
+                Err(message) => return SessionEnd::Failed(message),
+            };
+
+            let stdin = match spawned.stdin.take() {
+                Some(stdin) => stdin,
+                None => {
+                    ffmpeg::kill(&mut spawned);
+                    return SessionEnd::Failed("ffmpeg não expôs stdin".to_string());
+                }
+            };
+            let stdout = match spawned.stdout.take() {
+                Some(stdout) => stdout,
+                None => {
+                    ffmpeg::kill(&mut spawned);
+                    return SessionEnd::Failed("ffmpeg não expôs stdout".to_string());
+                }
+            };
+            let pid = spawned.id();
+            let sink_out = match sink.take() {
+                Some(sink) => sink,
+                None => {
+                    ffmpeg::kill(&mut spawned);
+                    return SessionEnd::Failed("sink de vídeo indisponível".to_string());
+                }
+            };
+
+            child = Some(spawned);
+            output = Some((stdout, sink_out, pid));
+            VideoTarget::H264 {
+                ffmpeg_in: stdin,
+                csd: None,
+                awaiting_keyframe: true,
+            }
+        }
+
+        StreamCodec::Raw => {
+            let sink_raw = match sink.take() {
+                Some(sink) => sink,
+                None => return SessionEnd::Failed("sink de vídeo indisponível".to_string()),
+            };
+            println!("[raw] NV12 direto no sink, sem ffmpeg ({width}x{height})");
+            VideoTarget::Raw {
+                sink: sink_raw,
+                frame_size,
+                width,
+                height,
+            }
         }
     };
 
     let writer_stream = match stream.try_clone() {
         Ok(socket) => socket,
         Err(err) => {
-            ffmpeg::kill(&mut child);
+            kill_child(&mut child);
             return SessionEnd::Failed(format!("não foi possível clonar o socket: {err}"));
         }
     };
     let shutdown_stream = match stream.try_clone() {
         Ok(socket) => socket,
         Err(err) => {
-            ffmpeg::kill(&mut child);
+            kill_child(&mut child);
             return SessionEnd::Failed(format!("não foi possível clonar o socket: {err}"));
         }
     };
@@ -243,7 +289,6 @@ fn run_stream(
     let stop = Arc::new(AtomicBool::new(false));
     let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let metrics = Arc::new(Metrics::new());
-    let ffmpeg_pid = child.id();
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let mut threads = ThreadPool::new();
@@ -264,7 +309,8 @@ fn run_stream(
         spawned = threads.spawn("socket-reader", move || {
             reader_loop(
                 reader,
-                stdin,
+                target,
+                pending,
                 tx_thread,
                 metrics_thread,
                 stop_thread,
@@ -277,27 +323,29 @@ fn run_stream(
         let stop_thread = stop.clone();
         spawned = threads.spawn("ping", move || ping_loop(tx_thread, stop_thread));
     }
-    if spawned {
-        let metrics_thread = metrics.clone();
-        let stop_thread = stop.clone();
-        let error_thread = error.clone();
-        spawned = threads.spawn("ffmpeg-out", move || {
-            output_loop(
-                stdout,
-                sink,
-                frame_size,
-                ffmpeg_pid,
-                metrics_thread,
-                stop_thread,
-                error_thread,
-            )
-        });
+    if let Some((stdout, sink_out, ffmpeg_pid)) = output {
+        if spawned {
+            let metrics_thread = metrics.clone();
+            let stop_thread = stop.clone();
+            let error_thread = error.clone();
+            spawned = threads.spawn("ffmpeg-out", move || {
+                output_loop(
+                    stdout,
+                    sink_out,
+                    frame_size,
+                    ffmpeg_pid,
+                    metrics_thread,
+                    stop_thread,
+                    error_thread,
+                )
+            });
+        }
     }
     if spawned {
         let metrics_thread = metrics.clone();
         let stop_thread = stop.clone();
         spawned = threads.spawn("stats", move || {
-            stats_loop(metrics_thread, stop_thread)
+            stats_loop(metrics_thread, stop_thread, codec)
         });
     }
 
@@ -329,18 +377,23 @@ fn run_stream(
     }
 
     // Teardown ordenado: para as threads, derruba o socket e mata o ffmpeg
-    // (isso desbloqueia leituras/escritas pendentes nos pipes).
+    // (isso desbloqueia leituras/escritas pendentes nos pipes). No raw não
+    // existe ffmpeg, então `child` é `None`.
     stop.store(true, Ordering::SeqCst);
     let _ = shutdown_stream.shutdown(Shutdown::Both);
-    ffmpeg::kill(&mut child);
+    kill_child(&mut child);
     threads.join_all();
 
     let received = metrics.video_frames.load(Ordering::Relaxed);
-    let decoded = metrics.output_frames.load(Ordering::Relaxed);
+    let output_frames = metrics.output_frames.load(Ordering::Relaxed);
     let drops = metrics.drops.load(Ordering::Relaxed);
     let bytes = metrics.video_bytes.load(Ordering::Relaxed);
+    let label = match codec {
+        StreamCodec::H264 => "decodificados",
+        StreamCodec::Raw => "na saída",
+    };
     println!(
-        "[sessão] encerrada — {decoded} frames decodificados, {received} \
+        "[sessão] encerrada — {output_frames} frames {label}, {received} \
          recebidos, {drops} quedas, {bytes} bytes de vídeo"
     );
 
@@ -354,12 +407,30 @@ fn run_stream(
     }
 }
 
+/// Mata o ffmpeg, se houver um processo em execução.
+fn kill_child(child: &mut Option<Child>) {
+    if let Some(mut child) = child.take() {
+        ffmpeg::kill(&mut child);
+    }
+}
+
 /// Imprime um resumo legível do handshake.
-fn print_session_header(args: &Args, handshake: &Handshake, frame_size: usize) {
+fn print_session_header(
+    args: &Args,
+    handshake: &Handshake,
+    frame_size: usize,
+    codec: StreamCodec,
+) {
     let show = |key: &str| handshake.field(key).unwrap_or("?");
     let fps = match handshake.f64_field("fps") {
         Some(value) => format!("{value}"),
         None => "?".to_string(),
+    };
+    let parsed_modes = handshake.modes();
+    let modes_text = if parsed_modes.is_empty() {
+        show("modes").to_string()
+    } else {
+        format!("{} ({} válido(s))", show("modes"), parsed_modes.len())
     };
     let border = "─".repeat(72);
 
@@ -385,12 +456,20 @@ fn print_session_header(args: &Args, handshake: &Handshake, frame_size: usize) {
         fps
     );
     println!(
-        " modo        : {}   codec: {}",
+        " modo        : {}   codec: {} (efetivo: {})",
         show("mode"),
-        show("codec")
+        show("codec"),
+        codec.name()
     );
-    println!(" modos       : {}", show("modes"));
+    println!(" modos       : {modes_text}");
     println!(" bitrate     : {}", show("bitrate"));
+    println!(
+        " caminho     : {}",
+        match codec {
+            StreamCodec::H264 => "ffmpeg (decode H.264 -> NV12)",
+            StreamCodec::Raw => "raw NV12 (escrita direta, sem ffmpeg)",
+        }
+    );
     println!(
         " adb         : {}",
         args.device.as_deref().unwrap_or("(dispositivo único)")
@@ -407,6 +486,256 @@ fn print_session_header(args: &Args, handshake: &Handshake, frame_size: usize) {
     );
     println!(" frame       : {frame_size} bytes NV12");
     println!("{border}\n");
+}
+
+/// Calcula o tamanho de um frame NV12 compacto (`w*h*3/2`).
+///
+/// NV12 exige dimensões pares e positivas. Erros são devolvidos como texto
+/// para que a sessão possa encerrar com uma mensagem clara.
+fn nv12_frame_size(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("handshake sem width/height válidos (esperado inteiros > 0)".to_string());
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "resolução {width}x{height} é ímpar; NV12 exige largura/altura pares"
+        ));
+    }
+
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .map(|value| value / 2)
+        .filter(|size| *size > 0)
+        .ok_or_else(|| "tamanho de frame NV12 inválido".to_string())
+}
+
+/// Confere se o payload recebido tem exatamente o tamanho de um frame NV12.
+fn validate_nv12_payload(payload_len: usize, frame_size: usize) -> Result<(), String> {
+    if payload_len == frame_size {
+        Ok(())
+    } else {
+        Err(format!(
+            "frame NV12 com {payload_len} bytes; esperado {frame_size} (w*h*3/2)"
+        ))
+    }
+}
+
+/// Primeiro frame lido durante a sondagem de codec.
+struct Probe {
+    codec: StreamCodec,
+    pending: Option<(FrameHeader, Vec<u8>)>,
+}
+
+/// Decide o codec pelo formato do primeiro frame, quando o handshake não
+/// informa `codec`, `mode` nem `modes`.
+///
+/// A leitura usa timeout curto para manter Ctrl+C responsivo; frames de
+/// controle (TEXT/PING/PONG) são consumidos e apenas o primeiro VIDEO ou
+/// CODEC_CONFIG é preservado para o leitor normal.
+fn probe_codec(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
+    reader
+        .get_ref()
+        .set_read_timeout(Some(PROBE_TIMEOUT))
+        .map_err(|e| format!("não foi possível configurar o timeout da sondagem: {e}"))?;
+
+    let result = probe_loop(reader);
+
+    reader
+        .get_ref()
+        .set_read_timeout(None)
+        .map_err(|e| format!("não foi possível remover o timeout da sondagem: {e}"))?;
+
+    result
+}
+
+fn probe_loop(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
+    loop {
+        if signals::requested() {
+            return Err("encerrado por sinal".to_string());
+        }
+
+        let mut raw_header = [0u8; HEADER_SIZE];
+        match read_exact_interruptible(reader, &mut raw_header) {
+            Ok(true) => {}
+            Ok(false) => return Err("conexão encerrada antes do primeiro frame".to_string()),
+            Err(err) => return Err(format!("falha ao ler o primeiro frame: {err}")),
+        }
+
+        let header = FrameHeader::parse(&raw_header).ok_or_else(|| {
+            "header inválido durante a sondagem; stream dessincronizado".to_string()
+        })?;
+
+        let payload_size = header.payload_size as usize;
+        if payload_size > MAX_PAYLOAD {
+            return Err(format!(
+                "payload de {payload_size} bytes excede o limite de {MAX_PAYLOAD}"
+            ));
+        }
+
+        let mut payload = vec![0u8; payload_size];
+        match read_exact_interruptible(reader, &mut payload) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                return Err("conexão encerrada no meio do primeiro frame".to_string());
+            }
+        }
+
+        match header.type_ {
+            FrameType::Video => {
+                let codec = match header.format {
+                    FrameFormat::H264 => StreamCodec::H264,
+                    FrameFormat::Nv12 => StreamCodec::Raw,
+                    FrameFormat::None => {
+                        return Err(
+                            "primeiro frame VIDEO sem formato definido; impossível escolher o caminho"
+                                .to_string(),
+                        );
+                    }
+                };
+                return Ok(Probe {
+                    codec,
+                    pending: Some((header, payload)),
+                });
+            }
+            FrameType::CodecConfig => {
+                // CSD só existe no caminho H.264.
+                return Ok(Probe {
+                    codec: StreamCodec::H264,
+                    pending: Some((header, payload)),
+                });
+            }
+            FrameType::Text => {
+                let text = String::from_utf8_lossy(&payload);
+                println!("[texto do dispositivo] {}", text.trim());
+            }
+            FrameType::Ping | FrameType::Pong => {
+                // Controle consumido antes de o relógio ser inicializado;
+                // uma amostra perdida não afeta o restante da sessão.
+            }
+        }
+    }
+}
+
+/// Lê exatamente `buf.len()` bytes, mantendo o progresso em timeouts.
+///
+/// Retorna `Ok(false)` em EOF limpo antes de qualquer byte. Usado apenas na
+/// sondagem, onde o socket tem timeout curto para manter Ctrl+C responsivo.
+fn read_exact_interruptible<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0usize;
+
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "frame truncado (EOF no meio)",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if signals::requested() {
+                    return Err(io::Error::new(
+                        ErrorKind::Interrupted,
+                        "encerrado por sinal",
+                    ));
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(true)
+}
+
+/// Destino dos frames de vídeo, escolhido pelo codec ativo.
+enum VideoTarget {
+    /// H.264: converte para Annex B e alimenta o ffmpeg.
+    H264 {
+        ffmpeg_in: ChildStdin,
+        csd: Option<Vec<u8>>,
+        awaiting_keyframe: bool,
+    },
+    /// Raw: escreve NV12 compacto direto no sink.
+    Raw {
+        sink: Sink,
+        frame_size: usize,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Lê um frame completo (header + payload) reutilizando `payload`.
+///
+/// Retorna `Ok(None)` em EOF limpo antes do header. Erros de protocolo vêm
+/// como `InvalidData` com uma mensagem já pronta para o usuário.
+fn read_frame<R: Read>(
+    reader: &mut R,
+    payload: &mut Vec<u8>,
+) -> io::Result<Option<FrameHeader>> {
+    let raw_header = match read_header(reader)? {
+        Some(header) => header,
+        None => return Ok(None),
+    };
+
+    let header = FrameHeader::parse(&raw_header).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidData,
+            "header inválido (magic/versão/tipo/formato); stream dessincronizado",
+        )
+    })?;
+
+    let payload_size = header.payload_size as usize;
+    if payload_size > MAX_PAYLOAD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("payload de {payload_size} bytes excede o limite de {MAX_PAYLOAD}"),
+        ));
+    }
+
+    payload.resize(payload_size, 0);
+    reader.read_exact(payload)?;
+    Ok(Some(header))
+}
+
+/// Atualiza bytes/fps, quedas e latência de chegada de um frame de vídeo.
+fn record_video_frame(
+    metrics: &Metrics,
+    clock: &ClockOffset,
+    header: &FrameHeader,
+    payload_len: usize,
+    last_frame_id: &mut Option<u32>,
+) {
+    // Detecta perdas pelo salto de frame_id (fila do device etc.).
+    if let Some(previous) = *last_frame_id {
+        let delta = header.frame_id.wrapping_sub(previous);
+        if delta > 1 && delta < 1_000_000 {
+            metrics
+                .drops
+                .fetch_add((delta - 1) as u64, Ordering::Relaxed);
+        }
+    }
+    *last_frame_id = Some(header.frame_id);
+
+    metrics.video_frames.fetch_add(1, Ordering::Relaxed);
+    metrics
+        .video_bytes
+        .fetch_add(payload_len as u64, Ordering::Relaxed);
+    lock(&metrics.rate).record(payload_len, metrics.now_us());
+
+    // Latência de chegada: host_now - (pts + offset).
+    if clock.has_sample() {
+        let host_pts = clock.to_host(header.pts_us);
+        let latency_us = unix_us() as i128 - host_pts as i128;
+        if (-5_000..=5_000_000).contains(&latency_us) {
+            lock(&metrics.latency).push(latency_us as f64 / 1000.0);
+        }
+    }
 }
 
 /// Métricas compartilhadas entre as threads.
@@ -480,20 +809,18 @@ fn writer_loop(
     let _ = stream.flush();
 }
 
-/// Thread leitora: decodifica o framing, guarda CSD e alimenta o ffmpeg.
+/// Thread leitora: faz o framing e alimenta o caminho escolhido (ffmpeg ou
+/// escrita direta de NV12 no sink). É o único escritor do sink no modo raw.
 fn reader_loop(
     mut reader: BufReader<TcpStream>,
-    mut ffmpeg_in: ChildStdin,
+    mut target: VideoTarget,
+    mut pending: Option<(FrameHeader, Vec<u8>)>,
     tx: Sender<Vec<u8>>,
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 ) {
     let mut clock = ClockOffset::new();
-    let mut csd: Option<Vec<u8>> = None;
-    // Só alimentamos o ffmpeg a partir de um keyframe com CSD disponível.
-    // Sem isso, conectar no meio de um GOP faz o decoder travar.
-    let mut awaiting_keyframe = true;
     let mut last_frame_id: Option<u32> = None;
     let mut payload: Vec<u8> = Vec::new();
     let mut annex: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -503,58 +830,36 @@ fn reader_loop(
             break;
         }
 
-        let raw_header = match read_header(&mut reader) {
-            Ok(Some(header)) => header,
-            Ok(None) => {
-                fail(
-                    &stop,
-                    &error,
-                    "o dispositivo encerrou a conexão".to_string(),
-                );
-                break;
-            }
-            Err(err) => {
-                fail(
-                    &stop,
-                    &error,
-                    format!("falha ao ler o header do socket: {err}"),
-                );
-                break;
-            }
-        };
-
-        let header = match FrameHeader::parse(&raw_header) {
-            Some(header) => header,
-            None => {
-                fail(
-                    &stop,
-                    &error,
-                    "header inválido (magic/versão/tipo/formato); stream dessincronizado"
-                        .to_string(),
-                );
-                break;
+        // No primeiro frame sondado (handshake sem codec), reaproveitamos o
+        // payload já lido em vez de pedir outro ao socket.
+        let header = if let Some((header, data)) = pending.take() {
+            payload = data;
+            header
+        } else {
+            match read_frame(&mut reader, &mut payload) {
+                Ok(Some(header)) => header,
+                Ok(None) => {
+                    fail(
+                        &stop,
+                        &error,
+                        "o dispositivo encerrou a conexão".to_string(),
+                    );
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::InvalidData => {
+                    fail(&stop, &error, err.to_string());
+                    break;
+                }
+                Err(err) => {
+                    fail(
+                        &stop,
+                        &error,
+                        format!("falha ao ler o frame do socket: {err}"),
+                    );
+                    break;
+                }
             }
         };
-
-        let payload_size = header.payload_size as usize;
-        if payload_size > MAX_PAYLOAD {
-            fail(
-                &stop,
-                &error,
-                format!("payload de {payload_size} bytes excede o limite de {MAX_PAYLOAD}"),
-            );
-            break;
-        }
-
-        payload.resize(payload_size, 0);
-        if let Err(err) = reader.read_exact(&mut payload) {
-            fail(
-                &stop,
-                &error,
-                format!("falha ao ler o payload do socket: {err}"),
-            );
-            break;
-        }
 
         match header.type_ {
             FrameType::Text => {
@@ -562,124 +867,166 @@ fn reader_loop(
                 println!("[texto do dispositivo] {}", text.trim());
             }
 
-            FrameType::CodecConfig => {
-                if payload.len() > MAX_CSD {
-                    eprintln!(
-                        "[csd] ignorado: {} bytes excede o limite de {}",
-                        payload.len(),
-                        MAX_CSD
-                    );
-                    continue;
-                }
+            FrameType::CodecConfig => match &mut target {
+                // No modo raw não existe CSD; ignora silenciosamente.
+                VideoTarget::Raw { .. } => continue,
+                VideoTarget::H264 {
+                    csd,
+                    awaiting_keyframe,
+                    ..
+                } => {
+                    if payload.len() > MAX_CSD {
+                        eprintln!(
+                            "[csd] ignorado: {} bytes excede o limite de {}",
+                            payload.len(),
+                            MAX_CSD
+                        );
+                        continue;
+                    }
 
-                let origem = if is_annexb(&payload) { "Annex B" } else { "AVCC" };
-                let mut converted = Vec::with_capacity(payload.len() + 8);
-                if to_annexb(&payload, &mut converted) && !converted.is_empty() {
-                    println!(
-                        "[csd] CODEC_CONFIG: {} bytes {} -> {} bytes Annex B",
-                        payload.len(),
-                        origem,
-                        converted.len()
-                    );
-                    csd = Some(converted);
-                    awaiting_keyframe = true;
-                } else {
-                    eprintln!(
-                        "[csd] CODEC_CONFIG inválido ({} bytes); pedindo keyframe",
-                        payload.len()
-                    );
-                    send_text(&tx, "request_keyframe");
+                    let origem = if is_annexb(&payload) { "Annex B" } else { "AVCC" };
+                    let mut converted = Vec::with_capacity(payload.len() + 8);
+                    if to_annexb(&payload, &mut converted) && !converted.is_empty() {
+                        println!(
+                            "[csd] CODEC_CONFIG: {} bytes {} -> {} bytes Annex B",
+                            payload.len(),
+                            origem,
+                            converted.len()
+                        );
+                        *csd = Some(converted);
+                        *awaiting_keyframe = true;
+                    } else {
+                        eprintln!(
+                            "[csd] CODEC_CONFIG inválido ({} bytes); pedindo keyframe",
+                            payload.len()
+                        );
+                        send_text(&tx, "request_keyframe");
+                    }
                 }
-            }
+            },
 
             FrameType::Video => {
-                if header.format != FrameFormat::H264 {
-                    fail(
-                        &stop,
-                        &error,
-                        format!(
-                            "formato de vídeo não suportado nesta versão: {}",
-                            header.format.name()
-                        ),
-                    );
-                    break;
-                }
-
-                annex.clear();
-                if !to_annexb(&payload, &mut annex) {
-                    metrics.drops.fetch_add(1, Ordering::Relaxed);
-                    eprintln!(
-                        "[vídeo] access unit H.264 inválido ({} bytes, nem AVCC nem Annex B); \
-                         pedindo keyframe",
-                        payload.len()
-                    );
-                    send_text(&tx, "request_keyframe");
-                    continue;
-                }
-
-                let keyframe = is_keyframe(header.flags);
-                if awaiting_keyframe && !keyframe {
-                    // Descarta P-frames até o próximo IDR; não conta como queda.
-                    continue;
-                }
-                if keyframe {
-                    match csd.as_deref() {
-                        Some(config) => {
-                            if let Err(err) = ffmpeg_in.write_all(config) {
-                                fail(
-                                    &stop,
-                                    &error,
-                                    format!("falha ao enviar CSD para o ffmpeg: {err}"),
-                                );
-                                break;
-                            }
+                match &mut target {
+                    VideoTarget::H264 {
+                        ffmpeg_in,
+                        csd,
+                        awaiting_keyframe,
+                    } => {
+                        if header.format != FrameFormat::H264 {
+                            fail(
+                                &stop,
+                                &error,
+                                format!(
+                                    "recebido frame {} em sessão H.264; encerrando para não \
+                                     misturar os caminhos. Reinicie o app para alinhar o codec \
+                                     do handshake.",
+                                    header.format.name()
+                                ),
+                            );
+                            break;
                         }
-                        None => {
+
+                        annex.clear();
+                        if !to_annexb(&payload, &mut annex) {
+                            metrics.drops.fetch_add(1, Ordering::Relaxed);
                             eprintln!(
-                                "[vídeo] keyframe recebido antes do CODEC_CONFIG; \
-                                 pedindo keyframe"
+                                "[vídeo] access unit H.264 inválido ({} bytes, nem AVCC nem \
+                                 Annex B); pedindo keyframe",
+                                payload.len()
                             );
                             send_text(&tx, "request_keyframe");
                             continue;
                         }
+
+                        let keyframe = is_keyframe(header.flags);
+                        if *awaiting_keyframe && !keyframe {
+                            // Descarta P-frames até o próximo IDR; não conta como queda.
+                            continue;
+                        }
+                        if keyframe {
+                            match csd.as_deref() {
+                                Some(config) => {
+                                    if let Err(err) = ffmpeg_in.write_all(config) {
+                                        fail(
+                                            &stop,
+                                            &error,
+                                            format!("falha ao enviar CSD para o ffmpeg: {err}"),
+                                        );
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    eprintln!(
+                                        "[vídeo] keyframe recebido antes do CODEC_CONFIG; \
+                                         pedindo keyframe"
+                                    );
+                                    send_text(&tx, "request_keyframe");
+                                    continue;
+                                }
+                            }
+                            *awaiting_keyframe = false;
+                        }
+
+                        if let Err(err) = ffmpeg_in.write_all(&annex) {
+                            fail(
+                                &stop,
+                                &error,
+                                format!("falha ao enviar vídeo para o ffmpeg: {err}"),
+                            );
+                            break;
+                        }
                     }
-                    awaiting_keyframe = false;
-                }
 
-                if let Err(err) = ffmpeg_in.write_all(&annex) {
-                    fail(
-                        &stop,
-                        &error,
-                        format!("falha ao enviar vídeo para o ffmpeg: {err}"),
-                    );
-                    break;
-                }
+                    VideoTarget::Raw {
+                        sink,
+                        frame_size,
+                        width,
+                        height,
+                    } => {
+                        if header.format != FrameFormat::Nv12 {
+                            fail(
+                                &stop,
+                                &error,
+                                format!(
+                                    "recebido frame {} em sessão raw NV12 ({width}x{height}); \
+                                     encerrando para não misturar os caminhos. Reinicie o app \
+                                     para alinhar o codec do handshake.",
+                                    header.format.name()
+                                ),
+                            );
+                            break;
+                        }
 
-                // Detecta perdas pelo salto de frame_id (fila do device etc.).
-                if let Some(previous) = last_frame_id {
-                    let delta = header.frame_id.wrapping_sub(previous);
-                    if delta > 1 && delta < 1_000_000 {
-                        metrics
-                            .drops
-                            .fetch_add((delta - 1) as u64, Ordering::Relaxed);
+                        if let Err(message) = validate_nv12_payload(payload.len(), *frame_size) {
+                            fail(
+                                &stop,
+                                &error,
+                                format!("{message} ({width}x{height}); encerrando"),
+                            );
+                            break;
+                        }
+
+                        if let Err(err) = sink.write_frame(&payload) {
+                            fail(
+                                &stop,
+                                &error,
+                                format!("falha ao escrever no sink v4l2: {err}"),
+                            );
+                            break;
+                        }
+
+                        // No raw a saída acontece aqui; não há thread de decode.
+                        metrics.output_frames.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                last_frame_id = Some(header.frame_id);
 
-                metrics.video_frames.fetch_add(1, Ordering::Relaxed);
-                metrics
-                    .video_bytes
-                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                lock(&metrics.rate).record(payload.len(), metrics.now_us());
-
-                // Latência de chegada: host_now - (pts + offset).
-                if clock.has_sample() {
-                    let host_pts = clock.to_host(header.pts_us);
-                    let latency_us = unix_us() as i128 - host_pts as i128;
-                    if (-5_000..=5_000_000).contains(&latency_us) {
-                        lock(&metrics.latency).push(latency_us as f64 / 1000.0);
-                    }
-                }
+                record_video_frame(
+                    &metrics,
+                    &clock,
+                    &header,
+                    payload.len(),
+                    &mut last_frame_id,
+                );
             }
 
             FrameType::Pong => {
@@ -851,7 +1198,7 @@ fn output_loop(
 }
 
 /// Thread de estatísticas (amostra a cada 1 s, imprime a cada 2 s).
-fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>) {
+fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>, codec: StreamCodec) {
     let mut ticks: u64 = 0;
 
     loop {
@@ -866,15 +1213,15 @@ fn stats_loop(metrics: Arc<Metrics>, stop: Arc<AtomicBool>) {
 
         // RateCounter é amostrado a cada 1 s; a impressão fica a cada 2 s.
         if ticks % 2 == 1 {
-            print_stats(&metrics, fps, kbps);
+            print_stats(&metrics, fps, kbps, codec);
         }
         ticks = ticks.wrapping_add(1);
     }
 }
 
-fn print_stats(metrics: &Metrics, fps: f64, kbps: f64) {
+fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, codec: StreamCodec) {
     let received = metrics.video_frames.load(Ordering::Relaxed);
-    let decoded = metrics.output_frames.load(Ordering::Relaxed);
+    let output = metrics.output_frames.load(Ordering::Relaxed);
     let drops = metrics.drops.load(Ordering::Relaxed);
 
     let (p50, p95) = {
@@ -882,15 +1229,26 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64) {
         (latency.p50(), latency.p95())
     };
 
-    let decode_frames = metrics.decode_frames.swap(0, Ordering::Relaxed);
-    let decode_us = metrics.decode_us.swap(0, Ordering::Relaxed);
-    let decode = if decode_frames > 0 {
-        format!(
-            "{:5.2} ms",
-            (decode_us as f64 / decode_frames as f64) / 1000.0
-        )
-    } else {
-        "  -- ms".to_string()
+    // No modo raw a saída acontece na própria leitura, sem decode do ffmpeg.
+    let label = match codec {
+        StreamCodec::H264 => "decodificados",
+        StreamCodec::Raw => "saída",
+    };
+    let decode = match codec {
+        StreamCodec::H264 => {
+            let decode_frames = metrics.decode_frames.swap(0, Ordering::Relaxed);
+            let decode_us = metrics.decode_us.swap(0, Ordering::Relaxed);
+            let value = if decode_frames > 0 {
+                format!(
+                    "{:5.2} ms",
+                    (decode_us as f64 / decode_frames as f64) / 1000.0
+                )
+            } else {
+                "  -- ms".to_string()
+            };
+            format!(" | decode {value}")
+        }
+        StreamCodec::Raw => String::new(),
     };
 
     let rtt = if metrics.clock_ready.load(Ordering::Relaxed) {
@@ -900,9 +1258,8 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64) {
     };
 
     println!(
-        "[stats] {:5.1} fps | {:7.2} Mbps | rx {received} | decodificados \
-         {decoded} | quedas {drops} | lat p50 {} p95 {} | decode {decode} | \
-         rtt {}",
+        "[stats] {:5.1} fps | {:7.2} Mbps | rx {received} | {label} {output} | \
+         quedas {drops} | lat p50 {} p95 {}{decode} | rtt {}",
         fps,
         kbps / 1000.0,
         format_ms(p50),
@@ -958,6 +1315,163 @@ impl ThreadPool {
             if handle.join().is_err() {
                 eprintln!("aviso: a thread {name} terminou com pânico");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn tamanho_de_frame_nv12() {
+        assert_eq!(nv12_frame_size(640, 480), Ok(460_800));
+        assert_eq!(nv12_frame_size(960, 540), Ok(777_600));
+        assert_eq!(nv12_frame_size(1920, 1080), Ok(3_110_400));
+
+        assert!(nv12_frame_size(0, 480).is_err());
+        assert!(nv12_frame_size(640, 0).is_err());
+        assert!(nv12_frame_size(641, 480).is_err());
+        assert!(nv12_frame_size(640, 481).is_err());
+        assert!(nv12_frame_size(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn valida_payload_nv12() {
+        assert!(validate_nv12_payload(460_800, 460_800).is_ok());
+
+        let err = validate_nv12_payload(460_799, 460_800).expect_err("tamanho errado");
+        assert!(err.contains("460799"), "mensagem: {err}");
+        assert!(err.contains("460800"), "mensagem: {err}");
+    }
+
+    /// Sobe um servidor local que envia o handshake, opcionalmente um CSD e
+    /// alguns frames NV12 sintéticos. O sink do cliente é `--dry-run`, então
+    /// `/dev/video10` nunca é tocado.
+    fn spawn_raw_server(
+        handshake: String,
+        width: u16,
+        height: u16,
+        send_csd: bool,
+        frames: u32,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("endereço local");
+
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .write_all(handshake.as_bytes())
+                .expect("enviar handshake");
+
+            if send_csd {
+                let payload = [0u8, 0, 0, 1, 0x67];
+                let header = FrameHeader {
+                    type_: FrameType::CodecConfig,
+                    format: FrameFormat::H264,
+                    flags: 0,
+                    frame_id: 0,
+                    pts_us: 0,
+                    width,
+                    height,
+                    payload_size: payload.len() as u32,
+                };
+                send_packet(&mut socket, &header, &payload);
+            }
+
+            let frame_size = width as usize * height as usize * 3 / 2;
+            for id in 0..frames {
+                let header = FrameHeader {
+                    type_: FrameType::Video,
+                    format: FrameFormat::Nv12,
+                    flags: 0,
+                    frame_id: id,
+                    pts_us: id as u64 * 33_333,
+                    width,
+                    height,
+                    payload_size: frame_size as u32,
+                };
+                let payload: Vec<u8> = (0..frame_size).map(|i| (i % 251) as u8).collect();
+                send_packet(&mut socket, &header, &payload);
+            }
+
+            // FIN no sentido servidor->cliente encerra a leitura do daemon.
+            let _ = socket.shutdown(Shutdown::Write);
+            // Mantém o lado de leitura aberto por um instante para que a
+            // sessão termine por EOF, e não por uma escrita de PING tardia.
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        (addr, handle)
+    }
+
+    fn send_packet(socket: &mut TcpStream, header: &FrameHeader, payload: &[u8]) {
+        let mut packet = Vec::with_capacity(HEADER_SIZE + payload.len());
+        packet.extend_from_slice(&header.write());
+        packet.extend_from_slice(payload);
+        socket.write_all(&packet).expect("enviar frame");
+    }
+
+    fn run_local_session(addr: SocketAddr) -> SessionEnd {
+        let stream = TcpStream::connect(addr).expect("conectar");
+        let reader_stream = stream.try_clone().expect("clonar socket");
+        let mut reader = BufReader::new(reader_stream);
+        let handshake = handshake::read(&mut reader).expect("handshake válido");
+
+        let args = Args {
+            port: 0,
+            v4l2: "/dev/null".to_string(),
+            dry_run: true,
+            launch: false,
+            device: None,
+        };
+
+        run_stream(&args, stream, reader, handshake)
+    }
+
+    #[test]
+    fn sessao_raw_dry_run_com_servidor_local() {
+        let (width, height) = (64u16, 48u16);
+        let handshake = format!(
+            "CAMIFY 1\ndevice=teste\nwidth={width}\nheight={height}\nfps=30\n\
+             bitrate=110592000\ncodec=raw\n\
+             mode={width}x{height}@30:110592000:raw\n\
+             modes={width}x{height}@30:110592000:raw\n\n"
+        );
+
+        let (addr, server) = spawn_raw_server(handshake, width, height, true, 5);
+        let end = run_local_session(addr);
+        server.join().expect("servidor terminou com pânico");
+
+        match end {
+            SessionEnd::Failed(message) => assert!(
+                message.contains("encerrou a conexão"),
+                "motivo inesperado: {message}"
+            ),
+            SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
+        }
+    }
+
+    #[test]
+    fn fallback_pelo_primeiro_frame_raw() {
+        // Sem `codec`, `mode` nem `modes`: a sessão precisa decidir pelo
+        // formato do primeiro frame e ainda processá-lo (sem perdê-lo).
+        let (width, height) = (64u16, 48u16);
+        let handshake = format!(
+            "CAMIFY 1\ndevice=teste\nwidth={width}\nheight={height}\nfps=30\n\n"
+        );
+
+        let (addr, server) = spawn_raw_server(handshake, width, height, false, 3);
+        let end = run_local_session(addr);
+        server.join().expect("servidor terminou com pânico");
+
+        match end {
+            SessionEnd::Failed(message) => assert!(
+                message.contains("encerrou a conexão"),
+                "motivo inesperado (fallback não escolheu raw?): {message}"
+            ),
+            SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
         }
     }
 }

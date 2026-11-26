@@ -1,7 +1,8 @@
 //! `camifyd` — daemon desktop do Camify.
 //!
-//! Fluxo: adb forward -> handshake -> ffmpeg (H.264 -> NV12) ->
-//! v4l2loopback. Sem dependências externas além de `camify-core`.
+//! Fluxo: adb forward -> handshake -> ffmpeg (H.264 -> NV12) ou escrita
+//! direta de NV12 raw -> v4l2loopback. Sem dependências externas além de
+//! `camify-core`.
 
 mod adb;
 mod args;
