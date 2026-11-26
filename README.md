@@ -65,17 +65,10 @@ docs/      medições e decisões
   ./scripts/reset-v4l2loopback.sh   # usa pkexec
   ```
 
-- **Trocar a resolução derruba o ffplay/Cheese/Chrome**: o formato do
-  `/dev/video10` fica preso ao primeiro leitor. Feche **todos** os apps que
-  usam a câmera antes de trocar o modo (confira com `fuser -v /dev/video10`).
-  Depois reabra com o `scripts/view.sh`, que lê o modo publicado pelo daemon:
-
-  ```bash
-  ./scripts/view.sh
-  ```
-
-  Se ainda falhar, reinicie o daemon e, em último caso, recarregue o módulo
-  com `./scripts/reset-v4l2loopback.sh`.
+- **A câmera virtual é sempre 1920x1080**: trocar a resolução no celular não
+  muda o `/dev/video10`; o daemon escala 720p/raw no host. Por isso Chrome,
+  ffplay e Cheese continuam funcionando durante a troca. O modo raw 4:3
+  aparece com barras laterais (letterbox), sem distorção.
 
 - **Imagem girada**: monte o celular na horizontal. A rotação automática no
   host ainda não está implementada (M2).

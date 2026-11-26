@@ -53,6 +53,20 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Sink fixo 1920x1080 (2026-11-26)
+
+O `/dev/video10` agora é sempre 1920x1080 NV12. Modos menores são escalados
+pelo daemon (ffmpeg `scale` + letterbox para manter proporção).
+
+| Origem | Caminho | Sensor→host p50 | Decode/escala |
+|---|---|---|---|
+| 1080p30 H.264 | decode | ~58 ms | ~22 ms |
+| 720p30 H.264 | decode + scale | ~62 ms | ~27 ms |
+| 640x480@30 raw | scale (letterbox) | ~75 ms | ~4 ms |
+
+Trocar 1080p → raw 640x480 → 720p com o ffplay aberto manteve o mesmo processo
+e o mesmo formato de sink, sem quebrar a imagem.
+
 ## Troca de modo em runtime (2026-11-26)
 
 - `camifyd --mode 640x480@30:raw` com o app em H.264: troca em ~0,5 s

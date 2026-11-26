@@ -30,6 +30,11 @@ use crate::{adb, ffmpeg, procstat, signals};
 
 /// Limite de sanidade para um payload de frame (proteção contra lixo no socket).
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// Formato fixo da câmera virtual. Trocar o modo do celular não muda o
+/// `/dev/video10`, então Chrome/ffplay/Cheese não ficam presos a um formato.
+const SINK_WIDTH: u32 = 1920;
+const SINK_HEIGHT: u32 = 1080;
 /// Limite de sanidade para o CSD (SPS/PPS).
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
@@ -190,10 +195,15 @@ fn run_stream(
         ));
     }
 
-    let frame_size = match nv12_frame_size(width, height) {
+    let source_frame_size = match nv12_frame_size(width, height) {
         Ok(size) => size,
         Err(message) => return SessionEnd::Failed(message),
     };
+    let sink_frame_size = match nv12_frame_size(SINK_WIDTH, SINK_HEIGHT) {
+        Ok(size) => size,
+        Err(message) => return SessionEnd::Failed(message),
+    };
+    let fps = handshake.u32_field("fps").unwrap_or(30).clamp(1, 240);
 
     // O codec vem do handshake. Se ele não trouxer nenhuma pista (`codec`,
     // `mode` nem `modes`), olhamos o formato do primeiro frame. O frame
@@ -207,20 +217,32 @@ fn run_stream(
         }
     };
 
-    print_session_header(args, &handshake, frame_size, codec);
+    print_session_header(
+        args,
+        &handshake,
+        source_frame_size,
+        sink_frame_size,
+        codec,
+    );
 
-    // O sink é aberto com as dimensões do handshake nos dois caminhos.
-    let mut sink = match Sink::open(&args.v4l2, width, height, args.dry_run) {
+    // O sink é SEMPRE aberto em 1920x1080; o restante é escalado no host.
+    let mut sink = match Sink::open(&args.v4l2, SINK_WIDTH, SINK_HEIGHT, args.dry_run) {
         Ok(sink) => Some(sink),
         Err(message) => return SessionEnd::Failed(message),
     };
 
     let mut child: Option<Child> = None;
     let mut output: Option<(ChildStdout, Sink, u32)> = None;
+    let needs_scale = width != SINK_WIDTH || height != SINK_HEIGHT;
 
     let target = match codec {
         StreamCodec::H264 => {
-            let mut spawned = match ffmpeg::spawn() {
+            let scale = if needs_scale {
+                Some((SINK_WIDTH, SINK_HEIGHT))
+            } else {
+                None
+            };
+            let mut spawned = match ffmpeg::spawn_decode(scale) {
                 Ok(child) => child,
                 Err(message) => return SessionEnd::Failed(message),
             };
@@ -258,16 +280,63 @@ fn run_stream(
         }
 
         StreamCodec::Raw => {
-            let sink_raw = match sink.take() {
-                Some(sink) => sink,
-                None => return SessionEnd::Failed("sink de vídeo indisponível".to_string()),
-            };
-            println!("[raw] NV12 direto no sink, sem ffmpeg ({width}x{height})");
-            VideoTarget::Raw {
-                sink: sink_raw,
-                frame_size,
-                width,
-                height,
+            if !needs_scale {
+                let sink_raw = match sink.take() {
+                    Some(sink) => sink,
+                    None => return SessionEnd::Failed("sink de vídeo indisponível".to_string()),
+                };
+                println!("[raw] NV12 direto no sink ({width}x{height})");
+                VideoTarget::Raw {
+                    sink: sink_raw,
+                    frame_size: source_frame_size,
+                    width,
+                    height,
+                }
+            } else {
+                // Raw em resolução menor que o sink: escala sem decodificar.
+                let mut spawned = match ffmpeg::spawn_raw_scale(
+                    width,
+                    height,
+                    SINK_WIDTH,
+                    SINK_HEIGHT,
+                    fps,
+                ) {
+                    Ok(child) => child,
+                    Err(message) => return SessionEnd::Failed(message),
+                };
+                let stdin = match spawned.stdin.take() {
+                    Some(stdin) => stdin,
+                    None => {
+                        ffmpeg::kill(&mut spawned);
+                        return SessionEnd::Failed("ffmpeg não expôs stdin".to_string());
+                    }
+                };
+                let stdout = match spawned.stdout.take() {
+                    Some(stdout) => stdout,
+                    None => {
+                        ffmpeg::kill(&mut spawned);
+                        return SessionEnd::Failed("ffmpeg não expôs stdout".to_string());
+                    }
+                };
+                let pid = spawned.id();
+                let sink_out = match sink.take() {
+                    Some(sink) => sink,
+                    None => {
+                        ffmpeg::kill(&mut spawned);
+                        return SessionEnd::Failed("sink de vídeo indisponível".to_string());
+                    }
+                };
+                child = Some(spawned);
+                output = Some((stdout, sink_out, pid));
+                println!(
+                    "[raw] NV12 {width}x{height} -> ffmpeg scale -> {SINK_WIDTH}x{SINK_HEIGHT}"
+                );
+                VideoTarget::RawScaled {
+                    ffmpeg_in: stdin,
+                    frame_size: source_frame_size,
+                    width,
+                    height,
+                }
             }
         }
     };
@@ -335,7 +404,7 @@ fn run_stream(
                 output_loop(
                     stdout,
                     sink_out,
-                    frame_size,
+                    sink_frame_size,
                     ffmpeg_pid,
                     metrics_thread,
                     stop_thread,
@@ -421,7 +490,8 @@ fn kill_child(child: &mut Option<Child>) {
 fn print_session_header(
     args: &Args,
     handshake: &Handshake,
-    frame_size: usize,
+    source_frame_size: usize,
+    sink_frame_size: usize,
     codec: StreamCodec,
 ) {
     let show = |key: &str| handshake.field(key).unwrap_or("?");
@@ -466,10 +536,13 @@ fn print_session_header(
     );
     println!(" modos       : {modes_text}");
     println!(" bitrate     : {}", show("bitrate"));
+    let scaled = source_frame_size != sink_frame_size;
     println!(
         " caminho     : {}",
         match codec {
+            StreamCodec::H264 if scaled => "ffmpeg (decode H.264 + scale)",
             StreamCodec::H264 => "ffmpeg (decode H.264 -> NV12)",
+            StreamCodec::Raw if scaled => "raw NV12 -> ffmpeg scale",
             StreamCodec::Raw => "raw NV12 (escrita direta, sem ffmpeg)",
         }
     );
@@ -487,7 +560,10 @@ fn print_session_header(
             ""
         }
     );
-    println!(" frame       : {frame_size} bytes NV12");
+    println!(" frame origem: {source_frame_size} bytes NV12");
+    println!(
+        " sink formato: {SINK_WIDTH}x{SINK_HEIGHT} ({sink_frame_size} bytes, fixo)"
+    );
     println!("{border}\n");
 }
 
@@ -667,6 +743,13 @@ enum VideoTarget {
     /// Raw: escreve NV12 compacto direto no sink.
     Raw {
         sink: Sink,
+        frame_size: usize,
+        width: u32,
+        height: u32,
+    },
+    /// Raw em resolução menor: escala no ffmpeg para o sink fixo.
+    RawScaled {
+        ffmpeg_in: ChildStdin,
         frame_size: usize,
         width: u32,
         height: u32,
@@ -872,7 +955,7 @@ fn reader_loop(
 
             FrameType::CodecConfig => match &mut target {
                 // No modo raw não existe CSD; ignora silenciosamente.
-                VideoTarget::Raw { .. } => continue,
+                VideoTarget::Raw { .. } | VideoTarget::RawScaled { .. } => continue,
                 VideoTarget::H264 {
                     csd,
                     awaiting_keyframe,
@@ -1020,6 +1103,42 @@ fn reader_loop(
 
                         // No raw a saída acontece aqui; não há thread de decode.
                         metrics.output_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    VideoTarget::RawScaled {
+                        ffmpeg_in,
+                        frame_size,
+                        width,
+                        height,
+                    } => {
+                        if header.format != FrameFormat::Nv12 {
+                            fail(
+                                &stop,
+                                &error,
+                                format!(
+                                    "recebido frame {} em sessão raw NV12 ({width}x{height}); \
+                                     encerrando. Reinicie o app para alinhar o codec.",
+                                    header.format.name()
+                                ),
+                            );
+                            break;
+                        }
+                        if let Err(message) = validate_nv12_payload(payload.len(), *frame_size) {
+                            fail(
+                                &stop,
+                                &error,
+                                format!("{message} ({width}x{height}); encerrando"),
+                            );
+                            break;
+                        }
+                        if let Err(err) = ffmpeg_in.write_all(&payload) {
+                            fail(
+                                &stop,
+                                &error,
+                                format!("falha ao enviar raw para o ffmpeg: {err}"),
+                            );
+                            break;
+                        }
                     }
                 }
 
