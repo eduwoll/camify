@@ -21,6 +21,8 @@ object Protocol {
     const val FORMAT_NONE = 0
     const val FORMAT_H264 = 1
     const val FORMAT_NV12 = 2
+    const val FORMAT_HEVC = 3
+    const val FORMAT_MPEG4 = 4
 
     const val FLAG_KEYFRAME = 0x01
 
@@ -104,7 +106,7 @@ object Protocol {
 
     fun isKeyframe(flags: Int): Boolean = flags and FLAG_KEYFRAME != 0
 
-    /** Token de modo: "WxH@FPS:BITRATE:CODEC" (codec = h264/raw). */
+    /** Token de modo: "WxH@FPS:BITRATE:CODEC" (h264/hevc/mpeg4/raw). */
     fun modeToken(width: Int, height: Int, fps: Int, bitrate: Int, codec: String): String =
         "${width}x${height}@$fps:$bitrate:$codec"
 

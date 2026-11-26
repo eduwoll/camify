@@ -53,6 +53,24 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## HEVC e MPEG-4 (2026-11-26)
+
+S20 FE, front camera, sink fixo 1080p, viewer GStreamer `sync=false`.
+
+| Codec | Encoder | Resolução | Bitrate | p50 | Decode host |
+|---|---|---|---|---|---|
+| H.264 | `qcom-hw` | 1920x1080@30 | 8 Mbps | ~65 ms | ~20 ms |
+| HEVC | `qcom-hw` | 1920x1080@30 | 5 Mbps | ~89 ms | ~21 ms |
+| MPEG-4 | `qcom-hw` (`mpeg4sw`) | **640x480@30** | 1–3 Mbps | ~117 ms | ~12 ms |
+
+- MPEG-4 só expôs 640x480 no S20 FE (AOSP/Qualcomm); não há 1080p.
+- O encoder MPEG-4 não marca keyframes de forma confiável; o daemon passou a
+  enviar todos os frames após o VOL.
+- O muxer rawvideo em modo CFR parava após 3 frames com MPEG-4; o daemon usa
+  `-fps_mode passthrough` e remove probesize/analyzeduration no demuxer `m4v`.
+- HEVC funciona bem; H.264 continua com a menor latência; HEVC reduz bitrate.
+- MPEG-4 fica como modo experimental/compatibilidade, não recomendado.
+
 ## Encoders na dropdown (2026-11-26)
 
 Cada modo H.264 aparece uma vez por encoder AVC compatível:

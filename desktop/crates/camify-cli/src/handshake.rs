@@ -13,12 +13,17 @@ const MAX_LINES: usize = 128;
 
 /// Codec efetivo do stream, derivado do handshake.
 ///
-/// O protocolo usa `codec=avc|raw`; os itens de `mode`/`modes` usam
-/// `h264|raw`. Ambos são aceitos e normalizados para este enum.
+/// O protocolo usa `codec=avc|hevc|mpeg4|raw`; os itens de `mode`/`modes`
+/// usam `h264|hevc|mpeg4|raw`. Ambos são aceitos e normalizados para este
+/// enum. `avc` e `h264` são equivalentes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamCodec {
     /// H.264 (Annex B ou AVCC), decodificado pelo ffmpeg.
     H264,
+    /// HEVC/H.265 (Annex B ou AVCC), decodificado pelo ffmpeg.
+    Hevc,
+    /// MPEG-4 Part 2 (ES com start code), decodificado pelo ffmpeg.
+    Mpeg4,
     /// NV12 compacto, escrito direto no sink.
     Raw,
 }
@@ -26,11 +31,13 @@ pub enum StreamCodec {
 impl StreamCodec {
     /// Interpreta um valor de codec do handshake.
     ///
-    /// Aceita `avc`/`h264` (equivalentes, por compatibilidade) e `raw`.
-    /// Valores desconhecidos retornam `None`.
+    /// Aceita `avc`/`h264` (equivalentes, por compatibilidade), `hevc`,
+    /// `mpeg4` e `raw`. Valores desconhecidos retornam `None`.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "avc" | "h264" => Some(Self::H264),
+            "hevc" | "h265" => Some(Self::Hevc),
+            "mpeg4" | "mp4v" => Some(Self::Mpeg4),
             "raw" => Some(Self::Raw),
             _ => None,
         }
@@ -40,15 +47,29 @@ impl StreamCodec {
     pub fn name(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Mpeg4 => "MPEG-4",
             Self::Raw => "NV12 raw",
         }
+    }
+
+    /// Indica se o codec é vídeo comprimido (passa pelo ffmpeg).
+    pub fn is_compressed(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Mpeg4)
+    }
+
+    /// Indica se o codec é NV12 raw (escrita direta ou apenas scale).
+    pub fn is_raw(self) -> bool {
+        self == Self::Raw
     }
 }
 
 /// Um modo suportado, no formato `WxH@FPS:BITRATE[:CODEC]`.
 ///
-/// O terceiro campo (`CODEC`) é opcional por retrocompatibilidade: quando
-/// ausente, assume-se H.264, que era o único caminho do M1.
+/// O terceiro campo (`CODEC`) pode vir com sufixo `#encoder` (ex.:
+/// `h264#qcom-hw`); o parser ignora o sufixo. O campo é opcional por
+/// retrocompatibilidade: quando ausente, assume-se H.264, que era o único
+/// caminho do M1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamMode {
     pub width: u32,
@@ -76,7 +97,12 @@ impl StreamMode {
         }
 
         let (bitrate, codec) = match rest.split_once(':') {
-            Some((bitrate, codec)) => (bitrate.trim().parse().ok()?, StreamCodec::parse(codec)?),
+            Some((bitrate, codec)) => {
+                // O app pode anexar `#encoder` ao token do codec no `mode`;
+                // o host só precisa da parte antes do `#`.
+                let codec = codec.split('#').next().unwrap_or(codec);
+                (bitrate.trim().parse().ok()?, StreamCodec::parse(codec)?)
+            }
             // Handshakes antigos: sem o campo de codec, assumem H.264.
             None => (rest.trim().parse().ok()?, StreamCodec::H264),
         };
@@ -368,6 +394,44 @@ mod tests {
     }
 
     #[test]
+    fn handshake_hevc_e_mpeg4() {
+        let hevc = b"CAMIFY 1\n\
+                     width=1920\nheight=1080\nfps=30\nbitrate=5000000\n\
+                     codec=hevc\n\
+                     mode=1920x1080@30:5000000:hevc#qcom-hw\n\
+                     modes=1920x1080@30:5000000:hevc,1920x1080@30:12000000:mpeg4\n\n";
+        let handshake = read(&mut Cursor::new(hevc)).expect("handshake válido");
+
+        assert_eq!(handshake.declared_codec(), Some(StreamCodec::Hevc));
+        assert_eq!(handshake.active_codec(), StreamCodec::Hevc);
+        let mode = handshake.mode().expect("mode válido");
+        assert_eq!(mode.codec, StreamCodec::Hevc);
+        assert_eq!(mode.bitrate, 5_000_000);
+        // O sufixo #qcom-hw não deve contaminar o token.
+        assert_eq!(mode.width, 1920);
+        assert!(mode.codec.is_compressed());
+
+        let modes = handshake.modes();
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].codec, StreamCodec::Hevc);
+        assert_eq!(modes[1].codec, StreamCodec::Mpeg4);
+        assert!(modes.iter().all(|mode| mode.codec.is_compressed()));
+
+        let mpeg4 = b"CAMIFY 1\n\
+                      width=1280\nheight=720\nfps=30\nbitrate=12000000\n\
+                      codec=mpeg4\n\
+                      mode=1280x720@30:12000000:mpeg4\n\
+                      modes=1280x720@30:12000000:mpeg4\n\n";
+        let handshake = read(&mut Cursor::new(mpeg4)).expect("handshake válido");
+        assert_eq!(handshake.declared_codec(), Some(StreamCodec::Mpeg4));
+        assert_eq!(handshake.active_codec(), StreamCodec::Mpeg4);
+        assert_eq!(
+            handshake.mode().map(|mode| mode.codec),
+            Some(StreamCodec::Mpeg4)
+        );
+    }
+
+    #[test]
     fn codec_ausente_sem_modo_fica_sem_pista() {
         let data = b"CAMIFY 1\nwidth=640\nheight=480\n\n";
         let handshake = read(&mut Cursor::new(data)).expect("handshake válido");
@@ -382,12 +446,32 @@ mod tests {
     fn parse_de_modos_aceita_aliases_e_rejeita_invalidos() {
         assert_eq!(StreamCodec::parse("avc"), Some(StreamCodec::H264));
         assert_eq!(StreamCodec::parse("H264"), Some(StreamCodec::H264));
+        assert_eq!(StreamCodec::parse("hevc"), Some(StreamCodec::Hevc));
+        assert_eq!(StreamCodec::parse("HEVC"), Some(StreamCodec::Hevc));
+        assert_eq!(StreamCodec::parse("h265"), Some(StreamCodec::Hevc));
+        assert_eq!(StreamCodec::parse("mpeg4"), Some(StreamCodec::Mpeg4));
+        assert_eq!(StreamCodec::parse("MP4V"), Some(StreamCodec::Mpeg4));
         assert_eq!(StreamCodec::parse("RAW"), Some(StreamCodec::Raw));
         assert_eq!(StreamCodec::parse("vp9"), None);
+        assert_eq!(StreamCodec::parse(""), None);
+
+        assert_eq!(StreamCodec::Hevc.name(), "HEVC");
+        assert_eq!(StreamCodec::Mpeg4.name(), "MPEG-4");
+        assert!(StreamCodec::H264.is_compressed());
+        assert!(StreamCodec::Hevc.is_compressed());
+        assert!(StreamCodec::Mpeg4.is_compressed());
+        assert!(StreamCodec::Raw.is_raw());
+        assert!(!StreamCodec::Raw.is_compressed());
+        assert!(!StreamCodec::Hevc.is_raw());
 
         let mode = StreamMode::parse("960x540@30:23328000:raw").expect("modo raw");
         assert_eq!(mode.codec, StreamCodec::Raw);
         assert_eq!(mode.fps, 30.0);
+
+        let mode = StreamMode::parse("1920x1080@30:5000000:hevc#qcom-hw").expect("modo hevc");
+        assert_eq!(mode.codec, StreamCodec::Hevc);
+        let mode = StreamMode::parse("1920x1080@30:12000000:mpeg4#sw").expect("modo mpeg4");
+        assert_eq!(mode.codec, StreamCodec::Mpeg4);
 
         assert!(StreamMode::parse("960x540@30").is_none());
         assert!(StreamMode::parse("960x540@0:1000:raw").is_none());

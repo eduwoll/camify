@@ -3,7 +3,7 @@
 //! Este crate concentra tudo que não depende de rede, processos ou dispositivos:
 //!
 //! * o header binário de 32 bytes (`FrameHeader`), little-endian;
-//! * a conversão de access units H.264 de AVCC para Annex B;
+//! * a conversão de access units H.264/HEVC/MPEG-4 de AVCC para Annex B;
 //! * a estimativa de offset de relógio host/dispositivo via PING/PONG;
 //! * métricas simples de latência (percentis) e de taxa (fps/kbps).
 //!
@@ -31,9 +31,9 @@ pub const LATENCY_CAPACITY: usize = 256;
 pub enum FrameType {
     /// Comando/status em UTF-8 (ambas as direções).
     Text = 1,
-    /// Access unit H.264 em AVCC (device -> host).
+    /// Access unit H.264/HEVC/MPEG-4 (device -> host).
     Video = 2,
-    /// CSD (SPS/PPS) em AVCC (device -> host).
+    /// CSD de H.264/HEVC/MPEG-4 (SPS/PPS/VPS/VOL) (device -> host).
     CodecConfig = 3,
     /// Ping do host (payload: `host_ts_us`, 8 bytes LE).
     Ping = 4,
@@ -77,10 +77,14 @@ impl FrameType {
 pub enum FrameFormat {
     /// Sem formato definido (TEXT, PING, PONG).
     None = 0,
-    /// H.264 em AVCC (NALs prefixados por tamanho de 4 bytes big-endian).
+    /// H.264 (Annex B ou AVCC).
     H264 = 1,
-    /// Raw NV12 (previsto para fases futuras).
+    /// Raw NV12 compacto.
     Nv12 = 2,
+    /// HEVC/H.265 (Annex B ou AVCC).
+    Hevc = 3,
+    /// MPEG-4 Part 2 (ES com start code, ou AVCC-like).
+    Mpeg4 = 4,
 }
 
 impl FrameFormat {
@@ -90,6 +94,8 @@ impl FrameFormat {
             0 => Some(Self::None),
             1 => Some(Self::H264),
             2 => Some(Self::Nv12),
+            3 => Some(Self::Hevc),
+            4 => Some(Self::Mpeg4),
             _ => None,
         }
     }
@@ -103,9 +109,21 @@ impl FrameFormat {
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "n/a",
-            Self::H264 => "H.264 AVCC",
+            Self::H264 => "H.264",
             Self::Nv12 => "NV12",
+            Self::Hevc => "HEVC",
+            Self::Mpeg4 => "MPEG-4",
         }
+    }
+
+    /// Indica se o payload é vídeo comprimido (decodificado pelo ffmpeg).
+    pub fn is_compressed(self) -> bool {
+        matches!(self, Self::H264 | Self::Hevc | Self::Mpeg4)
+    }
+
+    /// Indica se o payload é NV12 sem compressão.
+    pub fn is_raw(self) -> bool {
+        self == Self::Nv12
     }
 }
 
@@ -193,10 +211,13 @@ pub fn is_annexb(data: &[u8]) -> bool {
     data.starts_with(&[0x00, 0x00, 0x00, 0x01]) || data.starts_with(&[0x00, 0x00, 0x01])
 }
 
-/// Normaliza H.264 para Annex B, aceitando AVCC ou Annex B na entrada.
+/// Normaliza H.264/HEVC/MPEG-4 para Annex B, aceitando AVCC ou Annex B na
+/// entrada.
 ///
 /// Alguns encoders (Qualcomm/Samsung) emitem Annex B direto do MediaCodec,
 /// outros emitem AVCC. O daemon aceita os dois para não depender do aparelho.
+/// Fluxos que já começam com start code (HEVC e MPEG-4 ES, por exemplo)
+/// passam direto.
 pub fn to_annexb(data: &[u8], out: &mut Vec<u8>) -> bool {
     if data.is_empty() {
         return true;
@@ -524,6 +545,50 @@ mod tests {
     }
 
     #[test]
+    fn formatos_numericos_e_nomes() {
+        assert_eq!(FrameFormat::None.as_u8(), 0);
+        assert_eq!(FrameFormat::H264.as_u8(), 1);
+        assert_eq!(FrameFormat::Nv12.as_u8(), 2);
+        assert_eq!(FrameFormat::Hevc.as_u8(), 3);
+        assert_eq!(FrameFormat::Mpeg4.as_u8(), 4);
+
+        assert_eq!(FrameFormat::from_u8(0), Some(FrameFormat::None));
+        assert_eq!(FrameFormat::from_u8(1), Some(FrameFormat::H264));
+        assert_eq!(FrameFormat::from_u8(2), Some(FrameFormat::Nv12));
+        assert_eq!(FrameFormat::from_u8(3), Some(FrameFormat::Hevc));
+        assert_eq!(FrameFormat::from_u8(4), Some(FrameFormat::Mpeg4));
+        assert_eq!(FrameFormat::from_u8(5), None);
+        assert_eq!(FrameFormat::from_u8(255), None);
+
+        assert_eq!(FrameFormat::Hevc.name(), "HEVC");
+        assert_eq!(FrameFormat::Mpeg4.name(), "MPEG-4");
+        assert!(FrameFormat::H264.is_compressed());
+        assert!(FrameFormat::Hevc.is_compressed());
+        assert!(FrameFormat::Mpeg4.is_compressed());
+        assert!(FrameFormat::Nv12.is_raw());
+        assert!(!FrameFormat::Nv12.is_compressed());
+    }
+
+    #[test]
+    fn header_aceita_hevc_e_mpeg4() {
+        for format in [FrameFormat::Hevc, FrameFormat::Mpeg4] {
+            let original = FrameHeader {
+                type_: FrameType::Video,
+                format,
+                flags: FLAG_KEYFRAME,
+                frame_id: 42,
+                pts_us: 1_000_000,
+                width: 1280,
+                height: 720,
+                payload_size: 4096,
+            };
+            let parsed = FrameHeader::parse(&original.write()).expect("header válido");
+            assert_eq!(parsed.format, format);
+            assert_eq!(parsed, original);
+        }
+    }
+
+    #[test]
     fn keyframe_flag() {
         assert!(is_keyframe(0x01));
         assert!(is_keyframe(0xFF));
@@ -583,6 +648,38 @@ mod tests {
         assert!(!is_annexb(&avcc));
         assert!(to_annexb(&avcc, &mut out2));
         assert_eq!(out2, [0u8, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68]);
+    }
+
+    #[test]
+    fn to_annexb_serve_para_hevc_e_mpeg4() {
+        // HEVC em Annex B (start code de 4 bytes) passa direto.
+        let hevc_annexb = [0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01];
+        let mut out = Vec::new();
+        assert!(is_annexb(&hevc_annexb));
+        assert!(to_annexb(&hevc_annexb, &mut out));
+        assert_eq!(out, hevc_annexb);
+
+        // HEVC em AVCC: dois NALs prefixados por tamanho BE.
+        let hevc_avcc = [
+            0u8, 0, 0, 2, 0x40, 0x01, // VPS fictício
+            0u8, 0, 0, 1, 0x42, // SPS fictício
+        ];
+        let mut out = Vec::new();
+        assert!(to_annexb(&hevc_avcc, &mut out));
+        assert_eq!(out, [0u8, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42]);
+
+        // MPEG-4 ES usa start code de 3 bytes (00 00 01 B0 = visual_object_sequence).
+        let mpeg4_es = [0u8, 0, 1, 0xB0, 0x01, 0x00, 0, 1, 0xB5, 0x8F];
+        let mut out = Vec::new();
+        assert!(is_annexb(&mpeg4_es));
+        assert!(to_annexb(&mpeg4_es, &mut out));
+        assert_eq!(out, mpeg4_es);
+
+        // Se vier com prefixo de tamanho (AVCC-like), normaliza para Annex B.
+        let mpeg4_avcc = [0u8, 0, 0, 4, 0x00, 0x00, 0x01, 0xB0];
+        let mut out = Vec::new();
+        assert!(to_annexb(&mpeg4_avcc, &mut out));
+        assert_eq!(out, [0u8, 0, 0, 1, 0x00, 0x00, 0x01, 0xB0]);
     }
 
     #[test]

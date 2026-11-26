@@ -9,6 +9,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Log
 import android.util.Size
 import java.util.Locale
 import kotlin.math.min
@@ -20,9 +21,29 @@ enum class Facing(val wire: String) {
 }
 
 /** Codec de transporte do modo de captura. */
-enum class Codec(val wire: String) {
-    H264("h264"),
-    RAW("raw")
+enum class Codec(
+    /** CODEC no token do modo (h264/hevc/mpeg4/raw). */
+    val wire: String,
+    /** MIME do encoder MediaCodec (null = sem encoder, raw). */
+    val mime: String?,
+    /** Valor do campo `codec=` do handshake. */
+    val handshake: String,
+    /** Nome para a UI. */
+    val display: String
+) {
+    H264("h264", MediaFormat.MIMETYPE_VIDEO_AVC, "avc", "H.264"),
+    HEVC("hevc", MediaFormat.MIMETYPE_VIDEO_HEVC, "hevc", "HEVC"),
+    MPEG4("mpeg4", MediaFormat.MIMETYPE_VIDEO_MPEG4, "mpeg4", "MPEG-4"),
+    RAW("raw", null, "raw", "RAW");
+
+    /** Campo `format` do header binário do protocolo. */
+    val format: Int
+        get() = when (this) {
+            H264 -> Protocol.FORMAT_H264
+            HEVC -> Protocol.FORMAT_HEVC
+            MPEG4 -> Protocol.FORMAT_MPEG4
+            RAW -> Protocol.FORMAT_NV12
+        }
 }
 
 /** Modo de captura/codificação suportado. */
@@ -47,17 +68,18 @@ data class Mode(
     /** Label antigo, sem codec (compatibilidade com autostart). */
     val legacyLabel: String get() = "${w}x${h}@$fps"
 
-    /** Ex.: "1920x1080@60 H.264 (16 Mbps)", "640x480@30 raw (13.8 MB/s)". */
+    /** Ex.: "1920x1080@60 H.264 (16 Mbps)", "640x480@30 RAW (13.8 MB/s)". */
     val label: String
         get() = buildString {
-            when (codec) {
-                Codec.H264 -> append("$legacyLabel H.264 (${formatRate(bitrate.toLong())} Mbps)")
-                Codec.RAW -> append("$legacyLabel raw (${formatRate(bandwidthBytesPerSec)} MB/s)")
+            if (codec == Codec.RAW) {
+                append("$legacyLabel ${codec.display} (${formatRate(bandwidthBytesPerSec)} MB/s)")
+            } else {
+                append("$legacyLabel ${codec.display} (${formatRate(bitrate.toLong())} Mbps)")
             }
             encoderTag?.let { append(" · $it") }
         }
 
-    /** Banda efetiva: H.264 = bitrate/8; raw = W*H*3/2*FPS. */
+    /** Banda efetiva: vídeo = bitrate/8; raw = W*H*3/2*FPS. */
     val bandwidthBytesPerSec: Long
         get() = if (codec == Codec.RAW) {
             w.toLong() * h * 3 / 2 * fps
@@ -89,7 +111,7 @@ data class CameraInfo(
 
 /**
  * Enumera câmeras e modos reais cruzando Camera2 com as capacidades
- * dos encoders H.264 e dos tamanhos YUV_420_888 (raw NV12).
+ * dos encoders H.264/HEVC/MPEG-4 e dos tamanhos YUV_420_888 (raw NV12).
  *
  * As taxas vêm do `StreamConfigurationMap` (`getOutputMinFrameDuration`) e de
  * `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES`, então modos de 60 fps aparecem
@@ -98,10 +120,23 @@ data class CameraInfo(
 object Capabilities {
     private data class BaseMode(val w: Int, val h: Int, val bitrate30: Int)
 
-    private val H264_BASES = listOf(
-        BaseMode(1920, 1080, 8_000_000),
-        BaseMode(1280, 720, 4_000_000),
-        BaseMode(640, 480, 2_000_000)
+    /** Bitrate de referência a 30 fps; escalado proporcionalmente por fps. */
+    private val CODEC_BASES: List<Pair<Codec, List<BaseMode>>> = listOf(
+        Codec.H264 to listOf(
+            BaseMode(1920, 1080, 8_000_000),
+            BaseMode(1280, 720, 4_000_000),
+            BaseMode(640, 480, 2_000_000)
+        ),
+        Codec.HEVC to listOf(
+            BaseMode(1920, 1080, 5_000_000),
+            BaseMode(1280, 720, 2_500_000),
+            BaseMode(640, 480, 1_500_000)
+        ),
+        Codec.MPEG4 to listOf(
+            BaseMode(1920, 1080, 12_000_000),
+            BaseMode(1280, 720, 6_000_000),
+            BaseMode(640, 480, 3_000_000)
+        )
     )
 
     /** Raw é liberado para toda resolução YUV até 1080p (limite de webcam). */
@@ -112,29 +147,43 @@ object Capabilities {
     /** Raw em USB 2.0: 24 fps cabe em 720p (33 MB/s); 30 fps satura o link. */
     private val RAW_FPS_CANDIDATES = listOf(60, 30, 24)
 
-    private data class AvcEncoder(
+    private data class Encoder(
         val name: String,
         val caps: MediaCodecInfo.VideoCapabilities,
-        val hardware: Boolean
-    ) {
+        val hardware: Boolean,
         val tag: String
-            get() {
-                val n = name.lowercase()
-                val vendor = when {
-                    "qcom" in n || "qti" in n -> "qcom"
-                    "exynos" in n -> "exynos"
-                    "samsung" in n -> "samsung"
-                    "android" in n || "google" in n || "aosp" in n -> "aosp"
-                    else -> n.substringAfterLast('.').take(12)
+    )
+
+    @Volatile private var encodersLogged = false
+
+    private fun logEncodersOnce() {
+        if (encodersLogged) return
+        encodersLogged = true
+        try {
+            for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+                if (!info.isEncoder) continue
+                val hw = try {
+                    info.isHardwareAccelerated
+                } catch (_: Throwable) {
+                    false
                 }
-                return "$vendor-${if (hardware) "hw" else "sw"}"
+                Log.d(
+                    "Camify",
+                    "encoder ${info.name} hw=$hw types=${info.supportedTypes.joinToString(",")}"
+                )
             }
+        } catch (_: Throwable) {
+            // Sem lista de codecs.
+        }
     }
 
     fun enumerate(context: Context): List<CameraInfo> {
+        logEncodersOnce()
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
             ?: return emptyList()
-        val encoders = loadAvcEncoders()
+        val encodersByCodec = CODEC_BASES.associate { (codec, _) ->
+            codec to loadEncoders(codec.mime)
+        }
         val result = ArrayList<CameraInfo>()
 
         val ids = try {
@@ -167,7 +216,7 @@ object Capabilities {
                 emptySet()
             }
 
-            val modes = selectModes(chars, encoderSizes, rawSizes, encoders)
+            val modes = selectModes(chars, encoderSizes, rawSizes, encodersByCodec)
             val label = when (facing) {
                 Facing.FRONT -> "Frontal ($id)"
                 Facing.BACK -> "Traseira ($id)"
@@ -229,7 +278,7 @@ object Capabilities {
     }
 
     /**
-     * Filtra os candidatos que a câmera expõe e que algum encoder H.264
+     * Filtra os candidatos que a câmera expõe e que algum encoder do codec
      * aceita (tamanho + taxa de quadros). Raw exige o tamanho em
      * YUV_420_888. 60 fps entra quando câmera, AE e encoder permitem.
      */
@@ -237,36 +286,19 @@ object Capabilities {
         chars: CameraCharacteristics,
         encoderSizes: Set<Pair<Int, Int>>,
         rawSizes: Set<Pair<Int, Int>>,
-        encoders: List<AvcEncoder>
+        encodersByCodec: Map<Codec, List<Encoder>>
     ): List<Mode> {
+        val modes = ArrayList<Mode>()
         val aeMax = aeMaxFps(chars)
-        val h264 = ArrayList<Mode>()
-        val raw = ArrayList<Mode>()
 
-        for (base in H264_BASES) {
-            if ((base.w to base.h) !in encoderSizes) continue
-            val size = Size(base.w, base.h)
-            val cameraFps = cameraMaxFps(chars, size)
-            val maxFps = min(
-                if (cameraFps > 0) cameraFps else aeMax.toDouble(),
-                aeMax.toDouble()
-            )
-            for (fps in FPS_CANDIDATES) {
-                if (fps > maxFps) continue
-                val bitrate = base.bitrate30 * fps / 30
-                if (encoders.isEmpty()) {
-                    h264.add(Mode(base.w, base.h, fps, bitrate, Codec.H264))
-                    continue
-                }
-                for (encoder in encoders) {
-                    val mode = Mode(
-                        base.w, base.h, fps, bitrate, Codec.H264,
-                        encoderName = encoder.name,
-                        encoderTag = encoder.tag
-                    )
-                    if (supports(encoder, mode)) h264.add(mode)
-                }
-            }
+        // Ordem fixa: H.264, HEVC, MPEG-4, RAW. Codecs sem encoder no
+        // aparelho não entram na lista.
+        for ((codec, bases) in CODEC_BASES) {
+            val encoders = encodersByCodec[codec].orEmpty()
+            if (encoders.isEmpty()) continue
+            val group = buildVideoModes(chars, encoderSizes, encoders, codec, bases, aeMax)
+            group.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
+            modes.addAll(group)
         }
 
         val rawCandidates = rawSizes
@@ -275,6 +307,7 @@ object Capabilities {
                 compareByDescending<Pair<Int, Int>> { it.first * it.second }
                     .thenByDescending { it.first }
             )
+        val raw = ArrayList<Mode>()
         for ((w, h) in rawCandidates) {
             val size = Size(w, h)
             val cameraFps = cameraMaxFps(chars, size, ImageFormat.YUV_420_888)
@@ -287,29 +320,64 @@ object Capabilities {
                 raw.add(Mode(w, h, fps, rawBitrate(w, h, fps), Codec.RAW))
             }
         }
-
-        // Ordena por resolução desc, fps desc; H.264 antes de raw.
-        h264.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
         raw.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
-        val modes = h264 + raw
+        modes.addAll(raw)
+
         if (modes.isNotEmpty()) return modes
 
         // Último recurso: mantém a câmera selecionável.
         return listOf(Mode(640, 480, 30, 2_000_000, Codec.H264))
     }
 
+    /** Modos de um codec com encoder, ordenados por inserção (hardware antes). */
+    private fun buildVideoModes(
+        chars: CameraCharacteristics,
+        encoderSizes: Set<Pair<Int, Int>>,
+        encoders: List<Encoder>,
+        codec: Codec,
+        bases: List<BaseMode>,
+        aeMax: Int
+    ): ArrayList<Mode> {
+        val modes = ArrayList<Mode>()
+
+        for (base in bases) {
+            if ((base.w to base.h) !in encoderSizes) continue
+            val size = Size(base.w, base.h)
+            val cameraFps = cameraMaxFps(chars, size)
+            val maxFps = min(
+                if (cameraFps > 0) cameraFps else aeMax.toDouble(),
+                aeMax.toDouble()
+            )
+            for (fps in FPS_CANDIDATES) {
+                if (fps > maxFps) continue
+                val bitrate = base.bitrate30 * fps / 30
+                for (encoder in encoders) {
+                    val mode = Mode(
+                        base.w, base.h, fps, bitrate, codec,
+                        encoderName = encoder.name,
+                        encoderTag = encoder.tag
+                    )
+                    if (supports(encoder, mode)) modes.add(mode)
+                }
+            }
+        }
+        return modes
+    }
+
     /** Banda bruta em bits/s, anunciada no handshake do modo raw. */
     private fun rawBitrate(w: Int, h: Int, fps: Int): Int = w * h * 3 / 2 * fps * 8
 
-    private fun loadAvcEncoders(): List<AvcEncoder> {
-        val result = ArrayList<AvcEncoder>()
+    /** Encoders de um MIME, hardware primeiro, sem tags duplicadas. */
+    private fun loadEncoders(mime: String?): List<Encoder> {
+        if (mime == null) return emptyList()
+        val result = ArrayList<Encoder>()
         try {
             for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
                 if (!info.isEncoder) continue
-                if (info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }) continue
+                if (info.supportedTypes.none { it.equals(mime, true) }) continue
 
                 val caps = try {
-                    info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    info.getCapabilitiesForType(mime).videoCapabilities
                 } catch (_: Exception) {
                     null
                 } ?: continue
@@ -324,7 +392,7 @@ object Capabilities {
                     false
                 }
 
-                result.add(AvcEncoder(info.name, caps, hardware))
+                result.add(Encoder(info.name, caps, hardware, encoderTag(info.name, hardware)))
             }
         } catch (_: Exception) {
             // Sem lista de codecs; os fallbacks por tamanho ainda funcionam.
@@ -334,7 +402,19 @@ object Capabilities {
             .distinctBy { it.tag }
     }
 
-    private fun supports(encoder: AvcEncoder, mode: Mode): Boolean {
+    private fun encoderTag(name: String, hardware: Boolean): String {
+        val n = name.lowercase()
+        val vendor = when {
+            "qcom" in n || "qti" in n -> "qcom"
+            "exynos" in n -> "exynos"
+            "samsung" in n -> "samsung"
+            "android" in n || "google" in n || "aosp" in n -> "aosp"
+            else -> n.substringAfterLast('.').take(12)
+        }
+        return "$vendor-${if (hardware) "hw" else "sw"}"
+    }
+
+    private fun supports(encoder: Encoder, mode: Mode): Boolean {
         val caps = encoder.caps
         return try {
             if (!caps.isSizeSupported(mode.w, mode.h)) return false

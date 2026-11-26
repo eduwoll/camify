@@ -188,8 +188,9 @@ class StreamService : Service() {
     }
 
     /**
-     * Troca a câmera mantendo o FrameSender/socket. Em H.264 reaproveita o
-     * encoder (troca só a sessão Camera2); em raw recria apenas o source.
+     * Troca a câmera mantendo o FrameSender/socket. Em modos com encoder
+     * (H.264/HEVC/MPEG-4) reaproveita o encoder (troca só a sessão Camera2);
+     * em raw recria apenas o source.
      * Exige que a nova câmera suporte o modo ativo, para o host não precisar
      * renegociar codec/resolução.
      */
@@ -283,7 +284,7 @@ class StreamService : Service() {
         Log.d("Camify", "stream_start mode=${mode.id} camera=${camera.id}")
     }
 
-    /** Constrói o source do modo (sem iniciar). */
+    /** Constrói o source do modo (sem iniciar): raw ou encoder de vídeo. */
     private fun buildSource(
         camera: CameraInfo,
         mode: Mode,
@@ -344,12 +345,15 @@ class StreamService : Service() {
         return cameras.firstOrNull { it.id == id } ?: cameras.firstOrNull()
     }
 
-    /** Resolve o modo pedido pelo extra `mode` (id novo ou label antigo). */
+    /**
+     * Resolve o modo pedido pelo extra `mode`: id exato (`WxH@FPS:codec#tag`),
+     * prefixo sem `#` (`WxH@FPS:codec`) ou label antigo.
+     */
     private fun resolveMode(camera: CameraInfo, requested: String?): Mode? {
         if (requested.isNullOrBlank()) return camera.modes.firstOrNull()
 
         camera.modes.firstOrNull { it.id == requested }?.let { return it }
-        // `--mode 1920x1080@30:h264` escolhe a primeira variante (hardware).
+        // `--mode 1920x1080@30:hevc` escolhe a primeira variante (hardware).
         camera.modes.firstOrNull { it.id.startsWith("$requested#") }?.let { return it }
 
         // Compatibilidade: label antigo "WxH@FPS", sempre H.264.

@@ -22,7 +22,7 @@ import android.view.Surface
 import kotlin.concurrent.thread
 
 /**
- * Camera2 -> Surface de entrada do MediaCodec (H.264) -> FrameSender.
+ * Camera2 -> Surface de entrada do MediaCodec (H.264/HEVC/MPEG-4) -> FrameSender.
  */
 class CameraStreamer(
     private val context: Context,
@@ -130,22 +130,31 @@ class CameraStreamer(
 
     private fun createEncoder(): MediaCodec {
         val name = selectEncoder()
+        val mime = mode.codec.mime
+            ?: throw IllegalStateException("Codec ${mode.codec.display} não usa encoder")
         var lastError: Exception? = null
 
         // Tenta com perfil/level e ajustes low-latency; se o encoder recusar,
-        // degrada para uma configuração mínima.
-        val attempts = listOf(
-            Triple(true, true, true),
-            Triple(false, true, true),
-            Triple(false, false, false)
-        )
+        // degrada para uma configuração mínima. Perfil só existe no AVC.
+        val attempts = if (mode.codec == Codec.H264) {
+            listOf(
+                Triple(true, true, true),
+                Triple(false, true, true),
+                Triple(false, false, false)
+            )
+        } else {
+            listOf(
+                Triple(false, true, true),
+                Triple(false, false, false)
+            )
+        }
 
         for ((withProfile, withTuning, withBitrateMode) in attempts) {
             val codec = try {
                 if (name != null) {
                     MediaCodec.createByCodecName(name)
                 } else {
-                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    MediaCodec.createEncoderByType(mime)
                 }
             } catch (e: Exception) {
                 lastError = e
@@ -162,25 +171,22 @@ class CameraStreamer(
             }
         }
 
-        throw lastError ?: IllegalStateException("Nenhum encoder H.264 disponível")
+        throw lastError
+            ?: IllegalStateException("Nenhum encoder ${mode.codec.display} disponível")
     }
 
     private fun selectEncoder(): String? {
         // Modo escolhido na UI já traz o encoder específico.
         mode.encoderName?.let { return it }
+        val mime = mode.codec.mime ?: return null
         var fallback: String? = null
         try {
             for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
                 if (!info.isEncoder) continue
-                if (info.supportedTypes.none {
-                        it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true)
-                    }
-                ) {
-                    continue
-                }
+                if (info.supportedTypes.none { it.equals(mime, true) }) continue
 
                 val caps = try {
-                    info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    info.getCapabilitiesForType(mime).videoCapabilities
                 } catch (_: Exception) {
                     null
                 } ?: continue
@@ -220,7 +226,7 @@ class CameraStreamer(
         withBitrateMode: Boolean
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_AVC, mode.w, mode.h
+            mode.codec.mime ?: MediaFormat.MIMETYPE_VIDEO_AVC, mode.w, mode.h
         )
         format.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
@@ -243,7 +249,9 @@ class CameraStreamer(
             // Sem B-frames para reduzir latência (chave não pública).
             trySetInt(format, "max-bframes", 0)
         }
-        if (withProfile) {
+        // Perfil/level explícitos só no AVC; HEVC/MPEG-4 omitem para
+        // maximizar a compatibilidade entre encoders.
+        if (withProfile && mode.codec == Codec.H264) {
             format.setInteger(
                 MediaFormat.KEY_PROFILE,
                 MediaCodecInfo.CodecProfileLevel.AVCProfileMain
@@ -296,7 +304,7 @@ class CameraStreamer(
                         )
                         val csd = extractCsd(codec.outputFormat)
                         if (csd != null) {
-                            sender.sendCodecConfig(csd)
+                            sender.sendCodecConfig(csd, mode.codec.format)
                             csdSent = true
                         }
                     } catch (_: Exception) {
@@ -342,11 +350,13 @@ class CameraStreamer(
                         }
                         if (isCodecConfig) {
                             if (!csdSent) {
-                                sender.sendCodecConfig(payload)
+                                sender.sendCodecConfig(payload, mode.codec.format)
                                 csdSent = true
                             }
                         } else {
-                            sender.sendVideo(payload, ptsUs, isKeyframe)
+                            sender.sendVideo(
+                                payload, ptsUs, isKeyframe, format = mode.codec.format
+                            )
                         }
                     }
 
@@ -358,9 +368,10 @@ class CameraStreamer(
         }
     }
 
+    /** Concatena csd-0/1/2 (HEVC: VPS/SPS/PPS; MPEG-4: VOL). */
     private fun extractCsd(format: MediaFormat): ByteArray? {
-        val parts = ArrayList<ByteArray>(2)
-        for (key in arrayOf("csd-0", "csd-1")) {
+        val parts = ArrayList<ByteArray>(3)
+        for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
             val buffer = try {
                 format.getByteBuffer(key)
             } catch (_: Exception) {

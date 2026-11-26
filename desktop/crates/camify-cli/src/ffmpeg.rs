@@ -1,4 +1,5 @@
-//! Spawn do ffmpeg usado como decodificador H.264 ou escalador de NV12 raw.
+//! Spawn do ffmpeg usado como decodificador de vídeo (H.264/HEVC/MPEG-4) ou
+//! escalador de NV12 raw.
 //!
 //! O caminho de baixa latência continua: `low_delay`, um thread de decode e
 //! saída rawvideo NV12 em stdout. Quando a resolução do celular difere do
@@ -6,8 +7,8 @@
 
 use std::process::{Child, Command, Stdio};
 
-/// Argumentos base do decoder H.264 (sem o programa em si).
-pub const FFMPEG_ARGS: &[&str] = &[
+/// Argumentos base do decoder, sem o `-f <codec>` de entrada.
+const FFMPEG_DECODE_ARGS: &[&str] = &[
     "-hide_banner",
     "-loglevel",
     "error",
@@ -21,11 +22,12 @@ pub const FFMPEG_ARGS: &[&str] = &[
     "0",
     "-threads",
     "1",
-    "-f",
-    "h264",
     "-i",
     "pipe:0",
     "-an",
+    // Sem isso o muxer rawvideo faz CFR e, com MPEG-4, para após 3 frames.
+    "-fps_mode",
+    "passthrough",
     "-pix_fmt",
     "nv12",
     "-f",
@@ -49,9 +51,48 @@ fn spawn_with(args: &[String]) -> Result<Child, String> {
         })
 }
 
-/// Decodifica H.264 para NV12 e, opcionalmente, escala para `scale`.
-pub fn spawn_decode(scale: Option<(u32, u32)>) -> Result<Child, String> {
-    let mut args: Vec<String> = FFMPEG_ARGS.iter().map(|s| s.to_string()).collect();
+/// Demuxer de entrada do ffmpeg para o formato pedido.
+///
+/// O demuxer de MPEG-4 Part 2 em fluxo elementar no ffmpeg se chama `m4v`;
+/// aceitamos `mpeg4` como apelido para manter a nomenclatura do protocolo.
+fn demuxer_for(input_format: &str) -> Option<&'static str> {
+    match input_format.to_ascii_lowercase().as_str() {
+        "h264" => Some("h264"),
+        "hevc" => Some("hevc"),
+        "mpeg4" | "m4v" => Some("m4v"),
+        _ => None,
+    }
+}
+
+/// Decodifica `input_format` (`h264`, `hevc` ou `mpeg4`) para NV12 e,
+/// opcionalmente, escala para `scale`.
+pub fn spawn_decode(input_format: &str, scale: Option<(u32, u32)>) -> Result<Child, String> {
+    let input_format = input_format.trim().to_ascii_lowercase();
+    let demuxer = demuxer_for(&input_format).ok_or_else(|| {
+        format!(
+            "formato de entrada ffmpeg não suportado: {input_format:?} \
+             (use h264, hevc ou mpeg4)"
+        )
+    })?;
+
+    let mut args: Vec<String> = FFMPEG_DECODE_ARGS.iter().map(|s| s.to_string()).collect();
+    // O demuxer m4v em pipe vivo não lida bem com probesize/analyzeduration
+    // agressivos (a sessão para após 2 frames). Para MPEG-4, deixe o ffmpeg
+    // probar naturalmente.
+    if demuxer == "m4v" {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == "-probesize" || args[i] == "-analyzeduration" {
+                args.drain(i..i + 2);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    // Insere `-f <demuxer>` imediatamente antes do `-i pipe:0`.
+    if let Some(pos) = args.iter().position(|arg| arg == "-i") {
+        args.splice(pos..pos, ["-f".to_string(), demuxer.to_string()]);
+    }
     if let Some((width, height)) = scale {
         if let Some(pos) = args.iter().position(|arg| arg == "-an") {
             args.splice(
@@ -100,4 +141,24 @@ pub fn spawn_raw_scale(
 pub fn kill(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejeita_formato_de_entrada_desconhecido() {
+        assert!(spawn_decode("vp9", None).is_err());
+        assert!(spawn_decode("", None).is_err());
+    }
+
+    #[test]
+    fn demuxer_de_mpeg4_usa_m4v() {
+        assert_eq!(demuxer_for("h264"), Some("h264"));
+        assert_eq!(demuxer_for("HEVC"), Some("hevc"));
+        assert_eq!(demuxer_for("mpeg4"), Some("m4v"));
+        assert_eq!(demuxer_for("m4v"), Some("m4v"));
+        assert_eq!(demuxer_for("vp9"), None);
+    }
 }

@@ -10,9 +10,9 @@ pub const DEFAULT_V4L2: &str = "/dev/video10";
 pub const USAGE: &str = "\
 camifyd — daemon desktop do Camify
 
-Recebe H.264 ou NV12 raw do app Android via `adb forward`, decodifica o
-H.264 com ffmpeg quando necessário e publica NV12 em um dispositivo
-v4l2loopback (câmera virtual).
+Recebe H.264, HEVC, MPEG-4 ou NV12 raw do app Android via `adb forward`,
+decodifica o vídeo comprimido com ffmpeg quando necessário e publica NV12
+em um dispositivo v4l2loopback (câmera virtual).
 
 USO:
     camifyd [OPÇÕES]

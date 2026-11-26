@@ -1,8 +1,8 @@
 //! Ciclo de vida de uma sessão: adb -> handshake -> (ffmpeg | raw) -> sink.
 //!
-//! No codec H.264 o vídeo passa pelo ffmpeg; em NV12 raw o leitor escreve
-//! direto no sink, sem processo de decode. Cada sessão cria as threads de
-//! leitura do socket, escrita no socket (PING e comandos), saída do ffmpeg
+//! Em H.264, HEVC e MPEG-4 o vídeo passa pelo ffmpeg; em NV12 raw o leitor
+//! escreve direto no sink, sem processo de decode. Cada sessão cria as threads
+//! de leitura do socket, escrita no socket (PING e comandos), saída do ffmpeg
 //! (quando houver) e estatísticas. Qualquer falha levanta a flag `stop`; o
 //! `run` então faz o teardown ordenado (mata o ffmpeg, derruba o socket e
 //! junta as threads) e devolve o motivo. O loop externo em `main` reconecta
@@ -205,10 +205,6 @@ fn run_stream(
         ));
     }
 
-    let source_frame_size = match nv12_frame_size(width, height) {
-        Ok(size) => size,
-        Err(message) => return SessionEnd::Failed(message),
-    };
     let sink_frame_size = match nv12_frame_size(SINK_WIDTH, SINK_HEIGHT) {
         Ok(size) => size,
         Err(message) => return SessionEnd::Failed(message),
@@ -225,6 +221,14 @@ fn run_stream(
             Ok(probe) => (probe.codec, probe.pending),
             Err(message) => return SessionEnd::Failed(message),
         }
+    };
+
+    // O tamanho NV12 só é obrigatório no modo raw. Nos codecs comprimidos ele
+    // serve apenas de informação no cabeçalho da sessão.
+    let source_frame_size = match nv12_frame_size(width, height) {
+        Ok(size) => Some(size),
+        Err(message) if codec.is_raw() => return SessionEnd::Failed(message),
+        Err(_) => None,
     };
 
     print_session_header(
@@ -246,13 +250,14 @@ fn run_stream(
     let needs_scale = width != SINK_WIDTH || height != SINK_HEIGHT;
 
     let target = match codec {
-        StreamCodec::H264 => {
+        StreamCodec::H264 | StreamCodec::Hevc | StreamCodec::Mpeg4 => {
+            let input_format = ffmpeg_input_format(codec);
             let scale = if needs_scale {
                 Some((SINK_WIDTH, SINK_HEIGHT))
             } else {
                 None
             };
-            let mut spawned = match ffmpeg::spawn_decode(scale) {
+            let mut spawned = match ffmpeg::spawn_decode(input_format, scale) {
                 Ok(child) => child,
                 Err(message) => return SessionEnd::Failed(message),
             };
@@ -282,14 +287,22 @@ fn run_stream(
 
             child = Some(spawned);
             output = Some((stdout, sink_out, pid));
-            VideoTarget::H264 {
+            VideoTarget::Compressed {
+                codec,
+                format: frame_format_for(codec),
                 ffmpeg_in: stdin,
                 csd: None,
                 awaiting_keyframe: true,
+                csd_written: false,
             }
         }
 
         StreamCodec::Raw => {
+            let Some(source_frame_size) = source_frame_size else {
+                return SessionEnd::Failed(
+                    "não foi possível calcular o tamanho do frame NV12".to_string(),
+                );
+            };
             if !needs_scale {
                 let sink_raw = match sink.take() {
                     Some(sink) => sink,
@@ -496,9 +509,10 @@ fn run_stream(
     let output_frames = metrics.output_frames.load(Ordering::Relaxed);
     let drops = metrics.drops.load(Ordering::Relaxed);
     let bytes = metrics.video_bytes.load(Ordering::Relaxed);
-    let label = match codec {
-        StreamCodec::H264 => "decodificados",
-        StreamCodec::Raw => "na saída",
+    let label = if codec.is_compressed() {
+        "decodificados"
+    } else {
+        "na saída"
     };
     println!(
         "[sessão] encerrada — {output_frames} frames {label}, {received} \
@@ -522,15 +536,48 @@ fn kill_child(child: &mut Option<Child>) {
     }
 }
 
+/// Nome do demuxer de entrada do ffmpeg (`-f`) para o codec comprimido.
+fn ffmpeg_input_format(codec: StreamCodec) -> &'static str {
+    match codec {
+        StreamCodec::H264 => "h264",
+        StreamCodec::Hevc => "hevc",
+        StreamCodec::Mpeg4 => "mpeg4",
+        StreamCodec::Raw => "rawvideo",
+    }
+}
+
+/// Formato esperado no header para o codec ativo.
+fn frame_format_for(codec: StreamCodec) -> FrameFormat {
+    match codec {
+        StreamCodec::H264 => FrameFormat::H264,
+        StreamCodec::Hevc => FrameFormat::Hevc,
+        StreamCodec::Mpeg4 => FrameFormat::Mpeg4,
+        StreamCodec::Raw => FrameFormat::Nv12,
+    }
+}
+
+/// Mapeia o formato do header para o codec. `None` para formato indefinido.
+fn codec_from_format(format: FrameFormat) -> Option<StreamCodec> {
+    match format {
+        FrameFormat::H264 => Some(StreamCodec::H264),
+        FrameFormat::Hevc => Some(StreamCodec::Hevc),
+        FrameFormat::Mpeg4 => Some(StreamCodec::Mpeg4),
+        FrameFormat::Nv12 => Some(StreamCodec::Raw),
+        FrameFormat::None => None,
+    }
+}
+
 /// Imprime um resumo legível do handshake.
 fn print_session_header(
     args: &Args,
     handshake: &Handshake,
-    source_frame_size: usize,
+    source_frame_size: Option<usize>,
     sink_frame_size: usize,
     codec: StreamCodec,
 ) {
     let show = |key: &str| handshake.field(key).unwrap_or("?");
+    let src_width = handshake.u32_field("width").unwrap_or(0);
+    let src_height = handshake.u32_field("height").unwrap_or(0);
     let fps = match handshake.f64_field("fps") {
         Some(value) => format!("{value}"),
         None => "?".to_string(),
@@ -572,16 +619,19 @@ fn print_session_header(
     );
     println!(" modos       : {modes_text}");
     println!(" bitrate     : {}", show("bitrate"));
-    let scaled = source_frame_size != sink_frame_size;
-    println!(
-        " caminho     : {}",
-        match codec {
-            StreamCodec::H264 if scaled => "ffmpeg (decode H.264 + scale)",
-            StreamCodec::H264 => "ffmpeg (decode H.264 -> NV12)",
-            StreamCodec::Raw if scaled => "raw NV12 -> ffmpeg scale",
-            StreamCodec::Raw => "raw NV12 (escrita direta, sem ffmpeg)",
+    let scaled = src_width != SINK_WIDTH || src_height != SINK_HEIGHT;
+    let path = if codec.is_compressed() {
+        if scaled {
+            format!("ffmpeg (decode {} + scale)", codec.name())
+        } else {
+            format!("ffmpeg (decode {} -> NV12)", codec.name())
         }
-    );
+    } else if scaled {
+        "raw NV12 -> ffmpeg scale".to_string()
+    } else {
+        "raw NV12 (escrita direta, sem ffmpeg)".to_string()
+    };
+    println!(" caminho     : {path}");
     println!(
         " adb         : {}",
         args.device.as_deref().unwrap_or("(dispositivo único)")
@@ -596,7 +646,14 @@ fn print_session_header(
             ""
         }
     );
-    println!(" frame origem: {source_frame_size} bytes NV12");
+    let origin = match (codec.is_raw(), source_frame_size) {
+        (true, Some(size)) => format!("{size} bytes NV12"),
+        (false, Some(size)) => format!(
+            "{src_width}x{src_height} comprimido ({size} bytes NV12 equivalentes)"
+        ),
+        (_, None) => format!("{src_width}x{src_height} comprimido"),
+    };
+    println!(" frame origem: {origin}");
     println!(
         " sink formato: {SINK_WIDTH}x{SINK_HEIGHT} ({sink_frame_size} bytes, fixo)"
     );
@@ -782,25 +839,27 @@ fn probe_loop(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
 
         match header.type_ {
             FrameType::Video => {
-                let codec = match header.format {
-                    FrameFormat::H264 => StreamCodec::H264,
-                    FrameFormat::Nv12 => StreamCodec::Raw,
-                    FrameFormat::None => {
-                        return Err(
-                            "primeiro frame VIDEO sem formato definido; impossível escolher o caminho"
-                                .to_string(),
-                        );
-                    }
-                };
+                let codec = codec_from_format(header.format).ok_or_else(|| {
+                    "primeiro frame VIDEO sem formato definido; impossível escolher o caminho"
+                        .to_string()
+                })?;
                 return Ok(Probe {
                     codec,
                     pending: Some((header, payload)),
                 });
             }
             FrameType::CodecConfig => {
-                // CSD só existe no caminho H.264.
+                // O CSD só existe no caminho comprimido (H.264/HEVC/MPEG-4).
+                let codec = codec_from_format(header.format)
+                    .filter(|codec| codec.is_compressed())
+                    .ok_or_else(|| {
+                        format!(
+                            "CODEC_CONFIG com formato {}; esperado H.264, HEVC ou MPEG-4",
+                            header.format.name()
+                        )
+                    })?;
                 return Ok(Probe {
-                    codec: StreamCodec::H264,
+                    codec,
                     pending: Some((header, payload)),
                 });
             }
@@ -854,11 +913,16 @@ fn read_exact_interruptible<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Resu
 
 /// Destino dos frames de vídeo, escolhido pelo codec ativo.
 enum VideoTarget {
-    /// H.264: converte para Annex B e alimenta o ffmpeg.
-    H264 {
+    /// H.264/HEVC/MPEG-4: normaliza para Annex B e alimenta o ffmpeg.
+    Compressed {
+        codec: StreamCodec,
+        /// Formato exigido no header para este codec.
+        format: FrameFormat,
         ffmpeg_in: ChildStdin,
         csd: Option<Vec<u8>>,
         awaiting_keyframe: bool,
+        /// CSD do MPEG-4 já foi enviado ao ffmpeg (VOL).
+        csd_written: bool,
     },
     /// Raw: escreve NV12 compacto direto no sink.
     Raw {
@@ -1079,7 +1143,8 @@ fn reader_loop(
             FrameType::CodecConfig => match &mut target {
                 // No modo raw não existe CSD; ignora silenciosamente.
                 VideoTarget::Raw { .. } | VideoTarget::RawScaled { .. } => continue,
-                VideoTarget::H264 {
+                VideoTarget::Compressed {
+                    codec,
                     csd,
                     awaiting_keyframe,
                     ..
@@ -1097,7 +1162,8 @@ fn reader_loop(
                     let mut converted = Vec::with_capacity(payload.len() + 8);
                     if to_annexb(&payload, &mut converted) && !converted.is_empty() {
                         println!(
-                            "[csd] CODEC_CONFIG: {} bytes {} -> {} bytes Annex B",
+                            "[csd] {} CODEC_CONFIG: {} bytes {} -> {} bytes Annex B",
+                            codec.name(),
                             payload.len(),
                             origem,
                             converted.len()
@@ -1106,7 +1172,8 @@ fn reader_loop(
                         *awaiting_keyframe = true;
                     } else {
                         eprintln!(
-                            "[csd] CODEC_CONFIG inválido ({} bytes); pedindo keyframe",
+                            "[csd] CODEC_CONFIG {} inválido ({} bytes); pedindo keyframe",
+                            codec.name(),
                             payload.len()
                         );
                         send_text(&tx, "request_keyframe");
@@ -1116,20 +1183,25 @@ fn reader_loop(
 
             FrameType::Video => {
                 match &mut target {
-                    VideoTarget::H264 {
+                    VideoTarget::Compressed {
+                        codec,
+                        format,
                         ffmpeg_in,
                         csd,
                         awaiting_keyframe,
+                        csd_written,
                     } => {
-                        if header.format != FrameFormat::H264 {
+                        if header.format != *format {
                             fail(
                                 &stop,
                                 &error,
                                 format!(
-                                    "recebido frame {} em sessão H.264; encerrando para não \
-                                     misturar os caminhos. Reinicie o app para alinhar o codec \
-                                     do handshake.",
-                                    header.format.name()
+                                    "recebido frame {} em sessão {} (esperado {}); encerrando \
+                                     para não misturar os caminhos. Reinicie o app para alinhar \
+                                     o codec do handshake.",
+                                    header.format.name(),
+                                    codec.name(),
+                                    format.name()
                                 ),
                             );
                             break;
@@ -1139,8 +1211,9 @@ fn reader_loop(
                         if !to_annexb(&payload, &mut annex) {
                             metrics.drops.fetch_add(1, Ordering::Relaxed);
                             eprintln!(
-                                "[vídeo] access unit H.264 inválido ({} bytes, nem AVCC nem \
+                                "[vídeo] access unit {} inválido ({} bytes, nem AVCC nem \
                                  Annex B); pedindo keyframe",
+                                codec.name(),
                                 payload.len()
                             );
                             send_text(&tx, "request_keyframe");
@@ -1148,6 +1221,38 @@ fn reader_loop(
                         }
 
                         let keyframe = is_keyframe(header.flags);
+
+                        // O encoder MPEG-4 do MediaCodec não marca keyframes de
+                        // forma confiável; o ffmpeg decodifica o ES com o VOL
+                        // inicial. Envia todos os frames após o CSD.
+                        if *codec == StreamCodec::Mpeg4 {
+                            if csd.is_none() {
+                                send_text(&tx, "request_keyframe");
+                                continue;
+                            }
+                            if !*csd_written || keyframe {
+                                if let Some(config) = csd.as_deref() {
+                                    if let Err(err) = ffmpeg_in.write_all(config) {
+                                        fail(
+                                            &stop,
+                                            &error,
+                                            format!("falha ao enviar VOL para o ffmpeg: {err}"),
+                                        );
+                                        break;
+                                    }
+                                    *csd_written = true;
+                                }
+                            }
+                            if let Err(err) = ffmpeg_in.write_all(&annex) {
+                                fail(
+                                    &stop,
+                                    &error,
+                                    format!("falha ao enviar vídeo para o ffmpeg: {err}"),
+                                );
+                                break;
+                            }
+                            // Segue para as métricas no fim do loop.
+                        } else {
                         if *awaiting_keyframe && !keyframe {
                             // Descarta P-frames até o próximo IDR; não conta como queda.
                             continue;
@@ -1166,8 +1271,9 @@ fn reader_loop(
                                 }
                                 None => {
                                     eprintln!(
-                                        "[vídeo] keyframe recebido antes do CODEC_CONFIG; \
-                                         pedindo keyframe"
+                                        "[vídeo] keyframe {} recebido antes do CODEC_CONFIG; \
+                                         pedindo keyframe",
+                                        codec.name()
                                     );
                                     send_text(&tx, "request_keyframe");
                                     continue;
@@ -1183,6 +1289,7 @@ fn reader_loop(
                                 format!("falha ao enviar vídeo para o ffmpeg: {err}"),
                             );
                             break;
+                        }
                         }
                     }
 
@@ -1486,25 +1593,25 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, codec: StreamCodec) {
     };
 
     // No modo raw a saída acontece na própria leitura, sem decode do ffmpeg.
-    let label = match codec {
-        StreamCodec::H264 => "decodificados",
-        StreamCodec::Raw => "saída",
+    let label = if codec.is_compressed() {
+        "decodificados"
+    } else {
+        "saída"
     };
-    let decode = match codec {
-        StreamCodec::H264 => {
-            let decode_frames = metrics.decode_frames.swap(0, Ordering::Relaxed);
-            let decode_us = metrics.decode_us.swap(0, Ordering::Relaxed);
-            let value = if decode_frames > 0 {
-                format!(
-                    "{:5.2} ms",
-                    (decode_us as f64 / decode_frames as f64) / 1000.0
-                )
-            } else {
-                "  -- ms".to_string()
-            };
-            format!(" | decode {value}")
-        }
-        StreamCodec::Raw => String::new(),
+    let decode = if codec.is_compressed() {
+        let decode_frames = metrics.decode_frames.swap(0, Ordering::Relaxed);
+        let decode_us = metrics.decode_us.swap(0, Ordering::Relaxed);
+        let value = if decode_frames > 0 {
+            format!(
+                "{:5.2} ms",
+                (decode_us as f64 / decode_frames as f64) / 1000.0
+            )
+        } else {
+            "  -- ms".to_string()
+        };
+        format!(" | decode {value}")
+    } else {
+        String::new()
     };
 
     let stale = metrics.stale.load(Ordering::Relaxed);
@@ -1595,6 +1702,36 @@ mod tests {
     }
 
     #[test]
+    fn mapeia_codecs_para_ffmpeg_e_formato_do_header() {
+        assert_eq!(ffmpeg_input_format(StreamCodec::H264), "h264");
+        assert_eq!(ffmpeg_input_format(StreamCodec::Hevc), "hevc");
+        assert_eq!(ffmpeg_input_format(StreamCodec::Mpeg4), "mpeg4");
+
+        assert_eq!(frame_format_for(StreamCodec::H264), FrameFormat::H264);
+        assert_eq!(frame_format_for(StreamCodec::Hevc), FrameFormat::Hevc);
+        assert_eq!(frame_format_for(StreamCodec::Mpeg4), FrameFormat::Mpeg4);
+        assert_eq!(frame_format_for(StreamCodec::Raw), FrameFormat::Nv12);
+
+        assert_eq!(codec_from_format(FrameFormat::H264), Some(StreamCodec::H264));
+        assert_eq!(codec_from_format(FrameFormat::Hevc), Some(StreamCodec::Hevc));
+        assert_eq!(
+            codec_from_format(FrameFormat::Mpeg4),
+            Some(StreamCodec::Mpeg4)
+        );
+        assert_eq!(codec_from_format(FrameFormat::Nv12), Some(StreamCodec::Raw));
+        assert_eq!(codec_from_format(FrameFormat::None), None);
+
+        for codec in [
+            StreamCodec::H264,
+            StreamCodec::Hevc,
+            StreamCodec::Mpeg4,
+            StreamCodec::Raw,
+        ] {
+            assert_eq!(codec_from_format(frame_format_for(codec)), Some(codec));
+        }
+    }
+
+    #[test]
     fn valida_payload_nv12() {
         assert!(validate_nv12_payload(460_800, 460_800).is_ok());
 
@@ -1661,6 +1798,33 @@ mod tests {
         });
 
         (addr, handle)
+    }
+
+    /// Servidor que só entrega o handshake e fecha o sentido de escrita.
+    fn spawn_handshake_only_server(handshake: String) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("endereço local");
+
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .write_all(handshake.as_bytes())
+                .expect("enviar handshake");
+            let _ = socket.shutdown(Shutdown::Write);
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        (addr, handle)
+    }
+
+    fn ffmpeg_disponivel() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
     }
 
     fn send_packet(socket: &mut TcpStream, header: &FrameHeader, payload: &[u8]) {
@@ -1730,6 +1894,35 @@ mod tests {
                 "motivo inesperado (fallback não escolheu raw?): {message}"
             ),
             SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
+        }
+    }
+
+    #[test]
+    fn sessao_comprimida_dry_run_escolhe_caminho_ffmpeg() {
+        if !ffmpeg_disponivel() {
+            eprintln!("ffmpeg ausente; teste de sessão comprimida ignorado");
+            return;
+        }
+
+        for codec in ["hevc", "mpeg4"] {
+            let handshake = format!(
+                "CAMIFY 1\ndevice=teste\nwidth=1280\nheight=720\nfps=30\n\
+                 bitrate=5000000\ncodec={codec}\n\
+                 mode=1280x720@30:5000000:{codec}\n\
+                 modes=1280x720@30:5000000:{codec}\n\n"
+            );
+
+            let (addr, server) = spawn_handshake_only_server(handshake);
+            let end = run_local_session(addr);
+            server.join().expect("servidor terminou com pânico");
+
+            match end {
+                SessionEnd::Failed(message) => assert!(
+                    message.contains("encerrou a conexão"),
+                    "motivo inesperado no codec {codec}: {message}"
+                ),
+                SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
+            }
         }
     }
 }

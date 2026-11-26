@@ -85,7 +85,7 @@ class FrameSender(
         statsThread = thread(name = "camify-stats", isDaemon = true) { statsLoop() }
     }
 
-    /** Enfileira um frame de vídeo (H.264 AVCC ou NV12 compacto). */
+    /** Enfileira um frame de vídeo (H.264/HEVC/MPEG-4 ou NV12 compacto). */
     fun sendVideo(
         bytes: ByteArray,
         ptsUs: Long,
@@ -133,13 +133,13 @@ class FrameSender(
     }
 
     /** Guarda o CSD mais recente e o envia ao cliente atual, se houver. */
-    fun sendCodecConfig(csd: ByteArray) {
+    fun sendCodecConfig(csd: ByteArray, format: Int = Protocol.FORMAT_H264) {
         if (csd.isEmpty()) return
         lastCsd = csd.copyOf()
         if (!running || !Status.clientConnected) return
         val frame = OutFrame(
             type = Protocol.TYPE_CODEC_CONFIG,
-            format = Protocol.FORMAT_H264,
+            format = format,
             flags = 0,
             ptsUs = 0L,
             width = mode.w,
@@ -261,7 +261,7 @@ class FrameSender(
 
             clientSocket = socket
             videoQueue.clear()
-        controlQueue.clear()
+            controlQueue.clear()
 
             synchronized(writeLock) {
                 out.write(handshakeBytes())
@@ -270,13 +270,13 @@ class FrameSender(
 
             Status.clientConnected = true
 
-            // CSD só existe no modo H.264.
-            if (mode.codec == Codec.H264) {
+            // Modos com encoder (H.264/HEVC/MPEG-4) reenviam o CSD ao conectar.
+            if (mode.codec != Codec.RAW) {
                 lastCsd?.let { csd ->
                     controlQueue.offer(
                         OutFrame(
                             type = Protocol.TYPE_CODEC_CONFIG,
-                            format = Protocol.FORMAT_H264,
+                            format = mode.codec.format,
                             flags = 0,
                             ptsUs = 0L,
                             width = mode.w,
@@ -292,8 +292,8 @@ class FrameSender(
             }
             writerThread = writer
 
-            // Garante um ponto de entrada decodificável (só faz sentido em H.264).
-            if (mode.codec == Codec.H264) {
+            // Garante um ponto de entrada decodificável (modos com encoder).
+            if (mode.codec != Codec.RAW) {
                 runCatching { onKeyframeRequest() }
             }
 
@@ -304,7 +304,7 @@ class FrameSender(
             Status.clientConnected = false
             if (clientSocket === socket) clientSocket = null
             videoQueue.clear()
-        controlQueue.clear()
+            controlQueue.clear()
             closeQuietly(socket)
             val w = writer
             if (w != null && w !== Thread.currentThread()) {
@@ -325,7 +325,7 @@ class FrameSender(
         height = mode.h,
         fps = mode.fps,
         bitrate = mode.bitrate,
-        codec = if (mode.codec == Codec.H264) "avc" else "raw",
+        codec = mode.codec.handshake,
         mode = mode.token,
         modes = modes.map { it.token }.distinct()
     )

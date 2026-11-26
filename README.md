@@ -78,6 +78,9 @@ docs/      medições e decisões
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.
+- **Dropdown de compressão separada**: H.264, HEVC, MPEG-4 e RAW para cada
+  câmera; a dropdown de Modo mostra as resoluções/encoders do codec escolhido.
+  HEVC funciona em 1080p; MPEG-4 só em 640x480 no S20 FE (experimental).
 - **Dropdown de modos com encoders**: cada resolução H.264 mostra o encoder
   (`qcom-hw`, `exynos-hw`, `aosp-sw` etc.). O hardware é o padrão; o software
   aparece para comparação.

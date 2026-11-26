@@ -39,16 +39,23 @@ class MainActivity : Activity() {
     private lateinit var statsView: TextView
     private lateinit var warningView: TextView
     private lateinit var cameraSpinner: Spinner
+    private lateinit var codecSpinner: Spinner
     private lateinit var modeSpinner: Spinner
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
 
     private var cameras: List<CameraInfo> = emptyList()
+    /** Codecs disponíveis na câmera selecionada (dropdown "Compressão"). */
+    private var codecs: List<Codec> = emptyList()
+    private var codecsCameraId: String? = null
+    /** Modos do codec selecionado (dropdown "Modo"). */
     private var modes: List<Mode> = emptyList()
     private var modesCameraId: String? = null
+    private var modesCodec: Codec? = null
     private var pendingAutostart = false
     private var permissionRequested = false
     private var syncingCamera = false
+    private var syncingCodec = false
     private var startRequestedAt = 0L
     private var uiError: String? = null
 
@@ -147,6 +154,16 @@ class MainActivity : Activity() {
             )
         )
 
+        root.addView(sectionLabel("Compressão"))
+        codecSpinner = Spinner(this)
+        root.addView(
+            codecSpinner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
         root.addView(sectionLabel("Modo"))
         modeSpinner = Spinner(this)
         root.addView(
@@ -238,6 +255,8 @@ class MainActivity : Activity() {
     private fun loadCameras() {
         uiError = null
         modesCameraId = null
+        modesCodec = null
+        codecsCameraId = null
         cameras = try {
             Capabilities.enumerate(this)
         } catch (_: Throwable) {
@@ -249,13 +268,7 @@ class MainActivity : Activity() {
         } else {
             cameras.map { it.label }
         }
-        cameraSpinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_item,
-            labels
-        ).apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
+        cameraSpinner.adapter = spinnerAdapter(labels)
 
         // Webcam: prefira a câmera frontal quando existir.
         val defaultIndex = cameras.indexOfFirst { it.facing == Facing.FRONT }
@@ -271,56 +284,135 @@ class MainActivity : Activity() {
                     id: Long
                 ) {
                     if (syncingCamera) return
+                    val camera = cameras.getOrNull(position) ?: return
                     if (!Status.running) {
-                        populateModes(position)
+                        showCameraSelection(camera, preferredModeId = null)
                         return
                     }
-                    val cam = cameras.getOrNull(position) ?: return
-                    if (cam.id == Status.cameraId) return
-                    Log.d("Camify", "switch_camera (UI) -> ${cam.id}")
-                    startService(
-                        Intent(this@MainActivity, StreamService::class.java)
-                            .setAction(StreamService.ACTION_SET_CAMERA)
-                            .putExtra(StreamService.EXTRA_CAMERA_ID, cam.id)
+                    if (camera.id != Status.cameraId) {
+                        Log.d("Camify", "switch_camera (UI) -> ${camera.id}")
+                        startService(
+                            Intent(this@MainActivity, StreamService::class.java)
+                                .setAction(StreamService.ACTION_SET_CAMERA)
+                                .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
+                        )
+                    }
+                    showCameraSelection(
+                        camera,
+                        Status.modeId.takeIf { it.isNotEmpty() }
                     )
-                    populateModes(position)
-                    val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
-                    if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        codecSpinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (syncingCodec) return
+                    val codec = codecs.getOrNull(position) ?: return
+                    populateModes(cameraSpinner.selectedItemPosition, codec, null)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        modeSpinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    updateRawWarning()
                 }
 
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
 
         if (cameras.isEmpty()) {
+            codecs = emptyList()
             modes = emptyList()
-            modeSpinner.adapter = ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_item,
-                listOf("—")
-            ).apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
+            codecSpinner.adapter = spinnerAdapter(listOf("—"))
+            modeSpinner.adapter = spinnerAdapter(listOf("—"))
             startButton.isEnabled = false
             showError("Nenhuma câmera compatível encontrada.")
         } else {
-            populateModes(cameraSpinner.selectedItemPosition)
+            showCameraSelection(cameras[defaultIndex], preferredModeId = null)
         }
     }
 
-    private fun populateModes(position: Int) {
-        if (position !in cameras.indices) return
-        val camera = cameras[position]
-        // Evita recriar o adapter (e perder a seleção) para a mesma câmera.
-        if (modesCameraId == camera.id && modes === camera.modes) return
-        modesCameraId = camera.id
-        modes = camera.modes
-        val labels = if (modes.isEmpty()) listOf("Sem modos") else modes.map { it.label }
-        modeSpinner.adapter = ArrayAdapter(
+    private fun spinnerAdapter(items: List<String>): ArrayAdapter<String> =
+        ArrayAdapter(
             this,
             android.R.layout.simple_spinner_item,
-            labels
+            items
         ).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+    private fun selectedCodec(): Codec? =
+        codecs.getOrNull(codecSpinner.selectedItemPosition)
+
+    /** Câmera escolhida: lista seus codecs (H.264 primeiro) e os modos do codec ativo. */
+    private fun showCameraSelection(camera: CameraInfo, preferredModeId: String?) {
+        val preferredCodec = preferredModeId?.let { id ->
+            camera.modes.firstOrNull { it.id == id }?.codec
+        }
+        val codec = populateCodecs(camera, preferredCodec)
+        val cameraIndex = cameras.indexOfFirst { it.id == camera.id }
+        populateModes(cameraIndex, codec, preferredModeId)
+    }
+
+    /** Preenche a dropdown de compressão e devolve o codec selecionado. */
+    private fun populateCodecs(camera: CameraInfo, preferred: Codec?): Codec? {
+        val available = camera.modes.map { it.codec }.distinct()
+        if (codecs != available || codecsCameraId != camera.id) {
+            codecs = available
+            codecsCameraId = camera.id
+            codecSpinner.adapter = spinnerAdapter(
+                if (available.isEmpty()) listOf("—") else available.map { it.display }
+            )
+        }
+        if (available.isEmpty()) return null
+
+        // H.264 quando existir; senão mantém a escolha atual ou o primeiro.
+        val current = available.getOrNull(codecSpinner.selectedItemPosition)
+        val target = preferred?.takeIf { it in available }
+            ?: if (Codec.H264 in available) Codec.H264 else (current ?: available.first())
+        val index = available.indexOf(target)
+        if (index >= 0 && index != codecSpinner.selectedItemPosition) {
+            syncingCodec = true
+            codecSpinner.setSelection(index)
+            syncingCodec = false
+        }
+        return target
+    }
+
+    private fun populateModes(cameraIndex: Int, codec: Codec?, preferredModeId: String?) {
+        val camera = cameras.getOrNull(cameraIndex) ?: return
+        val selected = codec ?: selectedCodec() ?: return
+
+        if (modesCameraId != camera.id || modesCodec != selected) {
+            modes = camera.modes.filter { it.codec == selected }
+            modesCameraId = camera.id
+            modesCodec = selected
+            modeSpinner.adapter = spinnerAdapter(
+                if (modes.isEmpty()) listOf("Sem modos") else modes.map { it.label }
+            )
+        }
+
+        if (preferredModeId != null) {
+            val index = modes.indexOfFirst { it.id == preferredModeId }
+            if (index >= 0 && index != modeSpinner.selectedItemPosition) {
+                modeSpinner.setSelection(index)
+            }
         }
     }
 
@@ -381,13 +473,16 @@ class MainActivity : Activity() {
         val camera = cameras.firstOrNull { it.id == id } ?: return
 
         val idx = cameras.indexOf(camera)
-        if (idx >= 0 && idx != cameraSpinner.selectedItemPosition) {
-            syncingCamera = true
-            cameraSpinner.setSelection(idx)
-            syncingCamera = false
-            populateModes(idx)
-            val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
-            if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
+        if (idx >= 0) {
+            if (idx != cameraSpinner.selectedItemPosition) {
+                syncingCamera = true
+                cameraSpinner.setSelection(idx)
+                syncingCamera = false
+            }
+            showCameraSelection(
+                camera,
+                Status.modeId.takeIf { it.isNotEmpty() }
+            )
         }
 
         if (!Status.running) return
@@ -480,12 +575,13 @@ class MainActivity : Activity() {
         val cameraIndex = cameras.indexOfFirst { it.id == camera.id }
         if (cameraIndex < 0) return
 
-        populateModes(cameraIndex)
         if (cameraSpinner.selectedItemPosition != cameraIndex) {
+            syncingCamera = true
             cameraSpinner.setSelection(cameraIndex)
+            syncingCamera = false
         }
-        val modeIndex = camera.modes.indexOfFirst { it.id == mode.id }
-        if (modeIndex >= 0) modeSpinner.setSelection(modeIndex)
+        populateCodecs(camera, mode.codec)
+        populateModes(cameraIndex, mode.codec, mode.id)
     }
 
     // ------------------------------------------------------------------
@@ -509,7 +605,7 @@ class MainActivity : Activity() {
             return
         }
         val mode = modes.getOrNull(modeSpinner.selectedItemPosition)
-            ?: camera.modes.firstOrNull()
+            ?: modes.firstOrNull()
         if (mode == null) {
             showError("Nenhum modo compatível com ${camera.label}.")
             return
@@ -602,25 +698,25 @@ class MainActivity : Activity() {
         startButton.isEnabled = !running && cameras.isNotEmpty()
         stopButton.isEnabled = running
         cameraSpinner.isEnabled = cameras.isNotEmpty()
+        codecSpinner.isEnabled = !running && codecs.isNotEmpty()
         modeSpinner.isEnabled = !running && modes.isNotEmpty()
         updateRawWarning()
 
-        // Mantém o spinner na câmera/modo que o serviço está usando.
+        // Mantém câmera/codec/modo sincronizados com o stream ativo, sem
+        // iniciar nada: câmera continua habilitada, codec/modo não.
         if (running && Status.cameraId.isNotEmpty()) {
-            val idx = cameras.indexOfFirst { it.id == Status.cameraId }
-            if (idx >= 0 && idx != cameraSpinner.selectedItemPosition) {
-                syncingCamera = true
-                cameraSpinner.setSelection(idx)
-                populateModes(idx)
-                val modeIdx = modes.indexOfFirst { it.id == Status.modeId }
-                if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
-                syncingCamera = false
-            }
-        }
-        if (running && Status.modeId.isNotEmpty()) {
-            val idx = modes.indexOfFirst { it.id == Status.modeId }
-            if (idx >= 0 && idx != modeSpinner.selectedItemPosition) {
-                modeSpinner.setSelection(idx)
+            val cameraIndex = cameras.indexOfFirst { it.id == Status.cameraId }
+            val camera = cameras.getOrNull(cameraIndex)
+            if (camera != null) {
+                if (cameraIndex != cameraSpinner.selectedItemPosition) {
+                    syncingCamera = true
+                    cameraSpinner.setSelection(cameraIndex)
+                    syncingCamera = false
+                }
+                showCameraSelection(
+                    camera,
+                    Status.modeId.takeIf { it.isNotEmpty() }
+                )
             }
         }
     }

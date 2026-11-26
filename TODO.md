@@ -59,6 +59,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Raw 720p a 24 fps para caber no USB 2.0 (30 fps satura o link)
 - [x] Flow control: host pede pausa e o app descarta frames para drenar o backlog
 - [x] Encoders AVC suportados na dropdown (hardware/software)
+- [x] HEVC e MPEG-4 + dropdown separada de compressão
 - [x] Modo raw NV12 (640×480 no S20 FE; 960×540 não é exposto pela câmera frontal)
 - [x] Troca de modo em runtime (reinício controlado do encoder)
 - [ ] Rotação/orientação da imagem (host ou app)
