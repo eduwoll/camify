@@ -9,7 +9,9 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Size
 import java.util.Locale
+import kotlin.math.min
 
 enum class Facing(val wire: String) {
     FRONT("front"),
@@ -37,7 +39,7 @@ data class Mode(
     /** Label antigo, sem codec (compatibilidade com autostart). */
     val legacyLabel: String get() = "${w}x${h}@$fps"
 
-    /** Ex.: "1920x1080@30 H.264 (8 Mbps)", "640x480@30 raw (13.8 MB/s)". */
+    /** Ex.: "1920x1080@60 H.264 (16 Mbps)", "640x480@30 raw (13.8 MB/s)". */
     val label: String
         get() = when (codec) {
             Codec.H264 -> "$legacyLabel H.264 (${formatRate(bitrate.toLong())} Mbps)"
@@ -77,21 +79,24 @@ data class CameraInfo(
 /**
  * Enumera câmeras e modos reais cruzando Camera2 com as capacidades
  * dos encoders H.264 e dos tamanhos YUV_420_888 (raw NV12).
+ *
+ * As taxas vêm do `StreamConfigurationMap` (`getOutputMinFrameDuration`) e de
+ * `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES`, então modos de 60 fps aparecem
+ * apenas em aparelhos que realmente os expõem no caminho normal do Camera2.
  */
 object Capabilities {
-    private val H264_CANDIDATES = listOf(
-        Mode(1920, 1080, 30, 8_000_000, Codec.H264),
-        Mode(1280, 720, 30, 4_000_000, Codec.H264),
-        Mode(640, 480, 30, 2_000_000, Codec.H264)
+    private data class BaseMode(val w: Int, val h: Int, val bitrate30: Int)
+
+    private val H264_BASES = listOf(
+        BaseMode(1920, 1080, 8_000_000),
+        BaseMode(1280, 720, 4_000_000),
+        BaseMode(640, 480, 2_000_000)
     )
 
-    private val RAW_CANDIDATES = listOf(
-        Mode(640, 480, 30, rawBitrate(640, 480, 30), Codec.RAW),
-        Mode(960, 540, 30, rawBitrate(960, 540, 30), Codec.RAW)
-    )
+    private val RAW_BASES = listOf(640 to 480, 960 to 540)
 
-    /** Banda bruta em bits/s, anunciada no handshake do modo raw. */
-    private fun rawBitrate(w: Int, h: Int, fps: Int): Int = w * h * 3 / 2 * fps * 8
+    /** 60 primeiro; 30 como fallback. */
+    private val FPS_CANDIDATES = listOf(60, 30)
 
     private data class AvcEncoder(
         val caps: MediaCodecInfo.VideoCapabilities,
@@ -134,7 +139,7 @@ object Capabilities {
                 emptySet()
             }
 
-            val modes = selectModes(encoderSizes, rawSizes, encoders)
+            val modes = selectModes(chars, encoderSizes, rawSizes, encoders)
             val label = when (facing) {
                 Facing.FRONT -> "Frontal ($id)"
                 Facing.BACK -> "Traseira ($id)"
@@ -149,52 +154,111 @@ object Capabilities {
 
     /** Tamanhos aceitos pela cadeia de encode (Surface/MediaCodec). */
     private fun encoderOutputSizes(chars: CameraCharacteristics): Set<Pair<Int, Int>> {
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: return emptySet()
-        val sizes = map.getOutputSizes(MediaCodec::class.java)
-            ?: map.getOutputSizes(ImageFormat.PRIVATE)
+        val sizes = streamMap(chars)?.getOutputSizes(MediaCodec::class.java)
+            ?: streamMap(chars)?.getOutputSizes(ImageFormat.PRIVATE)
             ?: return emptySet()
         return sizes.map { it.width to it.height }.toHashSet()
     }
 
     /** Tamanhos disponíveis para ImageReader YUV_420_888 (modo raw). */
     private fun yuvOutputSizes(chars: CameraCharacteristics): Set<Pair<Int, Int>> {
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?: return emptySet()
-        val sizes = map.getOutputSizes(ImageFormat.YUV_420_888) ?: return emptySet()
+        val sizes = streamMap(chars)?.getOutputSizes(ImageFormat.YUV_420_888) ?: return emptySet()
         return sizes.map { it.width to it.height }.toHashSet()
+    }
+
+    private fun streamMap(chars: CameraCharacteristics) =
+        chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+
+    /** Maior fps anunciado no AE (pode limitar o stream a 30 mesmo com sensor 60). */
+    private fun aeMaxFps(chars: CameraCharacteristics): Int {
+        val ranges = try {
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        } catch (_: Exception) {
+            null
+        } ?: return 60
+        return ranges.maxOfOrNull { it.upper } ?: 60
+    }
+
+    /** Fps máximo do caminho de encode para um tamanho. */
+    private fun cameraMaxFps(
+        chars: CameraCharacteristics,
+        size: Size,
+        format: Int? = null
+    ): Double {
+        val map = streamMap(chars) ?: return 0.0
+        val durationNs = try {
+            if (format != null) {
+                map.getOutputMinFrameDuration(format, size)
+            } else {
+                val viaCodec = map.getOutputMinFrameDuration(MediaCodec::class.java, size)
+                if (viaCodec > 0) viaCodec
+                else map.getOutputMinFrameDuration(ImageFormat.PRIVATE, size)
+            }
+        } catch (_: Exception) {
+            0L
+        }
+        return if (durationNs > 0) 1_000_000_000.0 / durationNs else 0.0
     }
 
     /**
      * Filtra os candidatos que a câmera expõe e que algum encoder H.264
      * aceita (tamanho + taxa de quadros). Raw exige o tamanho em
-     * YUV_420_888. Se nada casar, mantém ao menos um modo para a UI.
+     * YUV_420_888. 60 fps entra quando câmera, AE e encoder permitem.
      */
     private fun selectModes(
+        chars: CameraCharacteristics,
         encoderSizes: Set<Pair<Int, Int>>,
         rawSizes: Set<Pair<Int, Int>>,
         encoders: List<AvcEncoder>
     ): List<Mode> {
-        val h264 = selectH264Modes(encoderSizes, encoders)
-        val raw = RAW_CANDIDATES.filter { (it.w to it.h) in rawSizes }
+        val aeMax = aeMaxFps(chars)
+        val h264 = ArrayList<Mode>()
+        val raw = ArrayList<Mode>()
+
+        for (base in H264_BASES) {
+            if ((base.w to base.h) !in encoderSizes) continue
+            val size = Size(base.w, base.h)
+            val cameraFps = cameraMaxFps(chars, size)
+            val maxFps = min(
+                if (cameraFps > 0) cameraFps else aeMax.toDouble(),
+                aeMax.toDouble()
+            )
+            for (fps in FPS_CANDIDATES) {
+                if (fps > maxFps) continue
+                val bitrate = base.bitrate30 * fps / 30
+                val mode = Mode(base.w, base.h, fps, bitrate, Codec.H264)
+                if (encoders.any { supports(it, mode) }) {
+                    h264.add(mode)
+                }
+            }
+        }
+
+        for ((w, h) in RAW_BASES) {
+            if ((w to h) !in rawSizes) continue
+            val size = Size(w, h)
+            val cameraFps = cameraMaxFps(chars, size, ImageFormat.YUV_420_888)
+            val maxFps = min(
+                if (cameraFps > 0) cameraFps else aeMax.toDouble(),
+                aeMax.toDouble()
+            )
+            for (fps in FPS_CANDIDATES) {
+                if (fps > maxFps) continue
+                raw.add(Mode(w, h, fps, rawBitrate(w, h, fps), Codec.RAW))
+            }
+        }
+
+        // Ordena por resolução desc, fps desc; H.264 antes de raw.
+        h264.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
+        raw.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
         val modes = h264 + raw
         if (modes.isNotEmpty()) return modes
 
         // Último recurso: mantém a câmera selecionável.
-        return listOf(H264_CANDIDATES.last())
+        return listOf(Mode(640, 480, 30, 2_000_000, Codec.H264))
     }
 
-    private fun selectH264Modes(
-        sizes: Set<Pair<Int, Int>>,
-        encoders: List<AvcEncoder>
-    ): List<Mode> {
-        val strict = H264_CANDIDATES.filter { mode ->
-            (mode.w to mode.h) in sizes && encoders.any { supports(it, mode) }
-        }
-        if (strict.isNotEmpty()) return strict
-
-        return H264_CANDIDATES.filter { (it.w to it.h) in sizes }
-    }
+    /** Banda bruta em bits/s, anunciada no handshake do modo raw. */
+    private fun rawBitrate(w: Int, h: Int, fps: Int): Int = w * h * 3 / 2 * fps * 8
 
     private fun loadAvcEncoders(): List<AvcEncoder> {
         val result = ArrayList<AvcEncoder>()
@@ -224,7 +288,6 @@ object Capabilities {
         } catch (_: Exception) {
             // Sem lista de codecs; os fallbacks por tamanho ainda funcionam.
         }
-        // Prefere encoders de hardware na validação.
         return result.sortedByDescending { it.hardware }
     }
 

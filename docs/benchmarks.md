@@ -53,6 +53,24 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Enumeração de modos (2026-11-26)
+
+Os modos agora são derivados de `StreamConfigurationMap.getOutputMinFrameDuration`
++ `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` + `VideoCapabilities`. A lista inclui
+60 fps quando o aparelho expõe 60 fps no caminho normal do Camera2.
+
+No S20 FE a lista continua:
+
+```
+1920x1080@30 H.264 (8 Mbps)
+1280x720@30 H.264 (4 Mbps)
+640x480@30 H.264 (2 Mbps)
+640x480@30 raw (13.8 MB/s)
+```
+
+Não há 60 fps porque o Camera2 do aparelho limita o stream normal a 30 fps; os
+modos 120/240 são sessões high-speed restritas e não entram na lista.
+
 ## Sink fixo 1920x1080 (2026-11-26)
 
 O `/dev/video10` agora é sempre 1920x1080 NV12. Modos menores são escalados

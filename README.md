@@ -65,6 +65,11 @@ docs/      medições e decisões
   ./scripts/reset-v4l2loopback.sh   # usa pkexec
   ```
 
+- **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
+  suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
+  não há 60 fps nele.
+- **Selecionar um modo não inicia a transmissão**: a escolha só é aplicada ao
+  tocar em **Iniciar**.
 - **A câmera virtual é sempre 1920x1080**: trocar a resolução no celular não
   muda o `/dev/video10`; o daemon escala 720p/raw no host. Por isso Chrome,
   ffplay e Cheese continuam funcionando durante a troca. O modo raw 4:3

@@ -62,6 +62,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         pendingAutostart = intent?.getBooleanExtra("autostart", false) == true
+        // Consome o extra para uma recriação da Activity não iniciar sozinha.
+        intent?.removeExtra("autostart")
 
         buildUi()
         loadCameras()
@@ -89,6 +91,7 @@ class MainActivity : Activity() {
         setIntent(intent)
         pendingAutostart = intent.getBooleanExtra("autostart", false)
         Log.d("Camify", "onNewIntent autostart=$pendingAutostart mode=${intent.getStringExtra("mode")}")
+        intent.removeExtra("autostart")
         if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
             maybeAutostart()
         }
