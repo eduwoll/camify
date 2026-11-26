@@ -51,19 +51,23 @@ struct V4l2PixFormat {
     xfer_func: u32,
 }
 
-/// `struct v4l2_format`: tipo (u32) + união de 204 bytes.
+/// `struct v4l2_format`: tipo (u32), 4 bytes de padding e união de 200 bytes.
 ///
-/// `#[repr(C)]` garante `type_` no offset 0 e a união no offset 4.
+/// No kernel, a união começa no offset 8 (não 4): `v4l2_window` contém
+/// ponteiros e força alinhamento de 8 bytes. Colocar `pix` no offset 4 faz o
+/// kernel ler `1080x8192` em vez de `1920x1080`.
 #[repr(C)]
 struct V4l2Format {
     type_: u32,
-    union_bytes: [u8; V4L2_FORMAT_SIZE - 4],
+    _pad: u32,
+    union_bytes: [u8; V4L2_FORMAT_SIZE - 8],
 }
 
 // Garante em tempo de compilação que o layout bate com o esperado pelo kernel.
 const _: () = assert!(std::mem::size_of::<V4l2Format>() == V4L2_FORMAT_SIZE);
 const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() == 48);
-const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() <= V4L2_FORMAT_SIZE - 4);
+const _: () = assert!(std::mem::size_of::<V4l2PixFormat>() <= V4L2_FORMAT_SIZE - 8);
+const _: () = assert!(std::mem::offset_of!(V4l2Format, union_bytes) == 8);
 
 /// Sink efetivo dos frames NV12.
 pub enum Sink {
@@ -107,7 +111,8 @@ impl Sink {
 
         let mut format = V4l2Format {
             type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
-            union_bytes: [0u8; V4L2_FORMAT_SIZE - 4],
+            _pad: 0,
+            union_bytes: [0u8; V4L2_FORMAT_SIZE - 8],
         };
 
         // Copia os campos da pix_format para o início da união.

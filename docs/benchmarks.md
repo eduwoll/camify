@@ -53,6 +53,20 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Sink v4l2loopback (2026-11-26)
+
+- Módulo: `v4l2loopback video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=4`.
+- Formato anunciado: `nv12 1920x1080` (confirmado por `ffmpeg -list_formats`).
+- `ffmpeg` capturou 1 frame → PNG 1920x1080 válido (imagem real da câmera).
+- GStreamer (`v4l2src num-buffers=30 ! fakesink`) consumiu 30 buffers sem erro.
+- Bugs encontrados e corrigidos:
+  * `struct v4l2_format` precisa da união no offset **8** (padding de 4 bytes);
+    com offset 4 o kernel lia `1080x8192`.
+  * `-fflags nobuffer` no ffmpeg descartava os frames.
+  * Samsung emite Annex B; o host aceita Annex B e AVCC.
+- A imagem sai girada 90° quando o celular está em pé. Montar na horizontal
+  resolve; rotação no host/app fica para o M2.
+
 ## Pendente
 
 - Sink `v4l2loopback` (aguardando carregar o módulo com `sudo`).

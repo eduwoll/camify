@@ -35,14 +35,14 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] `camify-core`: parse/serialize do header, AVCC→Annex B, métricas
 - [x] `camify-cli`: adb forward, conexão, handshake, leitura de frames
 - [x] Decode via `ffmpeg` low-delay (`-flags low_delay -threads 1`)
-- [ ] Sink `v4l2loopback` (ioctl `VIDIOC_S_FMT` + `write()`) — bloqueado: módulo não carregado
+- [x] Sink `v4l2loopback` (ioctl `VIDIOC_S_FMT` + `write()`)
 - [x] Medição de latência sensor→host (ping/pong) e fps/bitrate
 - [x] Reconexão automática e `--dry-run`
 
 ### Validação
 - [ ] Carregar `v4l2loopback` (`video_nr=10 exclusive_caps=1`)
-- [ ] Pipeline completo: app → adb → camifyd → `/dev/video10` — bloqueado: módulo não carregado
-- [ ] Abrir `/dev/video10` em OBS/Chrome/ffmpeg e validar imagem
+- [x] Pipeline completo: app → adb → camifyd → `/dev/video10`
+- [x] Abrir `/dev/video10` em ffmpeg e GStreamer e validar imagem (OBS não instalado)
 - [x] Medir latência p50/p95 e throughput (dry-run: 30 fps, 0 quedas, p50 ~55 ms)
 - [x] Registrar resultados em `docs/benchmarks.md`
 
@@ -53,6 +53,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] UI de modos com “Auto (recomendado)” e latência/banda estimadas
 - [ ] Modo raw NV12 (640×480 e 960×540) no mesmo sink
 - [ ] Troca de modo em runtime (reinício controlado do encoder)
+- [ ] Rotação/orientação da imagem (host ou app)
 - [ ] Estatísticas na tela do celular e no daemon
 - [ ] Reconexão/queda de cabo sem matar o daemon
 

@@ -34,7 +34,9 @@ O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
 cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10
 ```
 
-Depois selecione **Camify** como câmera no OBS/Chrome/Zoom.
+Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
+sair na orientação correta, monte o celular na horizontal (a rotação automática
+no host está no roadmap do M2).
 
 ## Estrutura
 
