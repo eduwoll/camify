@@ -53,6 +53,19 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Raw em todas as resoluções (2026-11-26)
+
+- O app lista **todos** os tamanhos `YUV_420_888` da câmera até 1920x1080
+  (no A57: 1080p, 1920x886, 1440x1080, 1232x1008, 1088x1088, 720p, 960x720,
+  720x480, 640x480, 640x360, 352x288, 320x240). Acima de 1080p fica de fora
+  por segurança de memória/CPU.
+- O host envia `link=<bytes/s> speed_mbps=<...>`; para USB 2.0 usamos uma
+  estimativa conservadora de **25 MB/s**. A UI mostra um aviso quando a banda
+  prevista do raw escolhido excede esse valor.
+- Medição de 1080p raw no A57: **13,8 fps**, ~343 Mbps, p50 **270 ms** — o
+  aviso se confirma na prática.
+- 720p raw fica em ~29–30 fps e p50 ~124–176 ms (dependendo da fila).
+
 ## Troca de câmera em runtime (2026-11-26)
 
 - H.264: a sessão Camera2 é trocada no mesmo encoder/socket (`cameraGen`

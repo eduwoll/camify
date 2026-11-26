@@ -383,10 +383,22 @@ class FrameSender(
             when (parsed.type) {
                 Protocol.TYPE_TEXT -> {
                     val text = String(payload, Charsets.UTF_8)
-                    val wantsKeyframe = text.lineSequence().any {
-                        it.trim().equals(Protocol.CMD_REQUEST_KEYFRAME, ignoreCase = true)
+                    for (line in text.lineSequence()) {
+                        val trimmed = line.trim()
+                        if (trimmed.startsWith("link=")) {
+                            val value = trimmed.removePrefix("link=").substringBefore(' ')
+                                .toLongOrNull()
+                            if (value != null && value > 0) {
+                                Status.linkBytesPerSec = value
+                                Log.d("Camify", "link=${value / 1_000_000} MB/s")
+                            }
+                        } else if (trimmed.equals(
+                                Protocol.CMD_REQUEST_KEYFRAME, ignoreCase = true
+                            )
+                        ) {
+                            runCatching { onKeyframeRequest() }
+                        }
                     }
-                    if (wantsKeyframe) runCatching { onKeyframeRequest() }
                 }
 
                 Protocol.TYPE_PING -> {

@@ -23,6 +23,8 @@ object Status {
     @Volatile var bytesSent: Long = 0
 
     @Volatile var latencyMs: Int = -1
+    /** Banda estimada do link em bytes/s (o host envia `link=...`). */
+    @Volatile var linkBytesPerSec: Long = 25_000_000L
     @Volatile var lastError: String? = null
 
     fun reset() {
@@ -38,6 +40,7 @@ object Status {
         framesDropped = 0
         bytesSent = 0
         latencyMs = -1
+        linkBytesPerSec = 25_000_000L
         lastError = null
     }
 

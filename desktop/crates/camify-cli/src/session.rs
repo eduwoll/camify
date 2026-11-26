@@ -363,6 +363,22 @@ fn run_stream(
     let metrics = Arc::new(Metrics::new());
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+
+    // Informa ao app a banda estimada do link para o aviso de raw.
+    let usb_speed = usb_speed_mbps(args.device.as_deref());
+    let link_bytes = effective_link_bytes(usb_speed);
+    println!(
+        "[link] USB {} Mbps -> ~{} MB/s estimados",
+        usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+        link_bytes / 1_000_000
+    );
+    send_text(
+        &tx,
+        &format!(
+            "link={link_bytes} speed_mbps={}",
+            usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
+        ),
+    );
     let mut threads = ThreadPool::new();
     let mut spawned = true;
 
@@ -565,6 +581,37 @@ fn print_session_header(
         " sink formato: {SINK_WIDTH}x{SINK_HEIGHT} ({sink_frame_size} bytes, fixo)"
     );
     println!("{border}\n");
+}
+
+/// Lê a velocidade USB do aparelho pelo serial do adb em /sys.
+fn usb_speed_mbps(serial: Option<&str>) -> Option<u32> {
+    let serial = serial?;
+    let entries = std::fs::read_dir("/sys/bus/usb/devices").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(candidate) = std::fs::read_to_string(path.join("serial")) else {
+            continue;
+        };
+        if candidate.trim() != serial {
+            continue;
+        }
+        let Ok(speed) = std::fs::read_to_string(path.join("speed")) else {
+            continue;
+        };
+        let speed = speed.trim().parse::<f64>().ok()?;
+        return Some(speed.round() as u32);
+    }
+    None
+}
+
+/// Banda efetiva conservadora para o aviso de raw no app.
+fn effective_link_bytes(speed_mbps: Option<u32>) -> u64 {
+    match speed_mbps.unwrap_or(0) {
+        s if s >= 20_000 => 1_200_000_000,
+        s if s >= 10_000 => 700_000_000,
+        s if s >= 5_000 => 350_000_000,
+        _ => 25_000_000, // USB 2.0: conservador (medido 24–40 MB/s)
+    }
 }
 
 /// Calcula o tamanho de um frame NV12 compacto (`w*h*3/2`).

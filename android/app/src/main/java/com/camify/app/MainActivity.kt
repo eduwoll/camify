@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var errorView: TextView
     private lateinit var statsView: TextView
+    private lateinit var warningView: TextView
     private lateinit var cameraSpinner: Spinner
     private lateinit var modeSpinner: Spinner
     private lateinit var startButton: Button
@@ -150,6 +151,20 @@ class MainActivity : Activity() {
         modeSpinner = Spinner(this)
         root.addView(
             modeSpinner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        warningView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#FFB74D"))
+            setPadding(0, dp(4), 0, 0)
+            visibility = View.GONE
+        }
+        root.addView(
+            warningView,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -586,8 +601,9 @@ class MainActivity : Activity() {
         stopButton.isEnabled = running
         cameraSpinner.isEnabled = cameras.isNotEmpty()
         modeSpinner.isEnabled = !running && modes.isNotEmpty()
+        updateRawWarning()
 
-        // Mantém o spinner na câmera que o serviço realmente está usando.
+        // Mantém o spinner na câmera/modo que o serviço está usando.
         if (running && Status.cameraId.isNotEmpty()) {
             val idx = cameras.indexOfFirst { it.id == Status.cameraId }
             if (idx >= 0 && idx != cameraSpinner.selectedItemPosition) {
@@ -598,6 +614,35 @@ class MainActivity : Activity() {
                 if (modeIdx >= 0) modeSpinner.setSelection(modeIdx)
                 syncingCamera = false
             }
+        }
+        if (running && Status.modeId.isNotEmpty()) {
+            val idx = modes.indexOfFirst { it.id == Status.modeId }
+            if (idx >= 0 && idx != modeSpinner.selectedItemPosition) {
+                modeSpinner.setSelection(idx)
+            }
+        }
+    }
+
+    /** Aviso de banda para modos raw acima do link estimado. */
+    private fun updateRawWarning() {
+        val mode = if (Status.running && Status.modeId.isNotEmpty()) {
+            modes.firstOrNull { it.id == Status.modeId }
+        } else {
+            modes.getOrNull(modeSpinner.selectedItemPosition)
+        }
+        val available = Status.linkBytesPerSec
+        if (mode != null && mode.codec == Codec.RAW &&
+            mode.bandwidthBytesPerSec > available
+        ) {
+            val mb = { value: Long ->
+                String.format(Locale.US, "%.1f", value / 1_000_000.0)
+            }
+            warningView.text =
+                "⚠ ${mode.legacyLabel} raw prevê ${mb(mode.bandwidthBytesPerSec)} MB/s; " +
+                    "a banda estimada é ~${mb(available)} MB/s. Frames podem ser perdidos."
+            warningView.visibility = View.VISIBLE
+        } else {
+            warningView.visibility = View.GONE
         }
     }
 

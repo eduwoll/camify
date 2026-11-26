@@ -93,7 +93,8 @@ object Capabilities {
         BaseMode(640, 480, 2_000_000)
     )
 
-    private val RAW_BASES = listOf(1280 to 720, 960 to 540, 640 to 480)
+    /** Raw é liberado para toda resolução YUV até 1080p (limite de webcam). */
+    private const val RAW_MAX_PIXELS = 1920 * 1080
 
     /** 60 primeiro; 30 como fallback. */
     private val FPS_CANDIDATES = listOf(60, 30)
@@ -233,8 +234,13 @@ object Capabilities {
             }
         }
 
-        for ((w, h) in RAW_BASES) {
-            if ((w to h) !in rawSizes) continue
+        val rawCandidates = rawSizes
+            .filter { (w, h) -> w >= 320 && h >= 240 && w * h <= RAW_MAX_PIXELS }
+            .sortedWith(
+                compareByDescending<Pair<Int, Int>> { it.first * it.second }
+                    .thenByDescending { it.first }
+            )
+        for ((w, h) in rawCandidates) {
             val size = Size(w, h)
             val cameraFps = cameraMaxFps(chars, size, ImageFormat.YUV_420_888)
             val maxFps = min(
