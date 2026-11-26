@@ -65,6 +65,8 @@ class FrameSender(
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var clientSocket: Socket? = null
     @Volatile private var lastCsd: ByteArray? = null
+    /** Enquanto now < pauseUntilUs, o vídeo é descartado para drenar o link. */
+    @Volatile private var pauseUntilUs = 0L
 
     private var acceptThread: Thread? = null
     private var writerThread: Thread? = null
@@ -87,6 +89,10 @@ class FrameSender(
         format: Int = Protocol.FORMAT_H264
     ) {
         if (!running || !Status.clientConnected) return
+        if (Clock.elapsedUs() < pauseUntilUs) {
+            Status.framesDropped++
+            return
+        }
         val flags = if (keyframe) Protocol.FLAG_KEYFRAME else 0
         val frame = OutFrame(
             type = Protocol.TYPE_VIDEO,
@@ -385,7 +391,15 @@ class FrameSender(
                     val text = String(payload, Charsets.UTF_8)
                     for (line in text.lineSequence()) {
                         val trimmed = line.trim()
-                        if (trimmed.startsWith("link=")) {
+                        if (trimmed.startsWith("pause=")) {
+                            val ms = trimmed.removePrefix("pause=")
+                                .substringBefore(' ').toLongOrNull() ?: 0L
+                            if (ms in 1..5000) {
+                                pauseUntilUs = Clock.elapsedUs() + ms * 1000
+                                videoQueue.clear()
+                                Log.d("Camify", "pause ${ms}ms (drenando link)")
+                            }
+                        } else if (trimmed.startsWith("link=")) {
                             val value = trimmed.removePrefix("link=").substringBefore(' ')
                                 .toLongOrNull()
                             if (value != null && value > 0) {

@@ -53,6 +53,24 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Flow control de frames raw (2026-11-26)
+
+Quando um frame chega com idade >250 ms, o host envia `pause=500` pelo canal de
+controle. O app para de enviar vídeo por 500 ms e limpa o slot; o host lê e
+descarta o backlog de adb/TCP. Depois o stream volta no ritmo do link.
+
+Teste de 720p30 raw por 30 s (link ~40 MB/s, modo pede 41,5 MB/s):
+
+- p50 ficou **180–208 ms**, em vez de crescer para 327 ms+;
+- pausas a cada ~10 s (idade 250 ms), com fps caindo para 15–17 durante a
+  drenagem e voltando a ~29;
+- `pause 500ms (drenando link)` no log do app;
+- `[flow] frame com 250 ms; pausando 500 ms` no daemon;
+- 24 fps raw continua sem pausas e com p50 ~145 ms (mais suave).
+
+O mecanismo é só para raw (frames independentes); H.264 não pode descartar
+P-frames.
+
 ## 720p raw: 30 fps x 24 fps (2026-11-26)
 
 | Modo | Banda | fps | p50 | Comportamento |

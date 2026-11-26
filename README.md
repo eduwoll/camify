@@ -68,6 +68,10 @@ docs/      medições e decisões
 - **Raw em qualquer resolução até 1080p**: a lista mostra a banda prevista
   (MB/s) e um aviso quando ela excede o link estimado. Em USB 2.0 o host
   informa ~25 MB/s; acima disso, frames podem ser perdidos.
+- **Raw acima da banda do link**: o host pede pausas curtas e o app descarta
+  frames para drenar o backlog, mantendo a latência limitada em vez de
+  acumular atraso. O fps cai durante as pausas. Para 720p suave, prefira
+  24 fps.
 - **720p raw**: em USB 2.0 use **24 fps** (33,2 MB/s), que cabe no link e
   fica estável (~145 ms). O modo de 30 fps pede 41,5 MB/s, satura o link e a
   latência cresce; use USB 3.0 para 30/60 fps raw.

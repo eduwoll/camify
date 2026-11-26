@@ -39,6 +39,12 @@ const SINK_HEIGHT: u32 = 1080;
 /// Frames raw que chegam mais velhos que isso são descartados no host.
 /// Sem isso, o backlog de adb/TCP + ffmpeg faz a latência crescer sem parar.
 const RAW_MAX_AGE_US: i128 = 1_000_000;
+
+/// Acima desta idade, o host pede ao app uma pausa curta para drenar o
+/// backlog de adb/TCP (frames são descartados, não acumulados).
+const FLOW_PAUSE_AGE_US: i128 = 250_000;
+const FLOW_PAUSE_INTERVAL_MS: u64 = 1_000;
+const FLOW_PAUSE_MS: u32 = 500;
 /// Limite de sanidade para o CSD (SPS/PPS).
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
@@ -618,13 +624,47 @@ fn effective_link_bytes(speed_mbps: Option<u32>) -> u64 {
     }
 }
 
-/// Raw é independente por frame; descartar um atrasado não quebra o decode.
-fn raw_frame_is_stale(clock: &ClockOffset, header: &FrameHeader) -> bool {
+/// Idade do frame no host, quando o offset de clock já é conhecido.
+fn raw_frame_age(clock: &ClockOffset, header: &FrameHeader) -> Option<i128> {
     if !clock.has_sample() || header.pts_us == 0 {
-        return false;
+        return None;
     }
     let age = unix_us() as i128 - clock.to_host(header.pts_us) as i128;
-    age > RAW_MAX_AGE_US && age < 5_000_000
+    if (0..5_000_000).contains(&age) {
+        Some(age)
+    } else {
+        None
+    }
+}
+
+/// Raw é independente por frame; descartar um atrasado não quebra o decode.
+fn raw_frame_is_stale(clock: &ClockOffset, header: &FrameHeader) -> bool {
+    raw_frame_age(clock, header).map(|age| age > RAW_MAX_AGE_US).unwrap_or(false)
+}
+
+/// Pede ao app para parar de enviar por um instante, drenando adb/TCP.
+fn maybe_request_pause(
+    clock: &ClockOffset,
+    header: &FrameHeader,
+    tx: &Sender<Vec<u8>>,
+    last_pause: &mut Instant,
+) {
+    let Some(age) = raw_frame_age(clock, header) else {
+        return;
+    };
+    if age <= FLOW_PAUSE_AGE_US {
+        return;
+    }
+    if last_pause.elapsed() < Duration::from_millis(FLOW_PAUSE_INTERVAL_MS) {
+        return;
+    }
+    send_text(tx, &format!("pause={FLOW_PAUSE_MS}"));
+    eprintln!(
+        "[flow] frame com {} ms; pausando {} ms para drenar o link",
+        age / 1000,
+        FLOW_PAUSE_MS
+    );
+    *last_pause = Instant::now();
 }
 
 /// Calcula o tamanho de um frame NV12 compacto (`w*h*3/2`).
@@ -972,6 +1012,7 @@ fn reader_loop(
     let mut last_frame_id: Option<u32> = None;
     let mut payload: Vec<u8> = Vec::new();
     let mut annex: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut last_pause = Instant::now() - Duration::from_secs(10);
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1154,6 +1195,7 @@ fn reader_loop(
                             break;
                         }
 
+                        maybe_request_pause(&clock, &header, &tx, &mut last_pause);
                         if raw_frame_is_stale(&clock, &header) {
                             metrics.stale.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -1198,6 +1240,7 @@ fn reader_loop(
                             );
                             break;
                         }
+                        maybe_request_pause(&clock, &header, &tx, &mut last_pause);
                         if raw_frame_is_stale(&clock, &header) {
                             metrics.stale.fetch_add(1, Ordering::Relaxed);
                             continue;
