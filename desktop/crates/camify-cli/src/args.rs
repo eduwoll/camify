@@ -171,7 +171,16 @@ mod tests {
         assert_eq!(args.v4l2, "/dev/video10");
         assert!(!args.dry_run);
         assert!(!args.launch);
+        assert!(args.mode.is_none());
         assert!(args.device.is_none());
+    }
+
+    #[test]
+    fn mode_aceita_id_com_codec() {
+        let args = parse_ok(&["--mode", "640x480@30:raw"]);
+        assert_eq!(args.mode.as_deref(), Some("640x480@30:raw"));
+        assert!(parse(vec!["--mode".into()]).is_err());
+        assert!(parse(vec!["--mode".into(), "  ".into()]).is_err());
     }
 
     #[test]

@@ -1427,6 +1427,7 @@ mod tests {
             v4l2: "/dev/null".to_string(),
             dry_run: true,
             launch: false,
+            mode: None,
             device: None,
         };
 
