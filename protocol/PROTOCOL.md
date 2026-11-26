@@ -21,16 +21,20 @@ height=1080
 fps=30
 bitrate=8000000
 codec=avc
-mode=1920x1080@30:8000000:h264
-modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,960x540@30:186624000:raw,640x480@30:110592000:raw
+mode=1920x1080@30:8000000:h264#qcom-hw
+modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:hevc,1920x1080@30:12000000:mpeg4,960x540@30:186624000:raw,640x480@30:110592000:raw
 ```
 
-- `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas.
-- `CODEC` é `h264` ou `raw`.
-- `mode` é o modo ativo no início do stream (mesmo formato da lista).
-- `codec` é `avc` ou `raw` e descreve o modo ativo.
+- `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas (sem o
+  sufixo `#encoder`; os encoders são escolha local do app).
+- `CODEC` é `h264`, `hevc`, `mpeg4` ou `raw`.
+- `mode` é o modo ativo no início do stream (mesmo formato da lista, pode
+  incluir `#tag` do encoder no app, mas o token enviado ao host não inclui).
+- `codec` é `avc`, `hevc`, `mpeg4` ou `raw` e descreve o modo ativo.
 - No modo raw o payload é **NV12 compacto** (sem padding de linha), e o
   `bitrate` anunciado é a banda bruta (`W*H*3/2*FPS*8`).
+- HEVC/MPEG-4 usam o mesmo framing de vídeo do H.264 (Annex B ou AVCC/ES);
+  o host normaliza e prefixa o CSD em cada keyframe.
 
 ## Frame binário
 
@@ -55,18 +59,22 @@ Tipos:
 | Valor | Nome | Direção | Payload |
 |---|---|---|---|
 | 1 | TEXT | ambos | comando UTF-8, ex. `request_keyframe` |
-| 2 | VIDEO | device→host | access unit H.264 (Annex B ou AVCC) |
-| 3 | CODEC_CONFIG | device→host | CSD H.264 (Annex B ou AVCC) |
+| 2 | VIDEO | device→host | access unit H.264/HEVC/MPEG-4 |
+| 3 | CODEC_CONFIG | device→host | CSD H.264/HEVC/MPEG-4 |
 | 4 | PING | host→device | 8 bytes: `host_ts_us` |
 | 5 | PONG | device→host | 16 bytes: `host_ts_us`, `device_ts_us` |
 
-Formatos: `0` = n/a, `1` = H.264 AVCC, `2` = NV12.
+Formatos: `0` = n/a, `1` = H.264, `2` = NV12, `3` = HEVC, `4` = MPEG-4 Part 2.
+
+CSD (`CODEC_CONFIG`) para HEVC inclui VPS/SPS/PPS (`csd-0`, `csd-1`,
+`csd-2`); para MPEG-4 inclui o VOL. O host prefixa o CSD em cada keyframe.
 
 ## Conversão para o decoder
 
 O encoder do MediaCodec em alguns aparelhos (Qualcomm/Samsung) emite Annex B
 (`00 00 00 01`), outros emitem AVCC (tamanho de 4 bytes). O host detecta e
-normaliza para Annex B, e prefixa o CSD (SPS/PPS) em cada keyframe. Isso torna o
+normaliza para Annex B, e prefixa o CSD em cada keyframe. Para HEVC o host usa
+`ffmpeg -f hevc`; para MPEG-4, `ffmpeg -f mpeg4`. Isso torna o
 stream resiliente a reconexões e reinícios do decoder.
 
 ## Relógios e latência
