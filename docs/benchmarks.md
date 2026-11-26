@@ -60,15 +60,19 @@ Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 | Modo | 1280x720@30 raw NV12 |
 | Banda exigida | 41,5 MB/s (332 Mbps) |
 | Banda medida | ~40 MB/s (320 Mbps) |
-| fps no host | ~29 |
-| p50 sensor→host | ~176 ms |
-| p95 | ~218 ms |
-| Quedas | 0 (fila 2, último frame vence) |
+| fps no host | 30,5 |
+| Banda medida | ~336 Mbps (~42 MB/s) |
+| p50 sensor→host | **~124 ms** |
+| p95 | ~126 ms |
+| `send_lat` no aparelho | 86–90 ms |
+| Fila no app | 0 |
+| Quedas | 0 |
 
-O USB 2.0/ADB entrega ~39–40 MB/s e o modo pede 41,5 MB/s, então o link fica
-saturado e o fps cai para ~29. Com fila 8 a latência crescia para 243 ms+;
-com fila 2 e descarte do frame antigo ela estabiliza em ~176 ms. Ainda assim é
-pior que H.264 1080p no A57 (~106 ms). 720p raw só compensa em USB 3.0.
+O app agora usa **slot único** (o frame mais novo sobrescreve o anterior) e
+descarta vídeo que esperou mais de 1,5 intervalo de frame; CSD/PONG ficam numa
+fila de controle separada. Antes, com fila FIFO, a latência crescia para
+176–243 ms. Ainda assim o 720p raw (~124 ms) não bate o H.264 1080p no A57
+(~106 ms + 15 ms de decode). 720p raw só compensa em USB 3.0.
 
 ## Enumeração de modos (2026-11-26)
 

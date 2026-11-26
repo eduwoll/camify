@@ -32,7 +32,8 @@ class FrameSender(
     private val onError: (String) -> Unit
 ) {
     companion object {
-        private const val QUEUE_CAPACITY = 2
+        private const val VIDEO_SLOT_CAPACITY = 1
+        private const val CONTROL_QUEUE_CAPACITY = 8
         private const val MAX_INBOUND_PAYLOAD = 8 * 1024 * 1024
         private const val SEND_BUFFER = 512 * 1024
         private const val RECV_BUFFER = 64 * 1024
@@ -45,10 +46,18 @@ class FrameSender(
         val ptsUs: Long,
         val width: Int,
         val height: Int,
-        val payload: ByteArray
+        val payload: ByteArray,
+        /** Instante em que o frame entrou no slot (para descarte por idade). */
+        val queuedAtUs: Long = Clock.elapsedUs()
     )
 
-    private val queue = ArrayBlockingQueue<OutFrame>(QUEUE_CAPACITY)
+    /** Slot único de vídeo: o frame mais novo sobrescreve o anterior. */
+    private val videoQueue = ArrayBlockingQueue<OutFrame>(VIDEO_SLOT_CAPACITY)
+    /** CSD/controle não pode ser sobrescrito por vídeo. */
+    private val controlQueue = ArrayBlockingQueue<OutFrame>(CONTROL_QUEUE_CAPACITY)
+
+    /** Acima de ~1,5 intervalo de frame, o vídeo esperou demais: descarta. */
+    private val maxVideoWaitUs: Long = 1_500_000L / mode.fps.coerceAtLeast(1)
     private val writeLock = Any()
     private val nextFrameId = AtomicLong(0)
 
@@ -88,8 +97,14 @@ class FrameSender(
             height = mode.h,
             payload = bytes
         )
-        if (!queue.offer(frame)) {
-            Status.framesDropped++
+        if (!videoQueue.offer(frame)) {
+            // Último frame vence: descarta o que estava esperando.
+            videoQueue.poll()
+            if (!videoQueue.offer(frame)) {
+                Status.framesDropped++
+            } else {
+                Status.framesDropped++
+            }
         }
     }
 
@@ -107,8 +122,12 @@ class FrameSender(
             height = mode.h,
             payload = csd.copyOf()
         )
-        if (!queue.offer(frame)) {
-            Status.framesDropped++
+        if (!controlQueue.offer(frame)) {
+            // Controle é raro; se lotar, descarta o mais antigo e mantém o novo.
+            controlQueue.poll()
+            if (!controlQueue.offer(frame)) {
+                Status.framesDropped++
+            }
         }
     }
 
@@ -121,7 +140,8 @@ class FrameSender(
         serverSocket = null
         closeQuietly(clientSocket)
         clientSocket = null
-        queue.clear()
+        videoQueue.clear()
+        controlQueue.clear()
 
         val accept = acceptThread
         val writer = writerThread
@@ -197,7 +217,8 @@ class FrameSender(
             val input = BufferedInputStream(socket.getInputStream(), RECV_BUFFER)
 
             clientSocket = socket
-            queue.clear()
+            videoQueue.clear()
+        controlQueue.clear()
 
             synchronized(writeLock) {
                 out.write(handshakeBytes())
@@ -209,7 +230,7 @@ class FrameSender(
             // CSD só existe no modo H.264.
             if (mode.codec == Codec.H264) {
                 lastCsd?.let { csd ->
-                    queue.offer(
+                    controlQueue.offer(
                         OutFrame(
                             type = Protocol.TYPE_CODEC_CONFIG,
                             format = Protocol.FORMAT_H264,
@@ -239,7 +260,8 @@ class FrameSender(
         } finally {
             Status.clientConnected = false
             if (clientSocket === socket) clientSocket = null
-            queue.clear()
+            videoQueue.clear()
+        controlQueue.clear()
             closeQuietly(socket)
             val w = writer
             if (w != null && w !== Thread.currentThread()) {
@@ -268,7 +290,19 @@ class FrameSender(
     private fun writerLoop(socket: Socket, out: OutputStream) {
         try {
             while (running && !socket.isClosed) {
-                val frame = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                // Controle primeiro; depois o slot de vídeo mais recente.
+                val frame = controlQueue.poll()
+                    ?: videoQueue.poll(200, TimeUnit.MILLISECONDS)
+                    ?: continue
+
+                if (frame.type == Protocol.TYPE_VIDEO) {
+                    val waitedUs = Clock.elapsedUs() - frame.queuedAtUs
+                    if (waitedUs > maxVideoWaitUs) {
+                        // Chegou tarde demais para valer a pena enviar.
+                        Status.framesDropped++
+                        continue
+                    }
+                }
 
                 val frameId = if (frame.type == Protocol.TYPE_VIDEO) {
                     nextFrameId.incrementAndGet() and 0xFFFFFFFFL
@@ -306,7 +340,7 @@ class FrameSender(
                         }
                     }
                     if (Status.framesSent % 30L == 1L) {
-                        Log.d("Camify", "send_lat=${Status.latencyMs}ms queue=${queue.size}")
+                        Log.d("Camify", "send_lat=${Status.latencyMs}ms queue=${videoQueue.size}")
                     }
                 }
             }
