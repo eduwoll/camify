@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.util.Range
 import android.view.Surface
 import kotlin.concurrent.thread
@@ -264,6 +265,7 @@ class CameraStreamer(
     private fun drainLoop() {
         val info = MediaCodec.BufferInfo()
         var csdSent = false
+        var frameCount = 0L
 
         while (running) {
             val codec = encoder ?: break
@@ -322,6 +324,11 @@ class CameraStreamer(
 
                     val payload = data
                     if (payload != null && payload.isNotEmpty()) {
+                        frameCount++
+                        if (frameCount % 30L == 1L) {
+                            val latMs = (System.nanoTime() / 1000 - ptsUs) / 1000
+                            Log.d("Camify", "enc_lat=${latMs}ms key=$isKeyframe size=${payload.size}")
+                        }
                         if (isCodecConfig) {
                             if (!csdSent) {
                                 sender.sendCodecConfig(payload)

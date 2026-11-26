@@ -330,6 +330,11 @@ class MainActivity : Activity() {
         if (!pendingAutostart) return
         if (!hasPermission(Manifest.permission.CAMERA)) return
         pendingAutostart = false
+        val wantedMode = intent?.getStringExtra("mode")
+        if (wantedMode != null && modes.isNotEmpty()) {
+            val idx = modes.indexOfFirst { it.label == wantedMode }
+            if (idx >= 0) modeSpinner.setSelection(idx)
+        }
         startStream()
     }
 

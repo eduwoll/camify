@@ -491,6 +491,9 @@ fn reader_loop(
 ) {
     let mut clock = ClockOffset::new();
     let mut csd: Option<Vec<u8>> = None;
+    // Só alimentamos o ffmpeg a partir de um keyframe com CSD disponível.
+    // Sem isso, conectar no meio de um GOP faz o decoder travar.
+    let mut awaiting_keyframe = true;
     let mut last_frame_id: Option<u32> = None;
     let mut payload: Vec<u8> = Vec::new();
     let mut annex: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -579,6 +582,7 @@ fn reader_loop(
                         converted.len()
                     );
                     csd = Some(converted);
+                    awaiting_keyframe = true;
                 } else {
                     eprintln!(
                         "[csd] CODEC_CONFIG inválido ({} bytes); pedindo keyframe",
@@ -614,6 +618,10 @@ fn reader_loop(
                 }
 
                 let keyframe = is_keyframe(header.flags);
+                if awaiting_keyframe && !keyframe {
+                    // Descarta P-frames até o próximo IDR; não conta como queda.
+                    continue;
+                }
                 if keyframe {
                     match csd.as_deref() {
                         Some(config) => {
@@ -632,8 +640,10 @@ fn reader_loop(
                                  pedindo keyframe"
                             );
                             send_text(&tx, "request_keyframe");
+                            continue;
                         }
                     }
+                    awaiting_keyframe = false;
                 }
 
                 if let Err(err) = ffmpeg_in.write_all(&annex) {

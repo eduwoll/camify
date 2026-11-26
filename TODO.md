@@ -31,13 +31,13 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Compilar APK e instalar no S20 FE
 
 ### Desktop (Rust, sem crates externas no M1)
-- [ ] Cargo workspace (`camify-core`, `camify-cli`)
-- [ ] `camify-core`: parse/serialize do header, AVCC→Annex B, métricas
-- [ ] `camify-cli`: adb forward, conexão, handshake, leitura de frames
-- [ ] Decode via `ffmpeg` low-delay (`-flags low_delay -threads 1`)
-- [ ] Sink `v4l2loopback` (ioctl `VIDIOC_S_FMT` + `write()`)
-- [ ] Medição de latência sensor→host (ping/pong) e fps/bitrate
-- [ ] Reconexão automática e `--dry-run`
+- [x] Cargo workspace (`camify-core`, `camify-cli`)
+- [x] `camify-core`: parse/serialize do header, AVCC→Annex B, métricas
+- [x] `camify-cli`: adb forward, conexão, handshake, leitura de frames
+- [x] Decode via `ffmpeg` low-delay (`-flags low_delay -threads 1`)
+- [ ] Sink `v4l2loopback` (ioctl `VIDIOC_S_FMT` + `write()`) — bloqueado: módulo não carregado
+- [x] Medição de latência sensor→host (ping/pong) e fps/bitrate
+- [x] Reconexão automática e `--dry-run`
 
 ### Validação
 - [ ] Carregar `v4l2loopback` (`video_nr=10 exclusive_caps=1`)

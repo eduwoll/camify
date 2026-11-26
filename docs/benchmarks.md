@@ -18,4 +18,33 @@ xHCI USB 3.0 5 Gbps (Ivy Bridge), GTX 1060.
 
 ## M1 — H.264 1080p30
 
-Pendente de medição com o pipeline completo.
+Pipeline completo validado em 2026-11-26 (S20 FE → ADB → camifyd → decode).
+
+| Métrica | 1080p30 | 720p30 |
+|---|---|---|
+| Bitrate medido | 8,0–8,9 Mbps | 4,3–4,4 Mbps |
+| fps no host | 29–31 | 30 |
+| Frames decodificados | 237–292 de 239–294 | 238 de 240 |
+| Quedas | 0 | 0 |
+| Latência sensor→host p50 | 43–59 ms | 54 ms |
+| Latência sensor→host p95 | 49–66 ms | 58–60 ms |
+| `enc_lat` no aparelho | 55–59 ms | 51–59 ms |
+| Overhead USB+adb | ~3 ms | ~2 ms |
+| CPU de decode (1 thread) | ~22–25 ms/frame | ~10 ms/frame |
+
+Observações:
+
+- O gargalo é o pipeline da câmera/encoder no aparelho (~52–59 ms a 30 fps).
+  O USB 2.0 adiciona apenas ~3 ms; o bitrate de 8 Mbps usa ~4% do link.
+- `enc_lat` mede `nanoTime() - pts` no momento em que o buffer sai do encoder.
+- `-fflags nobuffer` no ffmpeg descartava quase todos os frames e foi removido.
+- O encoder da Samsung emite Annex B; o host aceita Annex B e AVCC.
+- O host descarta P-frames até o primeiro keyframe com CSD, permitindo conectar
+  no meio de um GOP sem travar o decoder.
+
+## Pendente
+
+- Sink `v4l2loopback` (aguardando carregar o módulo com `sudo`).
+- Glass-to-glass físico (câmera de 240 fps ou LED + fotodiodo).
+- Comparação de tuning do encoder (`latency=0`, `TEMPLATE_RECORD`, operating rate).
+

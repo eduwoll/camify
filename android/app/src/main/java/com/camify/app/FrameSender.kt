@@ -2,6 +2,7 @@ package com.camify.app
 
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
@@ -293,6 +294,9 @@ class FrameSender(
                             val previous = Status.latencyMs
                             Status.latencyMs = if (previous < 0) sample else (previous * 3 + sample) / 4
                         }
+                    }
+                    if (Status.framesSent % 30L == 1L) {
+                        Log.d("Camify", "send_lat=${Status.latencyMs}ms queue=${queue.size}")
                     }
                 }
             }
