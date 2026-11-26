@@ -1,0 +1,65 @@
+//! `camifyd` — daemon desktop do Camify.
+//!
+//! Fluxo: adb forward -> handshake -> ffmpeg (H.264 -> NV12) ->
+//! v4l2loopback. Sem dependências externas além de `camify-core`.
+
+mod adb;
+mod args;
+mod ffmpeg;
+mod handshake;
+mod procstat;
+mod session;
+mod signals;
+mod sink;
+mod util;
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use args::ParseOutcome;
+use session::SessionEnd;
+
+fn main() -> ExitCode {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let parsed = match args::parse(raw) {
+        Ok(ParseOutcome::Help) => {
+            print!("{}", args::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Ok(ParseOutcome::Run(parsed)) => parsed,
+        Err(message) => {
+            eprintln!("erro: {message}\n\n{}", args::USAGE);
+            return ExitCode::from(2);
+        }
+    };
+
+    signals::install();
+    println!(
+        "Camify daemon {} — Ctrl+C para encerrar",
+        env!("CARGO_PKG_VERSION")
+    );
+
+    loop {
+        if signals::requested() {
+            break;
+        }
+
+        match session::run(&parsed) {
+            SessionEnd::Shutdown => break,
+            SessionEnd::Failed(message) => {
+                eprintln!("[sessão] {message}");
+            }
+        }
+
+        if signals::requested() {
+            break;
+        }
+        eprintln!("[reconexão] nova tentativa em 2 s...");
+        if !util::sleep_interruptible(Duration::from_secs(2), None) {
+            break;
+        }
+    }
+
+    println!("[camifyd] encerrado");
+    ExitCode::SUCCESS
+}

@@ -19,16 +19,16 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 ## M1 — Fatia vertical H.264 1080p30 (USB 2.0)
 
 ### Android
-- [ ] Projeto Gradle (Kotlin, sem AndroidX/Compose no M1)
-- [ ] Manifesto: permissões, Activity, foreground service `camera`
-- [ ] `Protocol.kt`: header de 32 bytes, handshake texto, tipos de frame
-- [ ] `Capabilities.kt`: enumeração de câmeras e modos reais (Camera2 + MediaCodec)
-- [ ] `CameraStreamer.kt`: Camera2 → MediaCodec input surface
-- [ ] Encoder H.264 low-latency (CBR, GOP 1 s, sem B-frames, `KEY_LATENCY`)
-- [ ] `FrameSender.kt`: ServerSocket 127.0.0.1:5000, handshake, fila com descarte
-- [ ] Controle: `request_keyframe`, `ping/pong`
-- [ ] UI mínima: seleção de câmera/modo, iniciar/parar, estatísticas
-- [ ] Compilar APK e instalar no S20 FE
+- [x] Projeto Gradle (Kotlin, sem AndroidX/Compose no M1)
+- [x] Manifesto: permissões, Activity, foreground service `camera`
+- [x] `Protocol.kt`: header de 32 bytes, handshake texto, tipos de frame
+- [x] `Capabilities.kt`: enumeração de câmeras e modos reais (Camera2 + MediaCodec)
+- [x] `CameraStreamer.kt`: Camera2 → MediaCodec input surface
+- [x] Encoder H.264 low-latency (CBR, GOP 1 s, sem B-frames, `KEY_LATENCY`)
+- [x] `FrameSender.kt`: ServerSocket 127.0.0.1:5000, handshake, fila com descarte
+- [x] Controle: `request_keyframe`, `ping/pong`
+- [x] UI mínima: seleção de câmera/modo, iniciar/parar, estatísticas
+- [x] Compilar APK e instalar no S20 FE
 
 ### Desktop (Rust, sem crates externas no M1)
 - [ ] Cargo workspace (`camify-core`, `camify-cli`)

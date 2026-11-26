@@ -1,0 +1,14 @@
+[package]
+name = "camify-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Daemon desktop do Camify: adb -> ffmpeg -> v4l2loopback."
+license = "MIT"
+
+[[bin]]
+name = "camifyd"
+path = "src/main.rs"
+
+[dependencies]
+# Dependência apenas do crate local do workspace; nenhuma crate externa.
+camify-core = { path = "../camify-core" }

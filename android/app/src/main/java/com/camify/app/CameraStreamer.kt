@@ -1,0 +1,559 @@
+package com.camify.app
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Range
+import android.view.Surface
+import kotlin.concurrent.thread
+
+/**
+ * Camera2 -> Surface de entrada do MediaCodec (H.264) -> FrameSender.
+ */
+class CameraStreamer(
+    private val context: Context,
+    private val cameraId: String,
+    private val mode: Mode,
+    private val sender: FrameSender,
+    private val onError: (String) -> Unit
+) {
+    companion object {
+        private const val DEQUEUE_TIMEOUT_US = 10_000L
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile private var running = false
+    private var cameraThread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var cameraDevice: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var encoder: MediaCodec? = null
+    private var inputSurface: Surface? = null
+    private var drainThread: Thread? = null
+
+    private var fpsRange: Range<Int> = Range(mode.fps, mode.fps)
+    private var afMode: Int = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+    private var antibanding: Int = CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+
+    @Synchronized
+    fun start() {
+        if (running) return
+        running = true
+        try {
+            val codec = createEncoder()
+            encoder = codec
+            val surface = codec.createInputSurface()
+            inputSurface = surface
+            codec.start()
+            startDrainThread()
+            openCamera()
+        } catch (t: Throwable) {
+            fail("Falha ao iniciar câmera/encoder: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    /** Pedido de keyframe (usado pelo handshake/PING do host). */
+    fun setKeyframe() {
+        if (!running) return
+        val codec = encoder ?: return
+        try {
+            val params = Bundle()
+            params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            codec.setParameters(params)
+        } catch (_: Exception) {
+            // Encoder pode estar reiniciando; ignora.
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        if (!running && cameraDevice == null && session == null &&
+            encoder == null && inputSurface == null
+        ) {
+            return
+        }
+        running = false
+
+        stopCamera()
+
+        val drain = drainThread
+        drainThread = null
+        if (drain != null && drain !== Thread.currentThread()) {
+            runCatching { drain.join(1000) }
+        }
+
+        releaseEncoder()
+
+        val camThread = cameraThread
+        cameraThread = null
+        handler = null
+        if (camThread != null) {
+            if (camThread === Thread.currentThread()) {
+                runCatching { camThread.quitSafely() }
+            } else {
+                // Espera callbacks pendentes de openCamera (que fecham o
+                // device se o stream já parou) antes de encerrar o looper.
+                try {
+                    Handler(camThread.looper).postDelayed(
+                        { runCatching { camThread.quitSafely() } },
+                        5000L
+                    )
+                } catch (_: Exception) {
+                    runCatching { camThread.quitSafely() }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Encoder
+    // ------------------------------------------------------------------
+
+    private fun createEncoder(): MediaCodec {
+        val name = selectEncoder()
+        var lastError: Exception? = null
+
+        // Tenta com perfil/level e ajustes low-latency; se o encoder recusar,
+        // degrada para uma configuração mínima.
+        val attempts = listOf(
+            Triple(true, true, true),
+            Triple(false, true, true),
+            Triple(false, false, false)
+        )
+
+        for ((withProfile, withTuning, withBitrateMode) in attempts) {
+            val codec = try {
+                if (name != null) {
+                    MediaCodec.createByCodecName(name)
+                } else {
+                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                }
+            } catch (e: Exception) {
+                lastError = e
+                continue
+            }
+
+            try {
+                val format = buildFormat(withProfile, withTuning, withBitrateMode)
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return codec
+            } catch (e: Exception) {
+                lastError = e
+                runCatching { codec.release() }
+            }
+        }
+
+        throw lastError ?: IllegalStateException("Nenhum encoder H.264 disponível")
+    }
+
+    private fun selectEncoder(): String? {
+        var fallback: String? = null
+        try {
+            for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+                if (!info.isEncoder) continue
+                if (info.supportedTypes.none {
+                        it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true)
+                    }
+                ) {
+                    continue
+                }
+
+                val caps = try {
+                    info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+
+                val supported = try {
+                    caps.isSizeSupported(mode.w, mode.h)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!supported) continue
+
+                val fpsSupported = try {
+                    val range = caps.getSupportedFrameRatesFor(mode.w, mode.h)
+                    mode.fps.toDouble() >= range.lower && mode.fps.toDouble() <= range.upper
+                } catch (_: Exception) {
+                    false
+                }
+                if (!fpsSupported) continue
+
+                val hardware = try {
+                    info.isHardwareAccelerated
+                } catch (_: Throwable) {
+                    false
+                }
+                if (hardware) return info.name
+                if (fallback == null) fallback = info.name
+            }
+        } catch (_: Exception) {
+            // Usa createEncoderByType como fallback.
+        }
+        return fallback
+    }
+
+    private fun buildFormat(
+        withProfile: Boolean,
+        withTuning: Boolean,
+        withBitrateMode: Boolean
+    ): MediaFormat {
+        val format = MediaFormat.createVideoFormat(
+            MediaFormat.MIMETYPE_VIDEO_AVC, mode.w, mode.h
+        )
+        format.setInteger(
+            MediaFormat.KEY_COLOR_FORMAT,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+        )
+        format.setInteger(MediaFormat.KEY_BIT_RATE, mode.bitrate)
+        format.setInteger(MediaFormat.KEY_FRAME_RATE, mode.fps)
+        format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+
+        if (withBitrateMode) {
+            format.setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            )
+        }
+        if (withTuning) {
+            trySetInt(format, "latency", 1)
+            trySetInt(format, "priority", 0)
+            trySetInt(format, "operating-rate", mode.fps)
+            // Sem B-frames para reduzir latência (chave não pública).
+            trySetInt(format, "max-bframes", 0)
+        }
+        if (withProfile) {
+            format.setInteger(
+                MediaFormat.KEY_PROFILE,
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain
+            )
+            format.setInteger(
+                MediaFormat.KEY_LEVEL,
+                MediaCodecInfo.CodecProfileLevel.AVCLevel41
+            )
+        }
+        return format
+    }
+
+    private fun trySetInt(format: MediaFormat, key: String, value: Int) {
+        try {
+            format.setInteger(key, value)
+        } catch (_: Exception) {
+            // Chave opcional não suportada.
+        }
+    }
+
+    private fun startDrainThread() {
+        drainThread = thread(name = "camify-encoder", isDaemon = true) { drainLoop() }
+    }
+
+    private fun drainLoop() {
+        val info = MediaCodec.BufferInfo()
+        var csdSent = false
+
+        while (running) {
+            val codec = encoder ?: break
+
+            val index = try {
+                codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
+            } catch (e: IllegalStateException) {
+                if (running) fail("Encoder parou: ${e.message ?: "estado inválido"}")
+                break
+            } catch (e: Exception) {
+                if (running) fail("Erro no encoder: ${e.message ?: e.javaClass.simpleName}")
+                break
+            }
+
+            when {
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    try {
+                        val csd = extractCsd(codec.outputFormat)
+                        if (csd != null) {
+                            sender.sendCodecConfig(csd)
+                            csdSent = true
+                        }
+                    } catch (_: Exception) {
+                        // Mantém o stream mesmo sem CSD explícito.
+                    }
+                }
+
+                index >= 0 -> {
+                    var data: ByteArray? = null
+                    var isKeyframe = false
+                    var isCodecConfig = false
+                    var ptsUs = 0L
+
+                    try {
+                        val buffer = codec.getOutputBuffer(index)
+                        if (buffer != null && info.size > 0) {
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            val bytes = ByteArray(info.size)
+                            buffer.get(bytes)
+                            data = bytes
+                            isKeyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                            isCodecConfig =
+                                info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                            ptsUs = if (info.presentationTimeUs > 0) {
+                                info.presentationTimeUs
+                            } else {
+                                SystemClock.elapsedRealtimeNanos() / 1000
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (running) fail("Erro ao ler frame: ${e.message}")
+                    } finally {
+                        runCatching { codec.releaseOutputBuffer(index, false) }
+                    }
+
+                    val payload = data
+                    if (payload != null && payload.isNotEmpty()) {
+                        if (isCodecConfig) {
+                            if (!csdSent) {
+                                sender.sendCodecConfig(payload)
+                                csdSent = true
+                            }
+                        } else {
+                            sender.sendVideo(payload, ptsUs, isKeyframe)
+                        }
+                    }
+
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 && running) {
+                        fail("Encoder finalizado inesperadamente")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun extractCsd(format: MediaFormat): ByteArray? {
+        val parts = ArrayList<ByteArray>(2)
+        for (key in arrayOf("csd-0", "csd-1")) {
+            val buffer = try {
+                format.getByteBuffer(key)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+
+            val duplicate = buffer.duplicate()
+            if (duplicate.remaining() <= 0) continue
+            val bytes = ByteArray(duplicate.remaining())
+            duplicate.get(bytes)
+            parts.add(bytes)
+        }
+        if (parts.isEmpty()) return null
+
+        val out = ByteArray(parts.sumOf { it.size })
+        var offset = 0
+        for (part in parts) {
+            part.copyInto(out, offset)
+            offset += part.size
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------
+    // Câmera
+    // ------------------------------------------------------------------
+
+    @SuppressLint("MissingPermission")
+    private fun openCamera() {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val thread = HandlerThread("camify-camera").apply { start() }
+        cameraThread = thread
+        val cameraHandler = Handler(thread.looper)
+        handler = cameraHandler
+
+        val chars = manager.getCameraCharacteristics(cameraId)
+        configureRequestParameters(chars)
+
+        manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+            override fun onOpened(device: CameraDevice) {
+                attachCamera(device)
+            }
+
+            override fun onDisconnected(device: CameraDevice) {
+                runCatching { device.close() }
+                detachCamera(device)
+                fail("Câmera desconectada")
+            }
+
+            override fun onError(device: CameraDevice, error: Int) {
+                runCatching { device.close() }
+                detachCamera(device)
+                fail("Erro da câmera ($error)")
+            }
+        }, cameraHandler)
+    }
+
+    @Synchronized
+    private fun attachCamera(device: CameraDevice) {
+        if (!running || cameraDevice != null) {
+            runCatching { device.close() }
+            return
+        }
+        cameraDevice = device
+        createSession(device)
+    }
+
+    @Synchronized
+    private fun detachCamera(device: CameraDevice) {
+        if (cameraDevice === device) cameraDevice = null
+    }
+
+    private fun configureRequestParameters(chars: CameraCharacteristics) {
+        val ranges = try {
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        } catch (_: Exception) {
+            null
+        }
+        fpsRange = pickFpsRange(ranges)
+
+        val afModes = try {
+            chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        } catch (_: Exception) {
+            null
+        }
+        afMode = when {
+            afModes == null ||
+                afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO) ->
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) ->
+                CaptureRequest.CONTROL_AF_MODE_AUTO
+            else -> CaptureRequest.CONTROL_AF_MODE_OFF
+        }
+
+        val antibandingModes = try {
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+        } catch (_: Exception) {
+            null
+        }
+        antibanding = if (antibandingModes == null ||
+            antibandingModes.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        ) {
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+        } else {
+            CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF
+        }
+    }
+
+    private fun pickFpsRange(ranges: Array<Range<Int>>?): Range<Int> {
+        if (ranges == null || ranges.isEmpty()) return Range(mode.fps, mode.fps)
+        ranges.firstOrNull { it.lower == mode.fps && it.upper == mode.fps }?.let { return it }
+        ranges.filter { it.upper == mode.fps }
+            .maxByOrNull { it.lower }
+            ?.let { return it }
+        return ranges.maxByOrNull { it.upper } ?: Range(mode.fps, mode.fps)
+    }
+
+    private fun createSession(device: CameraDevice) {
+        val surface = inputSurface ?: run {
+            fail("Surface de entrada indisponível")
+            return
+        }
+        val cameraHandler = handler ?: Handler(Looper.getMainLooper())
+
+        try {
+            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            builder.addTarget(surface)
+            builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+            builder.set(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            )
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antibanding)
+            val request = builder.build()
+
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(listOf(surface), object :
+                CameraCaptureSession.StateCallback() {
+                override fun onConfigured(configured: CameraCaptureSession) {
+                    applySession(configured, request, cameraHandler)
+                }
+
+                override fun onConfigureFailed(configured: CameraCaptureSession) {
+                    fail("Falha ao configurar a sessão de captura")
+                }
+            }, cameraHandler)
+        } catch (e: Exception) {
+            fail("Sessão de câmera: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    @Synchronized
+    private fun applySession(
+        configured: CameraCaptureSession,
+        request: CaptureRequest,
+        cameraHandler: Handler
+    ) {
+        if (!running) {
+            runCatching { configured.close() }
+            return
+        }
+        session = configured
+        try {
+            configured.setRepeatingRequest(request, null, cameraHandler)
+        } catch (e: Exception) {
+            fail("Falha ao iniciar captura: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Limpeza / erros
+    // ------------------------------------------------------------------
+
+    private fun fail(message: String) {
+        if (!running) return
+        running = false
+        Status.lastError = message
+        // Garante que a limpeza ocorra na thread principal, sem corrida com
+        // o callback da câmera/encoder.
+        mainHandler.post {
+            stop()
+            onError(message)
+        }
+    }
+
+    private fun stopCamera() {
+        val currentSession = session
+        session = null
+        if (currentSession != null) {
+            runCatching { currentSession.stopRepeating() }
+            runCatching { currentSession.close() }
+        }
+        val device = cameraDevice
+        cameraDevice = null
+        if (device != null) {
+            runCatching { device.close() }
+        }
+    }
+
+    private fun releaseEncoder() {
+        val codec = encoder
+        encoder = null
+        if (codec != null) {
+            runCatching { codec.stop() }
+        }
+        inputSurface?.let { runCatching { it.release() } }
+        inputSurface = null
+        if (codec != null) {
+            runCatching { codec.release() }
+        }
+    }
+}

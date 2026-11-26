@@ -1,0 +1,408 @@
+package com.camify.app
+
+import android.os.Build
+import android.os.SystemClock
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.concurrent.thread
+
+/**
+ * Servidor TCP local (127.0.0.1:5000): handshake textual, frames binários,
+ * controle de keyframe e PING/PONG. Aceita um cliente por vez.
+ */
+class FrameSender(
+    private val cameraId: String,
+    private val facing: String,
+    private val mode: Mode,
+    private val modes: List<Mode>,
+    private val onKeyframeRequest: () -> Unit,
+    private val onError: (String) -> Unit
+) {
+    companion object {
+        private const val QUEUE_CAPACITY = 64
+        private const val MAX_INBOUND_PAYLOAD = 8 * 1024 * 1024
+        private const val SEND_BUFFER = 512 * 1024
+        private const val RECV_BUFFER = 64 * 1024
+    }
+
+    private data class OutFrame(
+        val type: Int,
+        val format: Int,
+        val flags: Int,
+        val ptsUs: Long,
+        val width: Int,
+        val height: Int,
+        val payload: ByteArray
+    )
+
+    private val queue = ArrayBlockingQueue<OutFrame>(QUEUE_CAPACITY)
+    private val writeLock = Any()
+    private val nextFrameId = AtomicLong(0)
+
+    @Volatile private var running = false
+    @Volatile private var serverSocket: ServerSocket? = null
+    @Volatile private var clientSocket: Socket? = null
+    @Volatile private var lastCsd: ByteArray? = null
+
+    private var acceptThread: Thread? = null
+    private var writerThread: Thread? = null
+    private var statsThread: Thread? = null
+
+    @Synchronized
+    fun start() {
+        if (running) return
+        running = true
+        Status.clientConnected = false
+        acceptThread = thread(name = "camify-accept", isDaemon = true) { acceptLoop() }
+        statsThread = thread(name = "camify-stats", isDaemon = true) { statsLoop() }
+    }
+
+    /** Enfileira um access unit H.264 (AVCC). */
+    fun sendVideo(bytes: ByteArray, ptsUs: Long, keyframe: Boolean) {
+        if (!running || !Status.clientConnected) return
+        val flags = if (keyframe) Protocol.FLAG_KEYFRAME else 0
+        val frame = OutFrame(
+            type = Protocol.TYPE_VIDEO,
+            format = Protocol.FORMAT_H264,
+            flags = flags,
+            ptsUs = ptsUs,
+            width = mode.w,
+            height = mode.h,
+            payload = bytes
+        )
+        if (!queue.offer(frame)) {
+            Status.framesDropped++
+        }
+    }
+
+    /** Guarda o CSD mais recente e o envia ao cliente atual, se houver. */
+    fun sendCodecConfig(csd: ByteArray) {
+        if (csd.isEmpty()) return
+        lastCsd = csd.copyOf()
+        if (!running || !Status.clientConnected) return
+        val frame = OutFrame(
+            type = Protocol.TYPE_CODEC_CONFIG,
+            format = Protocol.FORMAT_H264,
+            flags = 0,
+            ptsUs = 0L,
+            width = mode.w,
+            height = mode.h,
+            payload = csd.copyOf()
+        )
+        if (!queue.offer(frame)) {
+            Status.framesDropped++
+        }
+    }
+
+    @Synchronized
+    fun stop() {
+        if (!running && serverSocket == null && clientSocket == null) return
+        running = false
+
+        closeQuietly(serverSocket)
+        serverSocket = null
+        closeQuietly(clientSocket)
+        clientSocket = null
+        queue.clear()
+
+        val accept = acceptThread
+        val writer = writerThread
+        val stats = statsThread
+        acceptThread = null
+        writerThread = null
+        statsThread = null
+
+        val current = Thread.currentThread()
+        if (accept != null && accept !== current) {
+            accept.interrupt()
+            runCatching { accept.join(1000) }
+        }
+        if (writer != null && writer !== current) {
+            writer.interrupt()
+            runCatching { writer.join(500) }
+        }
+        if (stats != null && stats !== current) {
+            stats.interrupt()
+            runCatching { stats.join(300) }
+        }
+
+        Status.clientConnected = false
+        Status.fps = 0
+        Status.kbps = 0
+    }
+
+    private fun acceptLoop() {
+        var socket: ServerSocket? = null
+        try {
+            val server = ServerSocket()
+            server.reuseAddress = true
+            server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), Protocol.PORT))
+            socket = server
+            serverSocket = server
+
+            while (running) {
+                val client = try {
+                    server.accept()
+                } catch (e: IOException) {
+                    if (running) fail("Falha ao aceitar conexão: ${e.message ?: "socket fechado"}")
+                    break
+                }
+
+                if (!running) {
+                    closeQuietly(client)
+                    break
+                }
+
+                try {
+                    handleClient(client)
+                } catch (_: Exception) {
+                    // Sessão encerrada (reset, timeout etc.); volta a aceitar.
+                }
+            }
+        } catch (e: Exception) {
+            if (running) fail("Servidor TCP: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            closeQuietly(socket)
+            serverSocket = null
+        }
+    }
+
+    private fun handleClient(socket: Socket) {
+        var writer: Thread? = null
+        try {
+            socket.tcpNoDelay = true
+            socket.soTimeout = 0
+            socket.sendBufferSize = SEND_BUFFER
+            socket.receiveBufferSize = RECV_BUFFER
+
+            val out = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
+            val input = BufferedInputStream(socket.getInputStream(), RECV_BUFFER)
+
+            clientSocket = socket
+            queue.clear()
+
+            synchronized(writeLock) {
+                out.write(handshakeBytes())
+                out.flush()
+            }
+
+            Status.clientConnected = true
+
+            // Reenvia o CSD para quem acabou de conectar.
+            lastCsd?.let { csd ->
+                queue.offer(
+                    OutFrame(
+                        type = Protocol.TYPE_CODEC_CONFIG,
+                        format = Protocol.FORMAT_H264,
+                        flags = 0,
+                        ptsUs = 0L,
+                        width = mode.w,
+                        height = mode.h,
+                        payload = csd.copyOf()
+                    )
+                )
+            }
+
+            writer = thread(name = "camify-writer", isDaemon = true) {
+                writerLoop(socket, out)
+            }
+            writerThread = writer
+
+            // Garante um ponto de entrada decodificável para o host.
+            runCatching { onKeyframeRequest() }
+
+            readerLoop(socket, input, out)
+        } catch (_: Exception) {
+            // Conexão caiu; limpeza no finally.
+        } finally {
+            Status.clientConnected = false
+            if (clientSocket === socket) clientSocket = null
+            queue.clear()
+            closeQuietly(socket)
+            val w = writer
+            if (w != null && w !== Thread.currentThread()) {
+                w.interrupt()
+                runCatching { w.join(300) }
+            }
+            if (writerThread === w) writerThread = null
+        }
+    }
+
+    private fun handshakeBytes(): ByteArray = Protocol.handshake(
+        device = Build.MODEL ?: "android",
+        androidVersion = Build.VERSION.RELEASE ?: "?",
+        sdk = Build.VERSION.SDK_INT,
+        cameraId = cameraId,
+        facing = facing,
+        width = mode.w,
+        height = mode.h,
+        fps = mode.fps,
+        bitrate = mode.bitrate,
+        mode = mode.token,
+        modes = modes.map { it.token }
+    )
+
+    private fun writerLoop(socket: Socket, out: OutputStream) {
+        try {
+            while (running && !socket.isClosed) {
+                val frame = queue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+
+                val frameId = if (frame.type == Protocol.TYPE_VIDEO) {
+                    nextFrameId.incrementAndGet() and 0xFFFFFFFFL
+                } else {
+                    0L
+                }
+
+                val header = Protocol.header(
+                    type = frame.type,
+                    payloadSize = frame.payload.size,
+                    format = frame.format,
+                    flags = frame.flags,
+                    frameId = frameId,
+                    ptsUs = frame.ptsUs,
+                    width = frame.width,
+                    height = frame.height
+                )
+
+                synchronized(writeLock) {
+                    out.write(header)
+                    out.write(frame.payload)
+                    out.flush()
+                }
+
+                Status.bytesSent += (header.size + frame.payload.size).toLong()
+
+                if (frame.type == Protocol.TYPE_VIDEO) {
+                    Status.framesSent++
+                    if (frame.ptsUs > 0) {
+                        val nowUs = SystemClock.elapsedRealtimeNanos() / 1000
+                        if (nowUs >= frame.ptsUs) {
+                            val sample = ((nowUs - frame.ptsUs) / 1000).toInt()
+                            val previous = Status.latencyMs
+                            Status.latencyMs = if (previous < 0) sample else (previous * 3 + sample) / 4
+                        }
+                    }
+                }
+            }
+        } catch (_: InterruptedException) {
+            // Parada normal.
+        } catch (_: Exception) {
+            closeQuietly(socket)
+        }
+    }
+
+    private fun readerLoop(socket: Socket, input: InputStream, out: OutputStream) {
+        val header = ByteArray(Protocol.HEADER_SIZE)
+        while (running && !socket.isClosed) {
+            if (!readFully(input, header, 0, header.size)) break
+            val parsed = Protocol.parseHeader(header) ?: break
+            if (parsed.payloadSize > MAX_INBOUND_PAYLOAD) break
+
+            val payload = ByteArray(parsed.payloadSize)
+            if (payload.isNotEmpty() && !readFully(input, payload, 0, payload.size)) break
+
+            when (parsed.type) {
+                Protocol.TYPE_TEXT -> {
+                    val text = String(payload, Charsets.UTF_8)
+                    val wantsKeyframe = text.lineSequence().any {
+                        it.trim().equals(Protocol.CMD_REQUEST_KEYFRAME, ignoreCase = true)
+                    }
+                    if (wantsKeyframe) runCatching { onKeyframeRequest() }
+                }
+
+                Protocol.TYPE_PING -> {
+                    if (payload.size >= 8) sendPong(payload, out)
+                }
+            }
+        }
+    }
+
+    private fun sendPong(pingPayload: ByteArray, out: OutputStream) {
+        val hostTs = ByteBuffer.wrap(pingPayload, 0, 8)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .long
+        val deviceTs = SystemClock.elapsedRealtimeNanos() / 1000
+
+        val body = ByteBuffer.allocate(16)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(hostTs)
+            .putLong(deviceTs)
+            .array()
+
+        val header = Protocol.header(
+            type = Protocol.TYPE_PONG,
+            payloadSize = body.size,
+            format = Protocol.FORMAT_NONE,
+            ptsUs = deviceTs
+        )
+
+        synchronized(writeLock) {
+            out.write(header)
+            out.write(body)
+            out.flush()
+        }
+    }
+
+    private fun statsLoop() {
+        var lastFrames = Status.framesSent
+        var lastBytes = Status.bytesSent
+        var lastTime = SystemClock.elapsedRealtime()
+
+        while (running) {
+            try {
+                Thread.sleep(1000)
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (!running) break
+
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = (now - lastTime).coerceAtLeast(1)
+            val frames = Status.framesSent - lastFrames
+            val bytes = Status.bytesSent - lastBytes
+
+            Status.fps = frames.toInt()
+            Status.kbps = ((bytes * 8) / elapsed).toInt()
+
+            lastFrames = Status.framesSent
+            lastBytes = Status.bytesSent
+            lastTime = now
+        }
+    }
+
+    private fun fail(message: String) {
+        if (!running) return
+        running = false
+        Status.lastError = message
+        closeQuietly(serverSocket)
+        closeQuietly(clientSocket)
+        onError(message)
+    }
+
+    private fun readFully(input: InputStream, buffer: ByteArray, offset: Int, length: Int): Boolean {
+        var position = offset
+        val end = offset + length
+        while (position < end) {
+            val count = input.read(buffer, position, end - position)
+            if (count < 0) return false
+            position += count
+        }
+        return true
+    }
+
+    private fun closeQuietly(closeable: java.io.Closeable?) {
+        runCatching { closeable?.close() }
+    }
+}

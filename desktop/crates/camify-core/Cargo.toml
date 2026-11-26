@@ -1,0 +1,9 @@
+[package]
+name = "camify-core"
+version = "0.1.0"
+edition = "2021"
+description = "Núcleo do protocolo Camify: header binário, AVCC->Annex B e métricas."
+license = "MIT"
+
+# Intencionalmente sem dependências externas (apenas std).
+[dependencies]

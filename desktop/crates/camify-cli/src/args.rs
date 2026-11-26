@@ -1,0 +1,195 @@
+//! Parsing manual dos argumentos de linha de comando (sem clap etc.).
+
+/// Porta TCP local padrão do `adb forward`.
+pub const DEFAULT_PORT: u16 = 5000;
+
+/// Dispositivo v4l2loopback padrão.
+pub const DEFAULT_V4L2: &str = "/dev/video10";
+
+/// Texto de ajuda exibido por `--help`.
+pub const USAGE: &str = "\
+camifyd — daemon desktop do Camify
+
+Recebe H.264 do app Android via `adb forward`, decodifica com ffmpeg e
+publica NV12 em um dispositivo v4l2loopback (câmera virtual).
+
+USO:
+    camifyd [OPÇÕES]
+
+OPÇÕES:
+    --port <PORTA>     Porta TCP local e remota (padrão: 5000)
+    --v4l2 <DISPOSITIVO>
+                       Sink v4l2loopback (padrão: /dev/video10)
+    --device <SERIAL>  Serial do aparelho para `adb -s <SERIAL>`
+    --dry-run          Decodifica e descarta os frames (não abre o v4l2)
+    --launch           Inicia o app Camify no celular com autostart
+    -h, --help         Mostra esta ajuda
+
+EXEMPLOS:
+    camifyd
+    camifyd --v4l2 /dev/video10 --device R58M123ABC
+    camifyd --launch --dry-run
+
+O módulo v4l2loopback não é carregado automaticamente. Se o dispositivo
+não existir, rode:
+    ./scripts/v4l2loopback.sh
+
+";
+/// Argumentos efetivos do daemon.
+#[derive(Debug, Clone)]
+pub struct Args {
+    pub port: u16,
+    pub v4l2: String,
+    pub dry_run: bool,
+    pub launch: bool,
+    pub device: Option<String>,
+}
+
+/// Resultado do parsing: executar ou apenas mostrar a ajuda.
+#[derive(Debug)]
+pub enum ParseOutcome {
+    Run(Args),
+    Help,
+}
+
+/// Faz o parsing de `raw` (sem o nome do executável).
+pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
+    let mut args = Args {
+        port: DEFAULT_PORT,
+        v4l2: DEFAULT_V4L2.to_string(),
+        dry_run: false,
+        launch: false,
+        device: None,
+    };
+
+    let mut i = 0usize;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        match arg {
+            "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--dry-run" => args.dry_run = true,
+            "--launch" => args.launch = true,
+            "--port" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--port exige um valor".to_string())?;
+                args.port = parse_port(value)?;
+            }
+            "--v4l2" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--v4l2 exige um caminho".to_string())?;
+                args.v4l2 = parse_v4l2(value)?;
+            }
+            "--device" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--device exige um serial".to_string())?;
+                args.device = Some(parse_device(value)?);
+            }
+            _ => {
+                if let Some(value) = arg.strip_prefix("--port=") {
+                    args.port = parse_port(value)?;
+                } else if let Some(value) = arg.strip_prefix("--v4l2=") {
+                    args.v4l2 = parse_v4l2(value)?;
+                } else if let Some(value) = arg.strip_prefix("--device=") {
+                    args.device = Some(parse_device(value)?);
+                } else if arg.starts_with('-') {
+                    return Err(format!("opção desconhecida: {arg}"));
+                } else {
+                    return Err(format!("argumento inesperado: {arg}"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ParseOutcome::Run(args))
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    let port: u16 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("porta inválida: {value:?} (use 1..=65535)"))?;
+    if port == 0 {
+        return Err("porta inválida: 0".to_string());
+    }
+    Ok(port)
+}
+
+fn parse_v4l2(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--v4l2 exige um caminho não vazio".to_string());
+    }
+    Ok(value.to_string())
+}
+
+fn parse_device(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--device exige um serial não vazio".to_string());
+    }
+    Ok(value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(items: &[&str]) -> Args {
+        match parse(items.iter().map(|s| s.to_string()).collect()) {
+            Ok(ParseOutcome::Run(args)) => args,
+            other => panic!("esperava Run, veio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn defaults() {
+        let args = parse_ok(&[]);
+        assert_eq!(args.port, 5000);
+        assert_eq!(args.v4l2, "/dev/video10");
+        assert!(!args.dry_run);
+        assert!(!args.launch);
+        assert!(args.device.is_none());
+    }
+
+    #[test]
+    fn valores_com_igual_e_espaco() {
+        let args = parse_ok(&[
+            "--port=6000",
+            "--v4l2",
+            "/dev/video11",
+            "--device=ABC",
+            "--dry-run",
+            "--launch",
+        ]);
+        assert_eq!(args.port, 6000);
+        assert_eq!(args.v4l2, "/dev/video11");
+        assert_eq!(args.device.as_deref(), Some("ABC"));
+        assert!(args.dry_run);
+        assert!(args.launch);
+    }
+
+    #[test]
+    fn rejeita_invalidos() {
+        assert!(parse(vec!["--port".into()]).is_err());
+        assert!(parse(vec!["--port".into(), "0".into()]).is_err());
+        assert!(parse(vec!["--port".into(), "abc".into()]).is_err());
+        assert!(parse(vec!["--v4l2".into(), "".into()]).is_err());
+        assert!(parse(vec!["--desconhecida".into()]).is_err());
+        assert!(parse(vec!["sobrando".into()]).is_err());
+    }
+
+    #[test]
+    fn ajuda() {
+        assert!(matches!(
+            parse(vec!["--help".into()]),
+            Ok(ParseOutcome::Help)
+        ));
+    }
+}

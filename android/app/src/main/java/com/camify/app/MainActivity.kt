@@ -1,0 +1,458 @@
+package com.camify.app
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
+import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import java.util.Locale
+
+/**
+ * UI mínima (Views programáticas) para selecionar câmera/modo e controlar
+ * o serviço de transmissão.
+ */
+class MainActivity : Activity() {
+    companion object {
+        private const val REQUEST_PERMISSIONS = 100
+        private const val POLL_INTERVAL_MS = 500L
+        private const val START_TIMEOUT_MS = 5000L
+    }
+
+    private lateinit var statusView: TextView
+    private lateinit var errorView: TextView
+    private lateinit var statsView: TextView
+    private lateinit var cameraSpinner: Spinner
+    private lateinit var modeSpinner: Spinner
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
+
+    private var cameras: List<CameraInfo> = emptyList()
+    private var modes: List<Mode> = emptyList()
+    private var pendingAutostart = false
+    private var permissionRequested = false
+    private var startRequestedAt = 0L
+    private var uiError: String? = null
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val refreshTask = object : Runnable {
+        override fun run() {
+            refreshUi()
+            handler.postDelayed(this, POLL_INTERVAL_MS)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pendingAutostart = intent?.getBooleanExtra("autostart", false) == true
+
+        buildUi()
+        loadCameras()
+        requestNeededPermissions()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(refreshTask)
+        handler.post(refreshTask)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(refreshTask)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingAutostart = intent.getBooleanExtra("autostart", false)
+        if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
+            maybeAutostart()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI
+    // ------------------------------------------------------------------
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Camify"
+            textSize = 28f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "Celular como webcam via ADB"
+            textSize = 14f
+            alpha = 0.7f
+        })
+
+        statusView = TextView(this).apply {
+            text = "Parado"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(20), 0, 0)
+        }
+        root.addView(statusView)
+
+        errorView = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#EF5350"))
+            setPadding(0, dp(6), 0, 0)
+            visibility = View.GONE
+        }
+        root.addView(errorView)
+
+        root.addView(sectionLabel("Câmera"))
+        cameraSpinner = Spinner(this)
+        root.addView(
+            cameraSpinner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        root.addView(sectionLabel("Modo"))
+        modeSpinner = Spinner(this)
+        root.addView(
+            modeSpinner,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(16), 0, 0)
+        }
+        startButton = Button(this).apply {
+            text = "Iniciar"
+            setOnClickListener { startStream() }
+        }
+        stopButton = Button(this).apply {
+            text = "Parar"
+            isEnabled = false
+            setOnClickListener { stopStream() }
+        }
+        buttons.addView(
+            startButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(8) }
+        )
+        buttons.addView(
+            stopButton,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginStart = dp(8) }
+        )
+        root.addView(buttons)
+
+        statsView = TextView(this).apply {
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            text = "aguardando início"
+            setPadding(0, dp(20), 0, 0)
+        }
+        root.addView(statsView)
+
+        root.addView(TextView(this).apply {
+            textSize = 13f
+            alpha = 0.75f
+            setPadding(0, dp(20), 0, 0)
+            text = "No PC:\n" +
+                "  adb forward tcp:5000 tcp:5000\n" +
+                "  camify-cli --host 127.0.0.1:5000\n\n" +
+                "Mantenha a tela ligada durante a transmissão."
+        })
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        }
+        setContentView(scroll)
+    }
+
+    private fun sectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 13f
+        alpha = 0.8f
+        setPadding(0, dp(16), 0, dp(4))
+    }
+
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
+
+    // ------------------------------------------------------------------
+    // Câmeras e modos
+    // ------------------------------------------------------------------
+
+    private fun loadCameras() {
+        uiError = null
+        cameras = try {
+            Capabilities.enumerate(this)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+
+        val labels = if (cameras.isEmpty()) {
+            listOf("Nenhuma câmera")
+        } else {
+            cameras.map { it.label }
+        }
+        cameraSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            labels
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+        // Webcam: prefira a câmera frontal quando existir.
+        val defaultIndex = cameras.indexOfFirst { it.facing == Facing.FRONT }
+            .let { if (it >= 0) it else 0 }
+        cameraSpinner.setSelection(defaultIndex)
+
+        cameraSpinner.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?,
+                    view: View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (!Status.running) populateModes(position)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        if (cameras.isEmpty()) {
+            modes = emptyList()
+            modeSpinner.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_item,
+                listOf("—")
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            startButton.isEnabled = false
+            showError("Nenhuma câmera compatível encontrada.")
+        } else {
+            populateModes(cameraSpinner.selectedItemPosition)
+        }
+    }
+
+    private fun populateModes(position: Int) {
+        if (position !in cameras.indices) return
+        modes = cameras[position].modes
+        val labels = if (modes.isEmpty()) listOf("Sem modos") else modes.map { it.label }
+        modeSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            labels
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Permissões
+    // ------------------------------------------------------------------
+
+    private fun hasPermission(permission: String): Boolean =
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestNeededPermissions() {
+        val needed = ArrayList<String>()
+        val needsCamera = !hasPermission(Manifest.permission.CAMERA)
+        if (needsCamera) needed.add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (needed.isNotEmpty() && !permissionRequested) {
+            permissionRequested = true
+            requestPermissions(needed.toTypedArray(), REQUEST_PERMISSIONS)
+        }
+
+        // Notificação não bloqueia o autostart.
+        if (!needsCamera) maybeAutostart()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQUEST_PERMISSIONS) return
+        permissionRequested = false
+
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pendingAutostart = false
+            showError("Permissão de câmera negada. O Camify não pode transmitir.")
+            return
+        }
+
+        if (cameras.isEmpty()) loadCameras()
+        maybeAutostart()
+    }
+
+    private fun maybeAutostart() {
+        if (!pendingAutostart) return
+        if (!hasPermission(Manifest.permission.CAMERA)) return
+        pendingAutostart = false
+        startStream()
+    }
+
+    // ------------------------------------------------------------------
+    // Controle do serviço
+    // ------------------------------------------------------------------
+
+    private fun startStream() {
+        if (Status.running) return
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            requestNeededPermissions()
+            return
+        }
+        if (cameras.isEmpty()) {
+            showError("Nenhuma câmera disponível.")
+            return
+        }
+
+        val camera = cameras.getOrNull(cameraSpinner.selectedItemPosition)
+        if (camera == null) {
+            showError("Selecione uma câmera.")
+            return
+        }
+        val mode = modes.getOrNull(modeSpinner.selectedItemPosition)
+            ?: camera.modes.firstOrNull()
+        if (mode == null) {
+            showError("Nenhum modo compatível com ${camera.label}.")
+            return
+        }
+
+        Status.clearError()
+        uiError = null
+        errorView.visibility = View.GONE
+        startRequestedAt = SystemClock.elapsedRealtime()
+
+        val intent = Intent(this, StreamService::class.java)
+            .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
+            .putExtra(StreamService.EXTRA_MODE, mode.label)
+        try {
+            startForegroundService(intent)
+        } catch (t: Throwable) {
+            startRequestedAt = 0L
+            showError("Falha ao iniciar o serviço: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    private fun stopStream() {
+        startRequestedAt = 0L
+        val intent = Intent(this, StreamService::class.java)
+            .setAction(StreamService.ACTION_STOP)
+        try {
+            startService(intent)
+        } catch (_: Throwable) {
+            stopService(Intent(this, StreamService::class.java))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Polling de Status
+    // ------------------------------------------------------------------
+
+    private fun refreshUi() {
+        val running = Status.running
+        if (running) startRequestedAt = 0L
+
+        val starting = !running &&
+            startRequestedAt > 0L &&
+            SystemClock.elapsedRealtime() - startRequestedAt < START_TIMEOUT_MS &&
+            Status.lastError == null
+
+        statusView.text = when {
+            running -> "Transmitindo · ${Status.cameraLabel} · ${Status.modeLabel}"
+            starting -> "Iniciando…"
+            else -> "Parado"
+        }
+        statusView.setTextColor(
+            if (running) Color.parseColor("#66BB6A") else Color.LTGRAY
+        )
+
+        val error = Status.lastError ?: uiError
+        if (!error.isNullOrBlank()) {
+            errorView.text = error
+            errorView.visibility = View.VISIBLE
+        } else {
+            errorView.visibility = View.GONE
+        }
+
+        statsView.text = if (running) {
+            buildString {
+                append("fps: ").append(Status.fps)
+                append("   kbps: ").append(Status.kbps).append('\n')
+                append("frames: ").append(Status.framesSent)
+                append("   descartados: ").append(Status.framesDropped).append('\n')
+                append("bytes: ").append(formatBytes(Status.bytesSent)).append('\n')
+                append("latência (fila): ")
+                append(if (Status.latencyMs < 0) "—" else "${Status.latencyMs} ms")
+                append('\n')
+                append("cliente: ")
+                append(if (Status.clientConnected) "conectado" else "aguardando")
+            }
+        } else {
+            "aguardando início"
+        }
+
+        startButton.isEnabled = !running && cameras.isNotEmpty()
+        stopButton.isEnabled = running
+        cameraSpinner.isEnabled = !running
+        modeSpinner.isEnabled = !running && modes.isNotEmpty()
+    }
+
+    private fun showError(message: String) {
+        uiError = message
+        errorView.text = message
+        errorView.visibility = View.VISIBLE
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes >= 1_073_741_824L ->
+            String.format(Locale.US, "%.2f GB", bytes / 1_073_741_824.0)
+        bytes >= 1_048_576L ->
+            String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
+        bytes >= 1_024L ->
+            String.format(Locale.US, "%.1f KB", bytes / 1_024.0)
+        else -> "$bytes B"
+    }
+}
