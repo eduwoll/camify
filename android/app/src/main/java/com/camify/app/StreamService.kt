@@ -349,6 +349,8 @@ class StreamService : Service() {
         if (requested.isNullOrBlank()) return camera.modes.firstOrNull()
 
         camera.modes.firstOrNull { it.id == requested }?.let { return it }
+        // `--mode 1920x1080@30:h264` escolhe a primeira variante (hardware).
+        camera.modes.firstOrNull { it.id.startsWith("$requested#") }?.let { return it }
 
         // Compatibilidade: label antigo "WxH@FPS", sempre H.264.
         camera.modes.firstOrNull {

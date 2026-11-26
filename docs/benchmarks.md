@@ -53,6 +53,23 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Encoders na dropdown (2026-11-26)
+
+Cada modo H.264 aparece uma vez por encoder AVC compatível:
+
+```
+1920x1080@30 H.264 (8 Mbps) · qcom-hw
+1920x1080@30 H.264 (8 Mbps) · aosp-sw
+```
+
+- `qcom-hw` = `OMX.qcom.video.encoder.avc` (hardware);
+- `aosp-sw` = `c2.android.avc.encoder` (software).
+
+No S20 FE, o software funcionou em 1080p30 mas com `enc_lat` ~95–106 ms,
+contra ~60–75 ms do hardware. O hardware continua o padrão; o software serve
+para comparação/diagnóstico. O handshake do protocolo continua enviando apenas
+o token único de transporte, sem duplicar por encoder.
+
 ## Rate cap por link (2026-11-26)
 
 O host calcula o fps máximo para raw a partir da banda do link e do tamanho do

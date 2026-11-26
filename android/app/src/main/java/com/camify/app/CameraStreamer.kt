@@ -166,6 +166,8 @@ class CameraStreamer(
     }
 
     private fun selectEncoder(): String? {
+        // Modo escolhido na UI já traz o encoder específico.
+        mode.encoderName?.let { return it }
         var fallback: String? = null
         try {
             for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {

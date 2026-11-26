@@ -460,6 +460,8 @@ class MainActivity : Activity() {
         for (camera in ordered) {
             camera.modes.firstOrNull { it.id == requested }
                 ?.let { return camera to it }
+            camera.modes.firstOrNull { it.id.startsWith("$requested#") }
+                ?.let { return camera to it }
         }
         // Compatibilidade: label antigo "WxH@FPS", sempre H.264.
         for (camera in cameras) {

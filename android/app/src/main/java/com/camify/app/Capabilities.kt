@@ -31,19 +31,30 @@ data class Mode(
     val h: Int,
     val fps: Int,
     val bitrate: Int,
-    val codec: Codec
+    val codec: Codec,
+    /** Encoder MediaCodec específico (null = automático). */
+    val encoderName: String? = null,
+    /** Tag curta do encoder: "qcom-hw", "aosp-sw", etc. */
+    val encoderTag: String? = null
 ) {
-    /** Identificador estável usado pelo extra `mode`. Ex.: "640x480@30:raw". */
-    val id: String get() = "${w}x${h}@$fps:${codec.wire}"
+    /** Identificador estável usado pelo extra `mode`. */
+    val id: String
+        get() = buildString {
+            append("${w}x${h}@$fps:${codec.wire}")
+            encoderTag?.let { append("#$it") }
+        }
 
     /** Label antigo, sem codec (compatibilidade com autostart). */
     val legacyLabel: String get() = "${w}x${h}@$fps"
 
     /** Ex.: "1920x1080@60 H.264 (16 Mbps)", "640x480@30 raw (13.8 MB/s)". */
     val label: String
-        get() = when (codec) {
-            Codec.H264 -> "$legacyLabel H.264 (${formatRate(bitrate.toLong())} Mbps)"
-            Codec.RAW -> "$legacyLabel raw (${formatRate(bandwidthBytesPerSec)} MB/s)"
+        get() = buildString {
+            when (codec) {
+                Codec.H264 -> append("$legacyLabel H.264 (${formatRate(bitrate.toLong())} Mbps)")
+                Codec.RAW -> append("$legacyLabel raw (${formatRate(bandwidthBytesPerSec)} MB/s)")
+            }
+            encoderTag?.let { append(" · $it") }
         }
 
     /** Banda efetiva: H.264 = bitrate/8; raw = W*H*3/2*FPS. */
@@ -102,9 +113,23 @@ object Capabilities {
     private val RAW_FPS_CANDIDATES = listOf(60, 30, 24)
 
     private data class AvcEncoder(
+        val name: String,
         val caps: MediaCodecInfo.VideoCapabilities,
         val hardware: Boolean
-    )
+    ) {
+        val tag: String
+            get() {
+                val n = name.lowercase()
+                val vendor = when {
+                    "qcom" in n || "qti" in n -> "qcom"
+                    "exynos" in n -> "exynos"
+                    "samsung" in n -> "samsung"
+                    "android" in n || "google" in n || "aosp" in n -> "aosp"
+                    else -> n.substringAfterLast('.').take(12)
+                }
+                return "$vendor-${if (hardware) "hw" else "sw"}"
+            }
+    }
 
     fun enumerate(context: Context): List<CameraInfo> {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
@@ -229,9 +254,17 @@ object Capabilities {
             for (fps in FPS_CANDIDATES) {
                 if (fps > maxFps) continue
                 val bitrate = base.bitrate30 * fps / 30
-                val mode = Mode(base.w, base.h, fps, bitrate, Codec.H264)
-                if (encoders.any { supports(it, mode) }) {
-                    h264.add(mode)
+                if (encoders.isEmpty()) {
+                    h264.add(Mode(base.w, base.h, fps, bitrate, Codec.H264))
+                    continue
+                }
+                for (encoder in encoders) {
+                    val mode = Mode(
+                        base.w, base.h, fps, bitrate, Codec.H264,
+                        encoderName = encoder.name,
+                        encoderTag = encoder.tag
+                    )
+                    if (supports(encoder, mode)) h264.add(mode)
                 }
             }
         }
@@ -291,12 +324,14 @@ object Capabilities {
                     false
                 }
 
-                result.add(AvcEncoder(caps, hardware))
+                result.add(AvcEncoder(info.name, caps, hardware))
             }
         } catch (_: Exception) {
             // Sem lista de codecs; os fallbacks por tamanho ainda funcionam.
         }
-        return result.sortedByDescending { it.hardware }
+        return result
+            .sortedByDescending { it.hardware }
+            .distinctBy { it.tag }
     }
 
     private fun supports(encoder: AvcEncoder, mode: Mode): Boolean {

@@ -78,6 +78,9 @@ docs/      medições e decisões
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.
+- **Dropdown de modos com encoders**: cada resolução H.264 mostra o encoder
+  (`qcom-hw`, `exynos-hw`, `aosp-sw` etc.). O hardware é o padrão; o software
+  aparece para comparação.
 - **Trocar de câmera com a transmissão ativa**: o spinner de câmera fica
   habilitado; a troca mantém o socket e o encoder, com uma pausa curta de
   ~1 s. A nova câmera precisa suportar o modo ativo.

@@ -327,7 +327,7 @@ class FrameSender(
         bitrate = mode.bitrate,
         codec = if (mode.codec == Codec.H264) "avc" else "raw",
         mode = mode.token,
-        modes = modes.map { it.token }
+        modes = modes.map { it.token }.distinct()
     )
 
     private fun writerLoop(socket: Socket, out: OutputStream) {
