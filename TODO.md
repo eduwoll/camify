@@ -71,7 +71,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Transporte AOA (libusb/nusb) sem depender de `adb`
 - [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
-- [ ] Tray/UI desktop (egui) e autostart
+- [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
+- [ ] Tray/autostart
 - [ ] Documentação de uso e solução de problemas
 - [ ] Matriz de testes: OBS, Chrome, Firefox, Zoom, Teams
 

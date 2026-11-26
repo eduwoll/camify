@@ -681,7 +681,9 @@ class MainActivity : Activity() {
         statsView.text = if (running) {
             buildString {
                 append("fps: ").append(Status.fps)
-                append("   kbps: ").append(Status.kbps).append('\n')
+                append("   bitrate: ")
+                append(String.format(Locale.US, "%.2f", Status.kbps / 1000.0))
+                append(" Mbps\n")
                 append("frames: ").append(Status.framesSent)
                 append("   descartados: ").append(Status.framesDropped).append('\n')
                 append("bytes: ").append(formatBytes(Status.bytesSent)).append('\n')

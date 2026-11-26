@@ -1,0 +1,1131 @@
+//! Dashboard nativo do daemon `camifyd`.
+//!
+//! A UI nunca bloqueia: o `adb` roda em thread e as saídas do daemon/viewer
+//! chegam por um `mpsc`. O `update` só drena o canal e desenha o estado.
+
+use std::process::Child;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Color32, Layout, RichText};
+
+use crate::parse::{
+    parse_modes_line, parse_stats, update_handshake, Device, Handshake, Stats,
+};
+use crate::process::{self, DaemonConfig, Event};
+
+const LOG_LIMIT: usize = 500;
+
+const BG: Color32 = Color32::from_rgb(17, 19, 23);
+const CARD_BG: Color32 = Color32::from_rgb(27, 30, 37);
+const BORDER: Color32 = Color32::from_rgb(45, 50, 60);
+const HEADER_BG: Color32 = Color32::from_rgb(21, 24, 30);
+const MUTED: Color32 = Color32::from_rgb(142, 150, 163);
+const ACCENT: Color32 = Color32::from_rgb(120, 186, 245);
+const GREEN: Color32 = Color32::from_rgb(111, 207, 151);
+const YELLOW: Color32 = Color32::from_rgb(235, 193, 92);
+const ORANGE: Color32 = Color32::from_rgb(240, 155, 84);
+const RED: Color32 = Color32::from_rgb(245, 120, 120);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Stopped,
+    Starting,
+    Connected,
+    Reconnecting,
+    Stopping,
+}
+
+impl RunState {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "Parado",
+            Self::Starting => "Iniciando",
+            Self::Connected => "Conectado",
+            Self::Reconnecting => "Reconectando",
+            Self::Stopping => "Parando",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Self::Stopped => MUTED,
+            Self::Starting | Self::Stopping => YELLOW,
+            Self::Connected => GREEN,
+            Self::Reconnecting => ORANGE,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LogKind {
+    Normal,
+    Info,
+    Warn,
+    Error,
+}
+
+impl LogKind {
+    fn color(self) -> Color32 {
+        match self {
+            Self::Normal => Color32::from_rgb(200, 206, 214),
+            Self::Info => Color32::from_rgb(132, 172, 210),
+            Self::Warn => YELLOW,
+            Self::Error => RED,
+        }
+    }
+}
+
+struct LogLine {
+    text: String,
+    kind: LogKind,
+}
+
+struct CardData {
+    title: &'static str,
+    value: String,
+    detail: String,
+    accent: Color32,
+}
+
+pub struct CamifyApp {
+    ctx: egui::Context,
+    desktop_dir: std::path::PathBuf,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+
+    // Dispositivos.
+    devices: Vec<Device>,
+    selected_serial: Option<String>,
+    devices_error: Option<String>,
+    refreshing_devices: bool,
+
+    // Configuração.
+    v4l2: String,
+    mode: String,
+    launch: bool,
+    daemon_path: String,
+    viewer_path: String,
+
+    // Daemon.
+    child: Option<Child>,
+    state: RunState,
+    stop_deadline: Option<Instant>,
+    viewer: Option<Child>,
+    last_error: Option<String>,
+
+    // Status.
+    stats: Stats,
+    stats_at: Option<Instant>,
+    handshake: Handshake,
+    modes: Vec<String>,
+
+    // Log.
+    log: Vec<LogLine>,
+    auto_scroll: bool,
+}
+
+impl CamifyApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.window_fill = BG;
+        visuals.extreme_bg_color = Color32::from_rgb(11, 13, 16);
+        visuals.faint_bg_color = Color32::from_rgb(24, 27, 32);
+        ctx.set_visuals(visuals);
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 6.0);
+        });
+
+        let (tx, rx) = mpsc::channel();
+        let mut app = Self {
+            ctx,
+            desktop_dir: process::desktop_dir(),
+            tx,
+            rx,
+            devices: Vec::new(),
+            selected_serial: None,
+            devices_error: None,
+            refreshing_devices: false,
+            v4l2: "/dev/video10".to_string(),
+            mode: String::new(),
+            launch: true,
+            daemon_path: process::default_daemon_path(),
+            viewer_path: "../scripts/view.sh".to_string(),
+            child: None,
+            state: RunState::Stopped,
+            stop_deadline: None,
+            viewer: None,
+            last_error: None,
+            stats: Stats::default(),
+            stats_at: None,
+            handshake: Handshake::default(),
+            modes: Vec::new(),
+            log: Vec::new(),
+            auto_scroll: true,
+        };
+
+        app.push_log(
+            "[gui] Camify Desktop pronto. Escolha o dispositivo e clique em Iniciar.",
+            LogKind::Info,
+        );
+        app.push_log(
+            format!("[gui] pasta desktop: {}", app.desktop_dir.display()),
+            LogKind::Info,
+        );
+        app.refresh_devices();
+        app
+    }
+
+    fn refresh_devices(&mut self) {
+        if self.refreshing_devices {
+            return;
+        }
+        self.refreshing_devices = true;
+        self.devices_error = None;
+        self.push_log("[gui] consultando `adb devices -l`…", LogKind::Info);
+        process::refresh_devices(self.tx.clone(), self.ctx.clone());
+    }
+
+    fn start_daemon(&mut self) {
+        if self.child.is_some() {
+            return;
+        }
+
+        let serial = self
+            .selected_serial
+            .as_ref()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let config = DaemonConfig {
+            binary: self.daemon_path.trim().to_string(),
+            serial: serial.clone(),
+            v4l2: self.v4l2.trim().to_string(),
+            mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
+            launch: self.launch,
+        };
+
+        if config.v4l2.is_empty() {
+            self.last_error = Some("informe o caminho v4l2 (ex.: /dev/video10)".to_string());
+            self.push_log("[gui] caminho v4l2 vazio", LogKind::Error);
+            return;
+        }
+
+        if serial.is_none() {
+            self.push_log(
+                "[gui] nenhum dispositivo selecionado; o camifyd vai tentar o único aparelho do adb",
+                LogKind::Warn,
+            );
+        }
+
+        self.push_log(
+            format!("[gui] iniciando: {}", config.command_line()),
+            LogKind::Info,
+        );
+
+        match process::spawn_daemon(
+            &config,
+            &self.desktop_dir,
+            self.tx.clone(),
+            self.ctx.clone(),
+        ) {
+            Ok(child) => {
+                let pid = child.id();
+                self.child = Some(child);
+                self.state = RunState::Starting;
+                self.stop_deadline = None;
+                self.last_error = None;
+                self.stats = Stats::default();
+                self.stats_at = None;
+                self.handshake.clear();
+                self.modes.clear();
+                self.push_log(
+                    format!("[gui] camifyd iniciado (pid {pid})"),
+                    LogKind::Info,
+                );
+            }
+            Err(err) => {
+                self.state = RunState::Stopped;
+                self.last_error = Some(format!("falha ao iniciar o camifyd: {err}"));
+                self.push_log(
+                    format!(
+                        "[gui] falha ao iniciar `{}`: {err}",
+                        config.binary
+                    ),
+                    LogKind::Error,
+                );
+            }
+        }
+    }
+
+    fn stop_daemon(&mut self) {
+        if self.stop_deadline.is_some() {
+            return;
+        }
+        let Some(child) = self.child.as_ref() else {
+            self.state = RunState::Stopped;
+            return;
+        };
+
+        let pid = child.id();
+        let sent = process::send_sigterm(pid);
+        self.state = RunState::Stopping;
+        self.stop_deadline = Some(Instant::now() + Duration::from_secs(2));
+        if sent {
+            self.push_log(
+                format!("[gui] SIGTERM enviado ao camifyd (pid {pid})"),
+                LogKind::Info,
+            );
+        } else {
+            self.push_log(
+                format!("[gui] falha ao enviar SIGTERM (pid {pid}); tentando encerrar"),
+                LogKind::Warn,
+            );
+        }
+    }
+
+    fn open_viewer(&mut self) {
+        self.push_log(
+            format!("[gui] abrindo viewer: {}", self.viewer_path.trim()),
+            LogKind::Info,
+        );
+        match process::spawn_viewer(
+            &self.viewer_path,
+            &self.desktop_dir,
+            self.tx.clone(),
+            self.ctx.clone(),
+        ) {
+            Ok(child) => {
+                self.push_log(
+                    format!("[gui] viewer iniciado (pid {})", child.id()),
+                    LogKind::Info,
+                );
+                self.viewer = Some(child);
+            }
+            Err(err) => {
+                self.push_log(format!("[gui] {err}"), LogKind::Error);
+            }
+        }
+    }
+
+    fn push_log(&mut self, text: impl Into<String>, kind: LogKind) {
+        if self.log.len() >= LOG_LIMIT {
+            self.log.remove(0);
+        }
+        self.log.push(LogLine {
+            text: text.into(),
+            kind,
+        });
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::DaemonLine { text, stderr } => {
+                    let kind = classify_line(&text, stderr);
+                    self.push_log(text.clone(), kind);
+                    self.on_daemon_line(&text);
+                }
+                Event::ViewerLine { text, stderr } => {
+                    let kind = classify_line(&text, stderr);
+                    self.push_log(format!("[viewer] {text}"), kind);
+                }
+                Event::Devices(result) => {
+                    self.refreshing_devices = false;
+                    match result {
+                        Ok(devices) => {
+                            let count = devices.len();
+                            if self
+                                .selected_serial
+                                .as_ref()
+                                .map(|serial| !devices.iter().any(|d| &d.serial == serial))
+                                .unwrap_or(true)
+                            {
+                                self.selected_serial = devices
+                                    .iter()
+                                    .find(|device| device.ready())
+                                    .map(|device| device.serial.clone());
+                            }
+                            self.devices = devices;
+                            self.devices_error = None;
+                            if count == 0 {
+                                self.push_log(
+                                    "[gui] adb: nenhum dispositivo. Verifique o cabo, a depuração USB e `adb devices`.",
+                                    LogKind::Warn,
+                                );
+                            } else {
+                                let names = self
+                                    .devices
+                                    .iter()
+                                    .map(|device| device.label())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.push_log(
+                                    format!("[gui] adb: {count} dispositivo(s): {names}"),
+                                    LogKind::Info,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.devices_error = Some(err.clone());
+                            self.push_log(format!("[gui] {err}"), LogKind::Error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_daemon_line(&mut self, text: &str) {
+        let trimmed = text.trim();
+
+        if let Some(stats) = parse_stats(text) {
+            self.stats = stats;
+            self.stats_at = Some(Instant::now());
+            if matches!(self.state, RunState::Starting | RunState::Reconnecting) {
+                self.state = RunState::Connected;
+            }
+        }
+
+        if let Some(modes) = parse_modes_line(text) {
+            self.modes = modes;
+        }
+
+        update_handshake(text, &mut self.handshake);
+
+        if trimmed.starts_with("[reconexão]") && self.state != RunState::Stopping {
+            self.state = RunState::Reconnecting;
+        } else if trimmed.contains("sessão iniciada") && self.state != RunState::Stopping {
+            self.state = RunState::Connected;
+        } else if trimmed.starts_with("[sessão]")
+            && trimmed.contains("encerrada")
+            && self.state != RunState::Stopping
+        {
+            // O daemon segue vivo e vai imprimir [reconexão] em seguida.
+            self.state = RunState::Reconnecting;
+        }
+    }
+
+    fn poll_processes(&mut self) {
+        let mut finished: Option<(u32, Option<i32>, bool)> = None;
+        let mut force = false;
+        let stopping = self.state == RunState::Stopping;
+
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    finished = Some((child.id(), status.code(), status.success()));
+                }
+                Ok(None) => {
+                    if let Some(deadline) = self.stop_deadline {
+                        if Instant::now() >= deadline {
+                            force = true;
+                        }
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        if force {
+            if let Some(mut child) = self.child.take() {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                self.stop_deadline = None;
+                self.state = RunState::Stopped;
+                self.push_log(
+                    format!(
+                        "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 2 s"
+                    ),
+                    LogKind::Warn,
+                );
+            } else {
+                self.stop_deadline = None;
+                self.state = RunState::Stopped;
+            }
+        } else if let Some((pid, code, success)) = finished {
+            self.child.take();
+            self.stop_deadline = None;
+            self.state = RunState::Stopped;
+            let code = code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "sinal".to_string());
+            let kind = if stopping || success {
+                LogKind::Info
+            } else {
+                LogKind::Error
+            };
+            self.push_log(
+                format!("[gui] camifyd (pid {pid}) encerrado (código {code})"),
+                kind,
+            );
+            if !success && !stopping {
+                self.last_error = Some(format!(
+                    "o camifyd encerrou (código {code}); veja o log"
+                ));
+            }
+        }
+
+        let mut viewer_done = None;
+        if let Some(viewer) = self.viewer.as_mut() {
+            if let Ok(Some(status)) = viewer.try_wait() {
+                viewer_done = Some(status);
+            }
+        }
+        if let Some(status) = viewer_done {
+            self.viewer = None;
+            let kind = if status.success() {
+                LogKind::Info
+            } else {
+                LogKind::Warn
+            };
+            self.push_log(format!("[gui] viewer encerrado ({status})"), kind);
+        }
+    }
+
+    /// Encerramento ordenado do daemon: SIGTERM, espera até 2 s, SIGKILL.
+    fn shutdown_daemon_blocking(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        let _ = process::send_sigterm(pid);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn header_ui(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Camify Desktop")
+                    .size(25.0)
+                    .strong()
+                    .color(Color32::from_rgb(235, 238, 242)),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("webcam Android via ADB")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (label, color) = (self.state.label(), self.state.color());
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(32, 36, 44))
+                    .stroke(egui::Stroke::new(1.0_f32, color.linear_multiply(0.55)))
+                    .rounding(egui::Rounding::same(12.0))
+                    .inner_margin(egui::Margin::symmetric(11.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(format!("• {label}")).color(color).strong());
+                    });
+
+                if let Some(child) = self.child.as_ref() {
+                    ui.label(
+                        RichText::new(format!("pid {}", child.id()))
+                            .monospace()
+                            .size(12.0)
+                            .color(MUTED),
+                    );
+                }
+            });
+        });
+    }
+
+    fn config_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Configuração").size(17.0).strong());
+        ui.add_space(4.0);
+
+        ui.label(RichText::new("Dispositivo ADB").size(12.0).color(MUTED));
+        let selected_text = match self.selected_serial.as_ref() {
+            Some(serial) => self
+                .devices
+                .iter()
+                .find(|device| &device.serial == serial)
+                .map(Device::label)
+                .unwrap_or_else(|| serial.clone()),
+            None => "Automático (primeiro dispositivo)".to_string(),
+        };
+        let choices = std::iter::once((None, "Automático (primeiro dispositivo)".to_string()))
+            .chain(
+                self.devices
+                    .iter()
+                    .map(|device| (Some(device.serial.clone()), device.label())),
+            )
+            .collect::<Vec<_>>();
+
+        let mut refresh = false;
+        egui::ComboBox::from_id_salt("device_combo")
+            .width(ui.available_width())
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                for (serial, label) in &choices {
+                    let selected = self.selected_serial.as_ref() == serial.as_ref();
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.selected_serial = serial.clone();
+                        ui.close_menu();
+                    }
+                }
+            });
+
+        ui.horizontal(|ui| {
+            if ui.button("Atualizar").clicked() {
+                refresh = true;
+            }
+            if self.refreshing_devices {
+                ui.spinner();
+                ui.label(RichText::new("consultando adb…").size(11.0).color(MUTED));
+            } else if self.devices.is_empty() {
+                ui.label(
+                    RichText::new("nenhum dispositivo listado")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+        });
+        if let Some(err) = &self.devices_error {
+            ui.label(RichText::new(err).size(11.0).color(RED));
+        }
+        if refresh {
+            self.refresh_devices();
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Caminho v4l2").size(12.0).color(MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.v4l2)
+                .desired_width(f32::INFINITY)
+                .hint_text("/dev/video10"),
+        );
+
+        ui.label(
+            RichText::new("Modo (opcional)")
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.mode)
+                .desired_width(f32::INFINITY)
+                .hint_text("ex.: 1920x1080@30:hevc"),
+        );
+        let modes = self.modes.clone();
+        let selected_mode = if self.mode.trim().is_empty() {
+            "Automático (sem --mode)".to_string()
+        } else {
+            self.mode.clone()
+        };
+        if modes.is_empty() {
+            ui.label(
+                RichText::new("Modos aparecem após o handshake do daemon.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+        } else {
+            egui::ComboBox::from_id_salt("mode_combo")
+                .width(ui.available_width())
+                .selected_text(selected_mode)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.mode.trim().is_empty(), "Automático (sem --mode)")
+                        .clicked()
+                    {
+                        self.mode.clear();
+                        ui.close_menu();
+                    }
+                    for mode in &modes {
+                        if ui
+                            .selectable_label(self.mode == *mode, mode)
+                            .clicked()
+                        {
+                            self.mode = mode.clone();
+                            ui.close_menu();
+                        }
+                    }
+                });
+        }
+
+        ui.add_space(4.0);
+        ui.checkbox(&mut self.launch, "Abrir app no celular (--launch)");
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(RichText::new("Executáveis").size(14.0).strong());
+        ui.label(RichText::new("Binário do daemon").size(12.0).color(MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.daemon_path)
+                .desired_width(f32::INFINITY)
+                .hint_text("camifyd"),
+        );
+        ui.label(RichText::new("Viewer").size(12.0).color(MUTED));
+        ui.add(
+            egui::TextEdit::singleline(&mut self.viewer_path)
+                .desired_width(f32::INFINITY)
+                .hint_text("../scripts/view.sh"),
+        );
+        ui.label(
+            RichText::new("Caminhos relativos usam a pasta desktop/.")
+                .size(10.5)
+                .color(MUTED),
+        );
+
+        ui.add_space(10.0);
+        let can_start = self.child.is_none();
+        let can_stop = self.child.is_some() && self.stop_deadline.is_none();
+
+        let mut start = false;
+        let mut stop = false;
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new("▶  Iniciar").strong())
+                .fill(Color32::from_rgb(38, 92, 62))
+                .min_size(egui::vec2(128.0, 34.0));
+            if ui.add_enabled(can_start, button).clicked() {
+                start = true;
+            }
+            let button = egui::Button::new(RichText::new("■  Parar").strong())
+                .fill(Color32::from_rgb(104, 43, 43))
+                .min_size(egui::vec2(112.0, 34.0));
+            if ui.add_enabled(can_stop, button).clicked() {
+                stop = true;
+            }
+        });
+        let viewer = egui::Button::new(RichText::new("Abrir viewer").strong())
+            .min_size(egui::vec2(ui.available_width(), 30.0));
+        if ui.add(viewer).clicked() {
+            self.open_viewer();
+        }
+
+        if let Some(err) = &self.last_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(11.5).color(RED));
+        }
+
+        if start {
+            self.start_daemon();
+        }
+        if stop {
+            self.stop_daemon();
+        }
+    }
+
+    fn status_ui(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Status ao vivo").size(17.0).strong());
+            ui.add_space(4.0);
+            if let Some(at) = self.stats_at {
+                let age = at.elapsed().as_secs_f32();
+                ui.label(
+                    RichText::new(format!("última amostra há {age:.0} s"))
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("aguardando [stats]…")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (text, color) = match self.state {
+                    RunState::Connected => ("• conectado", GREEN),
+                    RunState::Reconnecting => ("• reconectando", ORANGE),
+                    RunState::Starting => ("• iniciando", YELLOW),
+                    RunState::Stopping => ("• parando", YELLOW),
+                    RunState::Stopped => ("• parado", MUTED),
+                };
+                ui.label(RichText::new(text).size(12.0).color(color));
+            });
+        });
+
+        ui.add_space(2.0);
+        let rx = self
+            .stats
+            .rx
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "--".to_string());
+        let decoded = self
+            .stats
+            .decoded
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "--".to_string());
+        let stale = self
+            .stats
+            .stale
+            .map(|value| format!("{value} ms"))
+            .unwrap_or_else(|| "--".to_string());
+        let rtt = self
+            .stats
+            .rtt_ms
+            .map(|value| format!("{value:.1} ms"))
+            .unwrap_or_else(|| "--".to_string());
+        ui.label(
+            RichText::new(format!(
+                "rx {rx}  •  decodificados {decoded}  •  idade {stale}  •  rtt {rtt}"
+            ))
+            .size(11.0)
+            .color(MUTED),
+        );
+
+        ui.add_space(8.0);
+
+        let fps = self
+            .stats
+            .fps
+            .map(|value| format!("{value:.1} fps"))
+            .unwrap_or_else(|| "--".to_string());
+        let mbps = self
+            .stats
+            .mbps
+            .map(|value| format!("{value:.2} Mbps"))
+            .unwrap_or_else(|| "--".to_string());
+        let drops_value = self.stats.drops.unwrap_or(0);
+        let drops = self
+            .stats
+            .drops
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "--".to_string());
+        let p50 = self
+            .stats
+            .p50_ms
+            .map(|value| format!("{value:.1} ms"))
+            .unwrap_or_else(|| "--".to_string());
+        let p95 = self
+            .stats
+            .p95_ms
+            .map(|value| format!("{value:.1} ms"))
+            .unwrap_or_else(|| "--".to_string());
+        let decode = self
+            .stats
+            .decode_ms
+            .map(|value| format!("{value:.2} ms"))
+            .unwrap_or_else(|| "--".to_string());
+
+        let mode = if self.handshake.mode.is_empty() {
+            "--".to_string()
+        } else {
+            self.handshake.mode.clone()
+        };
+        let codec = if self.handshake.codec.is_empty() {
+            "codec desconhecido".to_string()
+        } else {
+            self.handshake.codec.clone()
+        };
+        let resolution = if self.handshake.resolution.is_empty() {
+            "--".to_string()
+        } else {
+            self.handshake.resolution.clone()
+        };
+        let sink = if self.handshake.sink.is_empty() {
+            self.v4l2.clone()
+        } else {
+            self.handshake.sink.clone()
+        };
+        let sink_format = self
+            .handshake
+            .sink_format
+            .split_whitespace()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (link_value, link_detail) = match self.handshake.link.split_once("->") {
+            Some((left, right)) => (left.trim().to_string(), right.trim().to_string()),
+            None if self.handshake.link.is_empty() => ("--".to_string(), String::new()),
+            None => (self.handshake.link.clone(), String::new()),
+        };
+        let camera = if self.handshake.camera.is_empty() {
+            "--".to_string()
+        } else {
+            self.handshake.camera.clone()
+        };
+
+        let cards = vec![
+            CardData {
+                title: "FPS",
+                value: fps,
+                detail: format!("rx {rx}"),
+                accent: if self.stats.fps.unwrap_or(0.0) > 1.0 {
+                    GREEN
+                } else {
+                    MUTED
+                },
+            },
+            CardData {
+                title: "BITRATE",
+                value: mbps,
+                detail: "throughput do vídeo".to_string(),
+                accent: ACCENT,
+            },
+            CardData {
+                title: "QUEDAS",
+                value: drops,
+                detail: "frames descartados".to_string(),
+                accent: if drops_value > 0 { RED } else { GREEN },
+            },
+            CardData {
+                title: "LATÊNCIA P50",
+                value: p50,
+                detail: "sensor -> host".to_string(),
+                accent: GREEN,
+            },
+            CardData {
+                title: "LATÊNCIA P95",
+                value: p95,
+                detail: format!("rtt {rtt}"),
+                accent: if self.stats.p95_ms.unwrap_or(0.0) > 150.0 {
+                    ORANGE
+                } else {
+                    ACCENT
+                },
+            },
+            CardData {
+                title: "DECODE",
+                value: decode,
+                detail: "ffmpeg / frame".to_string(),
+                accent: ACCENT,
+            },
+            CardData {
+                title: "MODO",
+                value: mode,
+                detail: codec,
+                accent: ACCENT,
+            },
+            CardData {
+                title: "RESOLUÇÃO",
+                value: resolution,
+                detail: "origem no celular".to_string(),
+                accent: ACCENT,
+            },
+            CardData {
+                title: "SINK",
+                value: sink,
+                detail: if sink_format.is_empty() {
+                    "v4l2loopback".to_string()
+                } else {
+                    sink_format
+                },
+                accent: ACCENT,
+            },
+            CardData {
+                title: "LINK",
+                value: link_value,
+                detail: link_detail,
+                accent: ACCENT,
+            },
+            CardData {
+                title: "CÂMERA",
+                value: camera,
+                detail: "câmera ativa".to_string(),
+                accent: ACCENT,
+            },
+            CardData {
+                title: "RECEBIDOS",
+                value: rx,
+                detail: format!("decodificados {decoded}"),
+                accent: ACCENT,
+            },
+        ];
+
+        for row in cards.chunks(3) {
+            ui.add_space(2.0);
+            ui.columns(3, |columns| {
+                for (column, card) in columns.iter_mut().zip(row) {
+                    card_widget(column, card);
+                }
+            });
+        }
+    }
+
+    fn log_ui(&mut self, ui: &mut egui::Ui) {
+        let mut clear = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Log").size(17.0).strong());
+            ui.label(
+                RichText::new(format!("{} / {LOG_LIMIT} linhas", self.log.len()))
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Limpar").clicked() {
+                    clear = true;
+                }
+                ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+            });
+        });
+        if clear {
+            self.log.clear();
+        }
+        ui.separator();
+
+        egui::ScrollArea::both()
+            .id_salt("log_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(self.auto_scroll)
+            .show(ui, |ui| {
+                for line in &self.log {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&line.text)
+                                .monospace()
+                                .size(11.5)
+                                .color(line.kind.color()),
+                        )
+                        .selectable(true)
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                }
+            });
+    }
+}
+
+impl eframe::App for CamifyApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Mantém a UI viva para drenar o canal e atualizar a idade do stats.
+        ctx.request_repaint_after(Duration::from_millis(100));
+
+        self.drain_events();
+        self.poll_processes();
+
+        egui::TopBottomPanel::top("header")
+            .frame(
+                egui::Frame::none()
+                    .fill(HEADER_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| self.header_ui(ui));
+
+        // O painel de configuração ocupa toda a altura restante; o log fica
+        // só na coluna da direita, para que os botões não fiquem escondidos.
+        egui::SidePanel::left("config")
+            .resizable(false)
+            .exact_width(360.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(20, 23, 29))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.config_ui(ui));
+            });
+
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(220.0)
+            .min_height(120.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(14, 16, 20))
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+            )
+            .show(ctx, |ui| self.log_ui(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.status_ui(ui));
+            });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_daemon_blocking();
+    }
+}
+
+impl Drop for CamifyApp {
+    fn drop(&mut self) {
+        self.shutdown_daemon_blocking();
+    }
+}
+
+fn classify_line(text: &str, stderr: bool) -> LogKind {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[reconexão]") {
+        LogKind::Warn
+    } else if trimmed.starts_with("[stats]") {
+        LogKind::Info
+    } else if stderr
+        || trimmed.contains("erro")
+        || trimmed.contains("falha")
+        || trimmed.contains("Falha")
+        || trimmed.contains("panic")
+    {
+        LogKind::Error
+    } else if trimmed.starts_with("[gui]") || trimmed.starts_with("[link]") {
+        LogKind::Info
+    } else {
+        LogKind::Normal
+    }
+}
+
+fn card_widget(ui: &mut egui::Ui, card: &CardData) {
+    egui::Frame::none()
+        .fill(CARD_BG)
+        .stroke(egui::Stroke::new(1.0_f32, BORDER))
+        .rounding(egui::Rounding::same(8.0))
+        .inner_margin(egui::Margin::same(9.0))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.set_min_height(56.0);
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(card.title).size(10.0).strong().color(MUTED));
+            ui.add_space(2.0);
+            let size = if card.value.chars().count() > 18 {
+                16.0
+            } else {
+                22.0
+            };
+            ui.label(
+                RichText::new(ellipsize(&card.value, 32))
+                    .size(size)
+                    .strong()
+                    .color(card.accent),
+            );
+            if !card.detail.is_empty() {
+                ui.add_space(1.0);
+                ui.label(
+                    RichText::new(ellipsize(&card.detail, 38))
+                        .size(10.5)
+                        .color(MUTED),
+                );
+            }
+        });
+}
+
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    output.push('…');
+    output
+}

@@ -41,6 +41,17 @@ camifyd --mode 640x480@30:raw      # menor latência / menor qualidade
 camifyd --mode 1920x1080@30:h264   # padrão
 ```
 
+## GUI desktop
+
+```bash
+cd desktop
+cargo build --release -p camify-gui
+./target/release/camify-gui
+```
+
+A janela mostra dispositivos ADB, caminho v4l2, modo, botões Iniciar/Parar,
+Abrir viewer, cards de fps/bitrate/latência/drops e o log do daemon.
+
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática
 no host está no roadmap do M2).

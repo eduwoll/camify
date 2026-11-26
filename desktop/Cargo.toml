@@ -1,6 +1,6 @@
-# Workspace do daemon desktop do Camify.
-# Sem dependências externas: apenas a biblioteca padrão do Rust e
-# os dois crates locais do próprio workspace.
+# Workspace do desktop do Camify.
+# O daemon (camify-core/camify-cli) usa apenas a biblioteca padrão.
+# A GUI (camify-gui) usa eframe/egui para a janela nativa.
 [workspace]
-members = ["crates/camify-core", "crates/camify-cli"]
+members = ["crates/camify-core", "crates/camify-cli", "crates/camify-gui"]
 resolver = "2"
