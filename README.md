@@ -55,6 +55,21 @@ scripts/   setup, build, v4l2loopback
 docs/      medições e decisões
 ```
 
+## Problemas comuns
+
+- **A câmera não aparece / erro `VIDIOC_S_FMT ... Invalid argument`**: o
+  v4l2loopback ficou em estado inconsistente (geralmente após matar o daemon
+  durante a escrita). Recarregue o módulo:
+
+  ```bash
+  ./scripts/reset-v4l2loopback.sh   # usa pkexec
+  ```
+
+- **Imagem girada**: monte o celular na horizontal. A rotação automática no
+  host ainda não está implementada (M2).
+- **Cheese não lista a Camify**: feche e reabra o Cheese com o daemon já
+  rodando; no Chrome, selecione a câmera "Camify" na página de teste.
+
 ## Limitações conhecidas
 
 - S20 FE expõe no máximo 1080p30 no Camera2; 60 fps não existe nesse aparelho.
