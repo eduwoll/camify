@@ -35,6 +35,10 @@ const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 /// `/dev/video10`, então Chrome/ffplay/Cheese não ficam presos a um formato.
 const SINK_WIDTH: u32 = 1920;
 const SINK_HEIGHT: u32 = 1080;
+
+/// Frames raw que chegam mais velhos que isso são descartados no host.
+/// Sem isso, o backlog de adb/TCP + ffmpeg faz a latência crescer sem parar.
+const RAW_MAX_AGE_US: i128 = 1_000_000;
 /// Limite de sanidade para o CSD (SPS/PPS).
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
@@ -614,6 +618,15 @@ fn effective_link_bytes(speed_mbps: Option<u32>) -> u64 {
     }
 }
 
+/// Raw é independente por frame; descartar um atrasado não quebra o decode.
+fn raw_frame_is_stale(clock: &ClockOffset, header: &FrameHeader) -> bool {
+    if !clock.has_sample() || header.pts_us == 0 {
+        return false;
+    }
+    let age = unix_us() as i128 - clock.to_host(header.pts_us) as i128;
+    age > RAW_MAX_AGE_US && age < 5_000_000
+}
+
 /// Calcula o tamanho de um frame NV12 compacto (`w*h*3/2`).
 ///
 /// NV12 exige dimensões pares e positivas. Erros são devolvidos como texto
@@ -877,6 +890,7 @@ struct Metrics {
     video_frames: AtomicU64,
     video_bytes: AtomicU64,
     drops: AtomicU64,
+    stale: AtomicU64,
     output_frames: AtomicU64,
     /// CPU (utime+stime) do ffmpeg acumulada por frame decodificado, em µs.
     decode_us: AtomicU64,
@@ -894,6 +908,7 @@ impl Metrics {
             video_frames: AtomicU64::new(0),
             video_bytes: AtomicU64::new(0),
             drops: AtomicU64::new(0),
+            stale: AtomicU64::new(0),
             output_frames: AtomicU64::new(0),
             decode_us: AtomicU64::new(0),
             decode_frames: AtomicU64::new(0),
@@ -1139,6 +1154,11 @@ fn reader_loop(
                             break;
                         }
 
+                        if raw_frame_is_stale(&clock, &header) {
+                            metrics.stale.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
                         if let Err(err) = sink.write_frame(&payload) {
                             fail(
                                 &stop,
@@ -1177,6 +1197,10 @@ fn reader_loop(
                                 format!("{message} ({width}x{height}); encerrando"),
                             );
                             break;
+                        }
+                        if raw_frame_is_stale(&clock, &header) {
+                            metrics.stale.fetch_add(1, Ordering::Relaxed);
+                            continue;
                         }
                         if let Err(err) = ffmpeg_in.write_all(&payload) {
                             fail(
@@ -1420,6 +1444,7 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, codec: StreamCodec) {
         StreamCodec::Raw => String::new(),
     };
 
+    let stale = metrics.stale.load(Ordering::Relaxed);
     let rtt = if metrics.clock_ready.load(Ordering::Relaxed) {
         Some(metrics.rtt_us.load(Ordering::Relaxed) as f64 / 1000.0)
     } else {
@@ -1428,7 +1453,7 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, codec: StreamCodec) {
 
     println!(
         "[stats] {:5.1} fps | {:7.2} Mbps | rx {received} | {label} {output} | \
-         quedas {drops} | lat p50 {} p95 {}{decode} | rtt {}",
+         quedas {drops} | idade {stale} | lat p50 {} p95 {}{decode} | rtt {}",
         fps,
         kbps / 1000.0,
         format_ms(p50),

@@ -53,6 +53,18 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## 720p raw: 30 fps x 24 fps (2026-11-26)
+
+| Modo | Banda | fps | p50 | Comportamento |
+|---|---|---|---|---|
+| 1280x720@30 raw | 41,5 MB/s | ~29 | 327 ms e subindo | satura o USB 2.0; backlog em adb/TCP |
+| 1280x720@24 raw | 33,2 MB/s | 24 | **145 ms estável** | cabe no link; fila 0 |
+
+O link USB 2.0 do A57 entrega ~40 MB/s. Em 30 fps o modo pede 41,5 MB/s;
+o excedente enche os buffers de adb/TCP e a latência cresce. O descarte no
+host não drena esses buffers. Em 24 fps (33,2 MB/s) sobra margem, a latência
+estabiliza e não há quedas. Em USB 3.0, 30/60 fps raw são viáveis.
+
 ## Raw em todas as resoluções (2026-11-26)
 
 - O app lista **todos** os tamanhos `YUV_420_888` da câmera até 1920x1080

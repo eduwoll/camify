@@ -68,8 +68,9 @@ docs/      medições e decisões
 - **Raw em qualquer resolução até 1080p**: a lista mostra a banda prevista
   (MB/s) e um aviso quando ela excede o link estimado. Em USB 2.0 o host
   informa ~25 MB/s; acima disso, frames podem ser perdidos.
-- **720p raw**: existe na lista, mas exige ~41,5 MB/s; satura o USB 2.0 e
-  fica com latência pior que H.264 1080p. Use USB 3.0 para esse modo.
+- **720p raw**: em USB 2.0 use **24 fps** (33,2 MB/s), que cabe no link e
+  fica estável (~145 ms). O modo de 30 fps pede 41,5 MB/s, satura o link e a
+  latência cresce; use USB 3.0 para 30/60 fps raw.
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.

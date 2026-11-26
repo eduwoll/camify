@@ -56,6 +56,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Fila de vídeo latest-frame-wins + descarte por idade (sem backlog)
 - [x] Trocar de câmera em runtime sem derrubar o socket/encoder
 - [x] Raw em todas as resoluções YUV até 1080p + aviso de banda
+- [x] Raw 720p a 24 fps para caber no USB 2.0 (30 fps satura o link)
 - [x] Modo raw NV12 (640×480 no S20 FE; 960×540 não é exposto pela câmera frontal)
 - [x] Troca de modo em runtime (reinício controlado do encoder)
 - [ ] Rotação/orientação da imagem (host ou app)

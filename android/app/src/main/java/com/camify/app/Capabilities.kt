@@ -98,6 +98,8 @@ object Capabilities {
 
     /** 60 primeiro; 30 como fallback. */
     private val FPS_CANDIDATES = listOf(60, 30)
+    /** Raw em USB 2.0: 24 fps cabe em 720p (33 MB/s); 30 fps satura o link. */
+    private val RAW_FPS_CANDIDATES = listOf(60, 30, 24)
 
     private data class AvcEncoder(
         val caps: MediaCodecInfo.VideoCapabilities,
@@ -247,7 +249,7 @@ object Capabilities {
                 if (cameraFps > 0) cameraFps else aeMax.toDouble(),
                 aeMax.toDouble()
             )
-            for (fps in FPS_CANDIDATES) {
+            for (fps in RAW_FPS_CANDIDATES) {
                 if (fps > maxFps) continue
                 raw.add(Mode(w, h, fps, rawBitrate(w, h, fps), Codec.RAW))
             }
