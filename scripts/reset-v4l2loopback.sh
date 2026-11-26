@@ -6,7 +6,7 @@ set -euo pipefail
 
 VIDEO_NR="${VIDEO_NR:-10}"
 LABEL="${LABEL:-Camify}"
-CMD="modprobe -r v4l2loopback 2>/dev/null; modprobe v4l2loopback video_nr=${VIDEO_NR} card_label=${LABEL} exclusive_caps=1 max_buffers=4"
+CMD="modprobe -r v4l2loopback 2>/dev/null; modprobe v4l2loopback video_nr=${VIDEO_NR} card_label=${LABEL} exclusive_caps=1 max_buffers=2"
 
 if [ "$(id -u)" -eq 0 ]; then
   sh -c "$CMD"

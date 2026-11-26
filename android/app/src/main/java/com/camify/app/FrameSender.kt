@@ -67,6 +67,10 @@ class FrameSender(
     @Volatile private var lastCsd: ByteArray? = null
     /** Enquanto now < pauseUntilUs, o vídeo é descartado para drenar o link. */
     @Volatile private var pauseUntilUs = 0L
+    /** Limite de fps de envio para não encher o link (0 = sem limite). */
+    @Volatile private var maxFpsCap = 0
+    /** Próximo instante permitido (token bucket) para o cap de fps. */
+    private var nextVideoSendUs = 0L
 
     private var acceptThread: Thread? = null
     private var writerThread: Thread? = null
@@ -92,6 +96,20 @@ class FrameSender(
         if (Clock.elapsedUs() < pauseUntilUs) {
             Status.framesDropped++
             return
+        }
+        val cap = maxFpsCap
+        if (cap > 0) {
+            val now = Clock.elapsedUs()
+            val intervalUs = 1_000_000L / cap
+            if (nextVideoSendUs == 0L) {
+                nextVideoSendUs = now + intervalUs
+            } else if (now < nextVideoSendUs) {
+                Status.framesDropped++
+                return
+            } else {
+                // Acumula o crédito, mas nunca deixa passar mais de um frame.
+                nextVideoSendUs = maxOf(nextVideoSendUs + intervalUs, now)
+            }
         }
         val flags = if (keyframe) Protocol.FLAG_KEYFRAME else 0
         val frame = OutFrame(
@@ -391,7 +409,14 @@ class FrameSender(
                     val text = String(payload, Charsets.UTF_8)
                     for (line in text.lineSequence()) {
                         val trimmed = line.trim()
-                        if (trimmed.startsWith("pause=")) {
+                        if (trimmed.startsWith("rate=")) {
+                            val fps = trimmed.removePrefix("rate=")
+                                .substringBefore(' ').toIntOrNull() ?: 0
+                            if (fps in 0..120) {
+                                maxFpsCap = fps
+                                Log.d("Camify", "rate cap ${fps} fps")
+                            }
+                        } else if (trimmed.startsWith("pause=")) {
                             val ms = trimmed.removePrefix("pause=")
                                 .substringBefore(' ').toLongOrNull() ?: 0L
                             if (ms in 1..5000) {

@@ -53,6 +53,30 @@ Observações:
 Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
 Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 
+## Rate cap por link (2026-11-26)
+
+O host calcula o fps máximo para raw a partir da banda do link e do tamanho do
+frame:
+
+```
+cap = (40 MB/s / (W*H*3/2)) * 0,9
+```
+
+- 720p: 28 fps → 38,7 MB/s, abaixo do link;
+- 1080p: 12 fps → 37,3 MB/s;
+- 640x480: 30 fps (sem cap).
+
+O app usa um token bucket e descarta o excedente uniformemente, sem encher
+adb/TCP e **sem pausas**. Medição com 720p30 raw no A57:
+
+| Cenário | p50 | Observação |
+|---|---|---|
+| app→host, sem viewer | ~108 ms | 28 fps, 0 quedas |
+| com viewer (`-framedrop`, max_buffers=2) | ~160 ms | viewer adiciona ~50 ms |
+| 720p24 raw | ~145 ms | sem cap, mais suave |
+
+O `pause=500` continua como último recurso se a idade passar de 250 ms.
+
 ## Flow control de frames raw (2026-11-26)
 
 Quando um frame chega com idade >250 ms, o host envia `pause=500` pelo canal de
@@ -191,7 +215,7 @@ baixa latência e para links USB 3.0 no futuro.
 
 ## Sink v4l2loopback (2026-11-26)
 
-- Módulo: `v4l2loopback video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=4`.
+- Módulo: `v4l2loopback video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=2`.
 - Formato anunciado: `nv12 1920x1080` (confirmado por `ffmpeg -list_formats`).
 - `ffmpeg` capturou 1 frame → PNG 1920x1080 válido (imagem real da câmera).
 - GStreamer (`v4l2src num-buffers=30 ! fakesink`) consumiu 30 buffers sem erro.

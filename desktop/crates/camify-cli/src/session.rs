@@ -389,6 +389,16 @@ fn run_stream(
             usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
         ),
     );
+
+    // Raw: limita o fps de envio à taxa que o link suporta. O app descarta o
+    // excedente uniformemente, sem encher adb/TCP e sem pausas.
+    if codec == StreamCodec::Raw {
+        let frame_bytes = width as u64 * height as u64 * 3 / 2;
+        let cap = (cap_bytes_per_sec(usb_speed) / frame_bytes.max(1))
+            .clamp(1, fps as u64);
+        send_text(&tx, &format!("rate={cap}"));
+        println!("[rate] raw cap {cap} fps (frame {frame_bytes} B)");
+    }
     let mut threads = ThreadPool::new();
     let mut spawned = true;
 
@@ -612,6 +622,16 @@ fn usb_speed_mbps(serial: Option<&str>) -> Option<u32> {
         return Some(speed.round() as u32);
     }
     None
+}
+
+/// Capacidade usada para limitar o fps de raw (mais otimista que o aviso).
+fn cap_bytes_per_sec(speed_mbps: Option<u32>) -> u64 {
+    match speed_mbps.unwrap_or(0) {
+        s if s >= 20_000 => 1_200_000_000,
+        s if s >= 10_000 => 700_000_000,
+        s if s >= 5_000 => 350_000_000,
+        _ => 40_000_000, // USB 2.0 medido no A57
+    }
 }
 
 /// Banda efetiva conservadora para o aviso de raw no app.

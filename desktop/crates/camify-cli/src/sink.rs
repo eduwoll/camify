@@ -281,7 +281,7 @@ fn sfmt_error(path: &str, err: &io::Error) -> String {
          ./scripts/v4l2loopback.sh\n  \
          ou, manualmente:\n    \
          pkexec modprobe v4l2loopback video_nr=10 card_label=Camify \
-         exclusive_caps=1 max_buffers=4",
+         exclusive_caps=1 max_buffers=2",
         err.raw_os_error().unwrap_or(-1)
     )
 }

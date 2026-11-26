@@ -6,7 +6,7 @@ set -euo pipefail
 VIDEO_NR="${VIDEO_NR:-10}"
 LABEL="${LABEL:-Camify}"
 DEV="/dev/video${VIDEO_NR}"
-CMD="modprobe v4l2loopback video_nr=${VIDEO_NR} card_label=${LABEL} exclusive_caps=1 max_buffers=4"
+CMD="modprobe v4l2loopback video_nr=${VIDEO_NR} card_label=${LABEL} exclusive_caps=1 max_buffers=2"
 
 if [ -e "$DEV" ]; then
   echo "OK: $DEV já existe"
