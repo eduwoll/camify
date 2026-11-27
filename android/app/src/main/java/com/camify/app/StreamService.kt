@@ -39,6 +39,8 @@ class StreamService : Service() {
     private var source: VideoSource? = null
     private var cameraId: String = "0"
     private var stopping = false
+    /** Câmeras enumeradas no início; o handshake anuncia todas à GUI. */
+    private var cameras: List<CameraInfo> = emptyList()
 
     /** Serializa start/stop/troca de modo numa única thread de controle. */
     private val transitionLock = Any()
@@ -81,6 +83,10 @@ class StreamService : Service() {
         destroyed = true
         // Espera uma transição em andamento e garante a limpeza.
         synchronized(transitionLock) {
+            // Se o serviço foi encerrado sem passar por `stopEverything`
+            // (ex.: sistema matando o processo), avisa o host para ele não
+            // ficar tentando reconectar um stream que não existe mais.
+            if (!stopping) sender?.sendTextNow(Protocol.CMD_STOPPED)
             releaseStream()
             Status.running = false
             Status.modeId = ""
@@ -124,6 +130,7 @@ class StreamService : Service() {
         if (!enterForeground("Iniciando câmera…")) return
         if (!checkCameraPermission()) return
 
+        refreshCameras()
         val camera = resolveCamera(requestedCamera) ?: run {
             fail("Nenhuma câmera disponível")
             return
@@ -260,7 +267,12 @@ class StreamService : Service() {
             facing = camera.facing.wire,
             mode = mode,
             modes = camera.modes,
+            cameras = cameras.map { it.id to it.label },
             onKeyframeRequest = { source?.requestKeyframe() },
+            onStopRequest = {
+                // A GUI desktop pediu para parar: não devolve `stopped`.
+                submit { stopEverything(notifyHost = false) }
+            },
             onError = { message ->
                 // Serializa a falha com stop/troca; erros antigos são ignorados.
                 submit {
@@ -336,12 +348,16 @@ class StreamService : Service() {
         return false
     }
 
-    private fun resolveCamera(id: String): CameraInfo? {
-        val cameras = try {
+    private fun refreshCameras() {
+        cameras = try {
             Capabilities.enumerate(this)
         } catch (_: Throwable) {
             emptyList()
         }
+    }
+
+    private fun resolveCamera(id: String): CameraInfo? {
+        if (cameras.isEmpty()) refreshCameras()
         return cameras.firstOrNull { it.id == id } ?: cameras.firstOrNull()
     }
 
@@ -385,13 +401,16 @@ class StreamService : Service() {
         Status.latencyMs = -1
     }
 
-    private fun stopEverything() {
+    private fun stopEverything(notifyHost: Boolean = true) {
         if (stopping) return
         stopping = true
         generation++
         Status.running = false
         Status.modeId = ""
         Status.cameraId = ""
+
+        // Avisa o daemon que o app parou, para a GUI refletir o mesmo estado.
+        if (notifyHost) sender?.sendTextNow(Protocol.CMD_STOPPED)
 
         releaseStream()
 

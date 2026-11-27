@@ -28,7 +28,11 @@ class FrameSender(
     private val facing: String,
     private val mode: Mode,
     private val modes: List<Mode>,
+    /** Todas as câmeras do aparelho: (id, rótulo) para a GUI. */
+    private val cameras: List<Pair<String, String>>,
     private val onKeyframeRequest: () -> Unit,
+    /** O host pediu para encerrar a transmissão (comando TEXT `stop`). */
+    private val onStopRequest: () -> Unit,
     private val onError: (String) -> Unit
 ) {
     companion object {
@@ -64,6 +68,8 @@ class FrameSender(
     @Volatile private var running = false
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var clientSocket: Socket? = null
+    /** Saída do cliente atual, para textos que precisam sair na hora. */
+    @Volatile private var clientOut: OutputStream? = null
     @Volatile private var lastCsd: ByteArray? = null
     /** Enquanto now < pauseUntilUs, o vídeo é descartado para drenar o link. */
     @Volatile private var pauseUntilUs = 0L
@@ -174,6 +180,32 @@ class FrameSender(
         }
     }
 
+    /**
+     * Envia um texto imediatamente, sem passar pela fila. Usado no aviso
+     * `stopped`, que precisa sair antes de o socket ser fechado.
+     */
+    fun sendTextNow(text: String) {
+        if (!running) return
+        val output = clientOut ?: return
+        val payload = text.toByteArray(Charsets.UTF_8)
+        val header = Protocol.header(
+            type = Protocol.TYPE_TEXT,
+            payloadSize = payload.size,
+            format = Protocol.FORMAT_NONE,
+            width = mode.w,
+            height = mode.h
+        )
+        synchronized(writeLock) {
+            runCatching {
+                output.write(header)
+                output.write(payload)
+                output.flush()
+            }.onFailure {
+                closeQuietly(clientSocket)
+            }
+        }
+    }
+
     @Synchronized
     fun stop() {
         if (!running && serverSocket == null && clientSocket == null) return
@@ -183,6 +215,7 @@ class FrameSender(
         serverSocket = null
         closeQuietly(clientSocket)
         clientSocket = null
+        clientOut = null
         videoQueue.clear()
         controlQueue.clear()
 
@@ -269,6 +302,7 @@ class FrameSender(
             }
 
             Status.clientConnected = true
+            clientOut = out
 
             // Modos com encoder (H.264/HEVC/MPEG-4) reenviam o CSD ao conectar.
             if (mode.codec != Codec.RAW) {
@@ -302,7 +336,10 @@ class FrameSender(
             // Conexão caiu; limpeza no finally.
         } finally {
             Status.clientConnected = false
-            if (clientSocket === socket) clientSocket = null
+            if (clientSocket === socket) {
+                clientSocket = null
+                clientOut = null
+            }
             videoQueue.clear()
             controlQueue.clear()
             closeQuietly(socket)
@@ -327,7 +364,8 @@ class FrameSender(
         bitrate = mode.bitrate,
         codec = mode.codec.handshake,
         mode = mode.token,
-        modes = modes.map { it.token }.distinct()
+        modes = modes.map { it.token }.distinct(),
+        cameras = cameras
     )
 
     private fun writerLoop(socket: Socket, out: OutputStream) {
@@ -436,6 +474,9 @@ class FrameSender(
                             )
                         ) {
                             runCatching { onKeyframeRequest() }
+                        } else if (trimmed.equals(Protocol.CMD_STOP, ignoreCase = true)) {
+                            Log.d("Camify", "stop solicitado pelo host")
+                            runCatching { onStopRequest() }
                         }
                     }
                 }

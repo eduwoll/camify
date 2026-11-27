@@ -22,8 +22,10 @@ OPÇÕES:
     --v4l2 <DISPOSITIVO>
                        Sink v4l2loopback (padrão: /dev/video10)
     --device <SERIAL>  Serial do aparelho para `adb -s <SERIAL>`
+    --probe            Consulta câmeras e modos sem iniciar o stream
     --dry-run          Processa e descarta os frames (não abre o v4l2)
     --launch           Inicia o app Camify no celular com autostart
+    --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
     --mode <ID>        Reinicia o app num modo específico (ex.:
                        640x480@30:raw ou 1920x1080@30:h264)
     -h, --help         Mostra esta ajuda
@@ -33,6 +35,7 @@ EXEMPLOS:
     camifyd --v4l2 /dev/video10 --device R58M123ABC
     camifyd --launch --dry-run
     camifyd --mode 640x480@30:raw --dry-run
+    camifyd --probe --device R58M123ABC
 
 O módulo v4l2loopback não é carregado automaticamente. Se o dispositivo
 não existir, rode:
@@ -46,6 +49,8 @@ pub struct Args {
     pub v4l2: String,
     pub dry_run: bool,
     pub launch: bool,
+    pub probe: bool,
+    pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
 }
@@ -64,6 +69,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         v4l2: DEFAULT_V4L2.to_string(),
         dry_run: false,
         launch: false,
+        probe: false,
+        camera: None,
         mode: None,
         device: None,
     };
@@ -75,6 +82,14 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "--dry-run" => args.dry_run = true,
             "--launch" => args.launch = true,
+            "--probe" => args.probe = true,
+            "--camera" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--camera exige um id (ex.: 0, 1)".to_string())?;
+                args.camera = Some(parse_camera(value)?);
+            }
             "--mode" => {
                 i += 1;
                 let value = raw
@@ -113,6 +128,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
                     args.v4l2 = parse_v4l2(value)?;
                 } else if let Some(value) = arg.strip_prefix("--device=") {
                     args.device = Some(parse_device(value)?);
+                } else if let Some(value) = arg.strip_prefix("--camera=") {
+                    args.camera = Some(parse_camera(value)?);
                 } else if arg.starts_with('-') {
                     return Err(format!("opção desconhecida: {arg}"));
                 } else {
@@ -153,6 +170,14 @@ fn parse_device(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn parse_camera(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--camera exige um id não vazio".to_string());
+    }
+    Ok(value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +196,8 @@ mod tests {
         assert_eq!(args.v4l2, "/dev/video10");
         assert!(!args.dry_run);
         assert!(!args.launch);
+        assert!(!args.probe);
+        assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
     }
@@ -190,14 +217,27 @@ mod tests {
             "--v4l2",
             "/dev/video11",
             "--device=ABC",
+            "--camera=1",
             "--dry-run",
             "--launch",
+            "--probe",
         ]);
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
         assert_eq!(args.device.as_deref(), Some("ABC"));
+        assert_eq!(args.camera.as_deref(), Some("1"));
         assert!(args.dry_run);
         assert!(args.launch);
+        assert!(args.probe);
+    }
+
+    #[test]
+    fn probe_sem_stream() {
+        let args = parse_ok(&["--probe", "--device", "ABC"]);
+        assert!(args.probe);
+        assert_eq!(args.device.as_deref(), Some("ABC"));
+        assert!(!args.launch);
+        assert!(!args.dry_run);
     }
 
     #[test]
@@ -206,6 +246,8 @@ mod tests {
         assert!(parse(vec!["--port".into(), "0".into()]).is_err());
         assert!(parse(vec!["--port".into(), "abc".into()]).is_err());
         assert!(parse(vec!["--v4l2".into(), "".into()]).is_err());
+        assert!(parse(vec!["--camera".into()]).is_err());
+        assert!(parse(vec!["--camera".into(), "  ".into()]).is_err());
         assert!(parse(vec!["--desconhecida".into()]).is_err());
         assert!(parse(vec!["sobrando".into()]).is_err());
     }

@@ -28,15 +28,19 @@ O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
 # 2. app Android
 ./scripts/build-android.sh
 ./scripts/install-android.sh
-# abra o Camify no celular e toque em "Iniciar"
 
-# 3. daemon
-cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10
+# 3. daemon (--launch abre o app no celular e inicia o streaming)
+cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10 --launch
 ```
 
-Para escolher o modo pelo desktop (o app é reiniciado no modo pedido):
+O app Android é somente um painel de status/estatísticas: quem inicia, para,
+escolhe a câmera e troca o modo é a GUI desktop (ou o `camifyd` com
+`--launch`/`--camera`/`--mode`).
+
+Para escolher câmera/modo pelo desktop (o app é reiniciado com a escolha):
 
 ```bash
+camifyd --camera 0 --mode 1920x1080@30:h264
 camifyd --mode 640x480@30:raw      # menor latência / menor qualidade
 camifyd --mode 1920x1080@30:h264   # padrão
 ```
@@ -61,16 +65,34 @@ cargo build --release -p camify-cli -p camify-gui
 A janela mostra dispositivos ADB, caminho v4l2, modo, botões Iniciar/Parar,
 Abrir viewer, cards de fps/bitrate/latência/drops e o log do daemon.
 
+Câmera e modo são apenas selecionáveis. Ao selecionar um aparelho, a GUI
+consulta as câmeras e os formatos disponíveis com `camifyd --probe` (via
+`adb reverse`), sem abrir a câmera nem iniciar o stream; a dropdown já vem
+populada antes do primeiro **Iniciar**. Trocar a câmera ou o modo com a
+transmissão ativa reinicia o streaming automaticamente: a câmera abre no modo
+padrão dela e o modo escolhido é aplicado em seguida. Iniciar e Parar
+controlam também o app no celular: parar na GUI encerra a transmissão lá, e se
+o app encerrar sozinho (erro ou ação na notificação) o daemon também para.
+
+Para depurar a sondagem sem abrir a GUI:
+
+```bash
+cd desktop
+cargo run --release -p camify-cli -- --probe --device R58M123ABC
+```
+
+O probe abre o app no celular só para enumerar Camera2 + MediaCodec; nenhum
+serviço de câmera é iniciado.
+
 Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.
 
 Ao trocar o aparelho ADB (desconectar um e conectar outro), a GUI detecta a
 mudança sozinha (consulta o `adb` a cada 2 s; **Atualizar** força na hora),
-descarta os modos do aparelho anterior e reinicia o daemon no novo aparelho,
-para repopular a dropdown de Modo com o handshake correto. Se o daemon não
-estiver rodando, os modos antigos apenas são limpos e voltam no próximo
-**Iniciar**.
+descarta os modos do aparelho anterior e consulta as capacidades do novo sem
+iniciar o stream. Se já houver transmissão ativa, o daemon é reiniciado no
+aparelho novo para carregar o handshake da sessão.
 
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática
@@ -96,9 +118,10 @@ docs/      medições e decisões
   ./scripts/reset-v4l2loopback.sh   # usa pkexec
   ```
 
-- **Raw em qualquer resolução até 1080p**: a lista mostra a banda prevista
-  (MB/s) e um aviso quando ela excede o link estimado. Em USB 2.0 o host
-  informa ~25 MB/s; acima disso, frames podem ser perdidos.
+- **Raw em qualquer resolução até 1080p**: a lista de modos da GUI mostra a
+  banda prevista (MB/s) e o app exibe um aviso quando ela excede o link
+  estimado. Em USB 2.0 o host informa ~25 MB/s; acima disso, frames podem ser
+  perdidos.
 - **Raw acima da banda do link**: o host limita o fps de envio (rate cap) e o
   app descarta o excedente de forma uniforme. Ex.: 720p30 vira ~28 fps,
   mantendo a latência estável sem pausas. Se ainda assim a idade passar de
@@ -109,18 +132,24 @@ docs/      medições e decisões
 - **Modos de 60 fps**: aparecem na lista apenas se câmera, AE e encoder
   suportarem 60 fps no fluxo normal. O S20 FE expõe no máximo 1080p30, então
   não há 60 fps nele.
-- **Dropdown de compressão separada**: H.264, HEVC, MPEG-4 e RAW para cada
-  câmera; a dropdown de Modo mostra as resoluções/encoders do codec escolhido.
-  HEVC funciona em 1080p; MPEG-4 é experimental e limitado pelo aparelho:
-  640x480 no S20 FE e apenas 176x144 no A57 (encoders de software).
-- **Dropdown de modos com encoders**: cada resolução H.264 mostra o encoder
-  (`qcom-hw`, `exynos-hw`, `aosp-sw` etc.). O hardware é o padrão; o software
-  aparece para comparação.
-- **Trocar de câmera com a transmissão ativa**: o spinner de câmera fica
-  habilitado; a troca mantém o socket e o encoder, com uma pausa curta de
-  ~1 s. A nova câmera precisa suportar o modo ativo.
-- **Selecionar um modo não inicia a transmissão**: a escolha só é aplicada ao
-  tocar em **Iniciar**.
+- **Modo e compressão**: a dropdown de Modo da GUI lista as combinações
+  reais do aparelho (resolução, fps, codec e encoder). HEVC funciona em 1080p;
+  MPEG-4 é experimental e limitado pelo aparelho: 640x480 no S20 FE e apenas
+  176x144 no A57 (encoders de software).
+- **Probe de capacidades falha com `Address already in use`**: a porta do
+  probe é `--port + 1` (5001 por padrão). Feche outra instância do probe ou
+  algo que esteja usando essa porta no PC.
+- **Trocar de câmera**: a dropdown de Câmera lista as câmeras do aparelho
+  (consultadas no probe, sem stream). Ao selecionar outra com a transmissão
+  ativa, o streaming reinicia nela (com o modo padrão) e a lista de modos é
+  recarregada, pois cada câmera tem modos próprios. Parado, a troca só
+  atualiza a lista de modos, sem abrir a câmera.
+- **Trocar o modo**: selecionar outro item na dropdown reinicia o streaming
+  automaticamente. O `camifyd` é reiniciado com `--mode` e reabre o app no
+  modo pedido; a GUI mostra o estado até reconectar.
+- **Controle pelo celular**: a interface do app exibe apenas status,
+  câmera/modo ativos e estatísticas. Iniciar, parar e trocar de modo são feitos
+  pela GUI (a notificação do app ainda permite parar a transmissão).
 - **A câmera virtual é sempre 1920x1080**: trocar a resolução no celular não
   muda o `/dev/video10`; o daemon escala 720p/raw no host. Por isso Chrome,
   ffplay e Cheese continuam funcionando durante a troca. O modo raw 4:3

@@ -52,7 +52,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Probe de throughput ao conectar
 - [ ] UI de modos com “Auto (recomendado)” e latência/banda estimadas
 - [x] Listar 60 fps quando câmera/encoder/AE suportarem
-- [x] Selecionar modo não inicia o stream; só o botão Iniciar
+- [x] App sem controles: a GUI inicia/para e troca o modo; o app só exibe status/estatísticas
+- [x] Estado consistente GUI ↔ app: parar na GUI encerra o app e vice-versa
 - [x] Fila de vídeo latest-frame-wins + descarte por idade (sem backlog)
 - [x] Trocar de câmera em runtime sem derrubar o socket/encoder
 - [x] Raw em todas as resoluções YUV até 1080p + aviso de banda
@@ -62,6 +63,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] HEVC e MPEG-4 + dropdown separada de compressão
 - [x] Modo raw NV12 (640×480 no S20 FE; 960×540 não é exposto pela câmera frontal)
 - [x] Troca de modo em runtime (reinício controlado do encoder)
+- [x] Modo na GUI apenas selecionável; trocar reinicia o streaming automaticamente
 - [ ] Rotação/orientação da imagem (host ou app)
 - [x] Estatísticas na tela do celular e no daemon
 - [x] Reconexão/queda de cabo sem matar o daemon
@@ -72,6 +74,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
+- [x] Seletor de câmera na GUI; trocar reinicia o streaming na câmera escolhida
+- [x] GUI consulta câmeras/modos ao selecionar o aparelho (`camifyd --probe`, sem iniciar o stream)
 - [x] Reset automático/manual do v4l2 via pkexec na GUI
 - [x] Troca de aparelho ADB limpa os modos e reinicia o daemon na GUI
 - [ ] Tray/autostart

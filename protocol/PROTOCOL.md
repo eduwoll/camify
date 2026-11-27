@@ -16,6 +16,7 @@ android=13
 sdk=33
 camera=1
 facing=front
+cameras=0:Traseira (0),1:Frontal (1)
 width=1920
 height=1080
 fps=30
@@ -25,6 +26,9 @@ mode=1920x1080@30:8000000:h264#qcom-hw
 modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:hevc,1920x1080@30:12000000:mpeg4,960x540@30:186624000:raw,640x480@30:110592000:raw
 ```
 
+- `cameras` é a lista de câmeras do aparelho no formato `ID:RÓTULO`, separada
+  por vírgulas (o rótulo pode conter espaços). Serve para a GUI montar o
+  seletor de câmera; o campo `camera` indica a ativa.
 - `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas (sem o
   sufixo `#encoder`; os encoders são escolha local do app).
 - `CODEC` é `h264`, `hevc`, `mpeg4` ou `raw`.
@@ -35,6 +39,41 @@ modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:he
   `bitrate` anunciado é a banda bruta (`W*H*3/2*FPS*8`).
 - HEVC/MPEG-4 usam o mesmo framing de vídeo do H.264 (Annex B ou AVCC/ES);
   o host normaliza e prefixa o CSD em cada keyframe.
+
+## Probe de capacidades (sem stream)
+
+Para a GUI popular câmeras e modos antes de iniciar a transmissão, o daemon
+roda `camifyd --probe`. Nesse modo o fluxo é invertido: o **host escuta** em
+`127.0.0.1:PORTA+1` e o aparelho conecta, usando `adb reverse tcp:PORTA+1
+tcp:PORTA+1`. A porta é derivada da porta do stream (5000 → 5001) para não
+colidir com o `ServerSocket` do app.
+
+O app recebe o extra `probePort` via `am start` e envia um handshake marcado
+com `probe=1`, sem abrir câmera ou encoder e sem entrar no `StreamService`:
+
+```
+CAMIFY 1
+probe=1
+device=SM-G781B
+android=13
+sdk=33
+camera=1
+facing=front
+modes=1280x720@30:4000000:h264,640x480@30:110592000:raw
+cameras=0:Traseira (0),1:Frontal (1)
+modes.0=1920x1080@30:8000000:h264#qcom-hw,640x480@30:110592000:raw
+modes.1=1280x720@30:4000000:h264#qcom-hw,640x480@30:110592000:raw
+```
+
+- `probe=1` identifica o handshake; a conexão é fechada logo após a linha
+  vazia e nenhum frame é transmitido.
+- `camera`/`modes` descrevem a câmera padrão (a mesma que o app escolheria
+  sem `camera` explícito); `facing` é `front`, `back` ou `external`.
+- `modes.<id>` traz a lista completa da câmera `<id>`, com o sufixo
+  `#encoder` do app (o host normaliza antes de exibir).
+- O probe não exige a permissão de câmera; só enumera Camera2 + MediaCodec.
+- O host remove o `adb reverse` ao final e imprime as capacidades em linhas
+  ` chave : valor` que a GUI interpreta.
 
 ## Frame binário
 
@@ -68,6 +107,23 @@ Formatos: `0` = n/a, `1` = H.264, `2` = NV12, `3` = HEVC, `4` = MPEG-4 Part 2.
 
 CSD (`CODEC_CONFIG`) para HEVC inclui VPS/SPS/PPS (`csd-0`, `csd-1`,
 `csd-2`); para MPEG-4 inclui o VOL. O host prefixa o CSD em cada keyframe.
+
+## Comandos de controle (TEXT)
+
+Frames `TEXT` transportam linhas UTF-8 nos dois sentidos:
+
+| Direção | Comando | Efeito |
+|---|---|---|
+| host→device | `request_keyframe` | pede um IDR imediato |
+| host→device | `rate=N` | limita o envio a N fps (0 = sem limite) |
+| host→device | `pause=N` | descarta vídeo por N ms para drenar o link |
+| host→device | `link=BYTES` | informa a banda estimada do link |
+| host→device | `stop` | encerra a transmissão no app (GUI parou) |
+| device→host | `stopped` | o app encerrou a transmissão; o daemon deve parar |
+
+O `stop` é enviado quando o daemon encerra de forma deliberada (botão Parar,
+Ctrl+C, reset do v4l2, troca de modo ou saída da GUI). Quedas de cabo não usam
+`stop`: o app continua ativo e o daemon reconecta.
 
 ## Conversão para o decoder
 

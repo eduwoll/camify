@@ -64,7 +64,7 @@ const PING_PERIOD: Duration = Duration::from_secs(2);
 /// Como a sessão terminou.
 #[derive(Debug)]
 pub enum SessionEnd {
-    /// SIGINT/SIGTERM: o daemon deve encerrar.
+    /// SIGINT/SIGTERM ou aviso `stopped` do app: o daemon deve encerrar.
     Shutdown,
     /// Falha ou desconexão: o chamador pode tentar de novo.
     Failed(String),
@@ -106,11 +106,20 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
         args.port, args.port
     );
 
-    if args.launch || args.mode.is_some() {
-        adb::launch(&args.device, args.mode.as_deref())?;
+    if args.launch || args.mode.is_some() || args.camera.is_some() {
+        adb::launch(
+            &args.device,
+            args.mode.as_deref(),
+            args.camera.as_deref(),
+        )?;
+        let camera = args
+            .camera
+            .as_deref()
+            .map(|value| format!(", camera={value}"))
+            .unwrap_or_default();
         match args.mode.as_deref() {
-            Some(mode) => println!("[adb] app reiniciado no modo {mode}"),
-            None => println!("[adb] app iniciado com autostart=true"),
+            Some(mode) => println!("[adb] app reiniciado no modo {mode}{camera}"),
+            None => println!("[adb] app iniciado com autostart=true{camera}"),
         }
     }
 
@@ -384,6 +393,9 @@ fn run_stream(
     let stop = Arc::new(AtomicBool::new(false));
     let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let metrics = Arc::new(Metrics::new());
+    // O app avisa (`stopped`) quando encerra a transmissão do lado dele: o
+    // daemon deve parar em vez de ficar tentando reconectar.
+    let device_stopped = Arc::new(AtomicBool::new(false));
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
@@ -427,6 +439,7 @@ fn run_stream(
         let metrics_thread = metrics.clone();
         let stop_thread = stop.clone();
         let error_thread = error.clone();
+        let device_stopped_thread = device_stopped.clone();
         spawned = threads.spawn("socket-reader", move || {
             reader_loop(
                 reader,
@@ -436,6 +449,7 @@ fn run_stream(
                 metrics_thread,
                 stop_thread,
                 error_thread,
+                device_stopped_thread,
             )
         });
     }
@@ -470,8 +484,9 @@ fn run_stream(
         });
     }
 
-    // Depois deste ponto apenas as threads leitora e de ping seguram Senders;
-    // quando elas terminarem, a thread escritora sai do `recv`.
+    // Guarda um Sender para enviar o comando final `stop` ao app no teardown;
+    // depois deste ponto apenas a leitora, o ping e este clone seguram Senders.
+    let control_tx = tx.clone();
     drop(tx);
 
     if !spawned {
@@ -497,6 +512,15 @@ fn run_stream(
         thread::sleep(Duration::from_millis(100));
     }
 
+    // Encerramento pedido pelo host (GUI, Ctrl+C, reset): avisa o app para
+    // ele parar junto, mantendo GUI e celular no mesmo estado. O writer ainda
+    // está vivo porque `control_tx` segura um Sender.
+    if signals::requested() && !device_stopped.load(Ordering::SeqCst) {
+        send_text(&control_tx, "stop");
+        thread::sleep(Duration::from_millis(150));
+    }
+    drop(control_tx);
+
     // Teardown ordenado: para as threads, derruba o socket e mata o ffmpeg
     // (isso desbloqueia leituras/escritas pendentes nos pipes). No raw não
     // existe ffmpeg, então `child` é `None`.
@@ -519,7 +543,7 @@ fn run_stream(
          recebidos, {drops} quedas, {bytes} bytes de vídeo"
     );
 
-    if signals::requested() {
+    if device_stopped.load(Ordering::SeqCst) || signals::requested() {
         SessionEnd::Shutdown
     } else {
         let message = lock(&error)
@@ -605,6 +629,9 @@ fn print_session_header(
         show("sdk")
     );
     println!(" câmera      : {} ({})", show("camera"), show("facing"));
+    if let Some(cameras) = handshake.field("cameras").filter(|value| !value.is_empty()) {
+        println!(" câmeras     : {cameras}");
+    }
     println!(
         " resolução   : {}x{} @ {} fps",
         show("width"),
@@ -1091,6 +1118,7 @@ fn reader_loop(
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    device_stopped: Arc<AtomicBool>,
 ) {
     let mut clock = ClockOffset::new();
     let mut last_frame_id: Option<u32> = None;
@@ -1137,6 +1165,18 @@ fn reader_loop(
         match header.type_ {
             FrameType::Text => {
                 let text = String::from_utf8_lossy(&payload);
+                // O app encerrou a transmissão: o daemon também deve parar,
+                // em vez de tentar reconectar um stream que não existe mais.
+                if text.trim().eq_ignore_ascii_case("stopped") {
+                    println!("[sessão] o app encerrou a transmissão; parando o camifyd.");
+                    device_stopped.store(true, Ordering::SeqCst);
+                    fail(
+                        &stop,
+                        &error,
+                        "o app encerrou a transmissão".to_string(),
+                    );
+                    break;
+                }
                 println!("[texto do dispositivo] {}", text.trim());
             }
 
@@ -1450,6 +1490,40 @@ fn read_header<R: Read>(reader: &mut R) -> std::io::Result<Option<[u8; HEADER_SI
     header[0] = first[0];
     reader.read_exact(&mut header[1..])?;
     Ok(Some(header))
+}
+
+/// Melhor esforço de último recurso: conecta no app e envia o comando `stop`
+/// sem esperar o handshake.
+///
+/// O teardown normal só consegue avisar o app quando há uma sessão ativa. Este
+/// caminho cobre encerramentos durante a reconexão ou um handshake que falhou,
+/// para o celular não continuar transmitindo com a GUI parada.
+pub fn send_stop_best_effort(port: u16) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+
+    let payload = b"stop";
+    let header = FrameHeader {
+        type_: FrameType::Text,
+        format: FrameFormat::None,
+        flags: 0,
+        frame_id: 0,
+        pts_us: 0,
+        width: 0,
+        height: 0,
+        payload_size: payload.len() as u32,
+    };
+    let mut packet = Vec::with_capacity(HEADER_SIZE + payload.len());
+    packet.extend_from_slice(&header.write());
+    packet.extend_from_slice(payload);
+
+    let _ = stream.write_all(&packet);
+    let _ = stream.flush();
+    // Dá tempo para o app ler o comando antes do FIN.
+    thread::sleep(Duration::from_millis(150));
 }
 
 /// Envia um comando TEXT ao dispositivo pelo canal da thread escritora.
@@ -1800,6 +1874,34 @@ mod tests {
         (addr, handle)
     }
 
+    /// Servidor que entrega o handshake e avisa `stopped` (app encerrou).
+    fn spawn_stopped_server(handshake: String) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("endereço local");
+
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            socket
+                .write_all(handshake.as_bytes())
+                .expect("enviar handshake");
+            let payload = b"stopped";
+            let header = FrameHeader {
+                type_: FrameType::Text,
+                format: FrameFormat::None,
+                flags: 0,
+                frame_id: 0,
+                pts_us: 0,
+                width: 64,
+                height: 48,
+                payload_size: payload.len() as u32,
+            };
+            send_packet(&mut socket, &header, payload);
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        (addr, handle)
+    }
+
     /// Servidor que só entrega o handshake e fecha o sentido de escrita.
     fn spawn_handshake_only_server(handshake: String) -> (SocketAddr, JoinHandle<()>) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -1845,6 +1947,8 @@ mod tests {
             v4l2: "/dev/null".to_string(),
             dry_run: true,
             launch: false,
+            probe: false,
+            camera: None,
             mode: None,
             device: None,
         };
@@ -1873,6 +1977,42 @@ mod tests {
             ),
             SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
         }
+    }
+
+    #[test]
+    fn stop_de_ultimo_recurso_envia_texto() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("endereço local");
+        let handle = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut raw_header = [0u8; HEADER_SIZE];
+            socket.read_exact(&mut raw_header).expect("header");
+            let header = FrameHeader::parse(&raw_header).expect("header válido");
+            let mut payload = vec![0u8; header.payload_size as usize];
+            socket.read_exact(&mut payload).expect("payload");
+            assert_eq!(header.type_, FrameType::Text);
+            assert_eq!(payload, b"stop");
+        });
+
+        send_stop_best_effort(addr.port());
+        handle.join().expect("servidor terminou com pânico");
+    }
+
+    #[test]
+    fn stopped_do_app_encerra_a_sessao_sem_reconectar() {
+        let handshake = "CAMIFY 1\ndevice=teste\nwidth=64\nheight=48\nfps=30\n\
+                         bitrate=110592000\ncodec=raw\n\
+                         mode=64x48@30:110592000:raw\n\
+                         modes=64x48@30:110592000:raw\n\n";
+
+        let (addr, server) = spawn_stopped_server(handshake.to_string());
+        let end = run_local_session(addr);
+        server.join().expect("servidor terminou com pânico");
+
+        assert!(
+            matches!(end, SessionEnd::Shutdown),
+            "o aviso `stopped` deveria encerrar o daemon, veio {end:?}"
+        );
     }
 
     #[test]

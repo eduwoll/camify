@@ -76,11 +76,73 @@ pub fn forward(device: &Option<String>, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+/// Executa `adb [-s serial] reverse tcp:PORT tcp:PORT` (aparelho -> host).
+///
+/// Usado só pelo probe de capacidades: o PC escuta e o app conecta.
+pub fn reverse(device: &Option<String>, port: u16) -> Result<(), String> {
+    let spec = format!("tcp:{port}");
+    let output = adb(device)
+        .arg("reverse")
+        .arg(&spec)
+        .arg(&spec)
+        .output()
+        .map_err(|e| format!("não foi possível executar `adb reverse`: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "`adb reverse {spec} {spec}` falhou: {}",
+            output_text(&output)
+        ));
+    }
+    Ok(())
+}
+
+/// Remove o `adb reverse` criado para o probe.
+pub fn remove_reverse(device: &Option<String>, port: u16) -> Result<(), String> {
+    let spec = format!("tcp:{port}");
+    let output = adb(device)
+        .arg("reverse")
+        .arg("--remove")
+        .arg(&spec)
+        .output()
+        .map_err(|e| format!("não foi possível executar `adb reverse --remove`: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "`adb reverse --remove {spec}` falhou: {}",
+            output_text(&output)
+        ));
+    }
+    Ok(())
+}
+
+/// Inicia a Activity apenas com o extra `probePort` (sem autostart).
+pub fn launch_probe(device: &Option<String>, port: u16) -> Result<(), String> {
+    let mut command = adb(device);
+    command.args([
+        "shell",
+        "am",
+        "start",
+        "-f",
+        "0x20000000", // FLAG_ACTIVITY_SINGLE_TOP: entrega em onNewIntent
+        "-n",
+        "com.camify.app/.MainActivity",
+        "--ei",
+        "probePort",
+        &port.to_string(),
+    ]);
+    check_am_start(&mut command, "probe")
+}
+
 /// Inicia a Activity principal do app já em modo autostart.
 ///
 /// O app trata `mode` em runtime (ACTION_SET_MODE) e derruba o socket, então
 /// não é preciso force-stop: reenviar o mesmo modo é idempotente.
-pub fn launch(device: &Option<String>, mode: Option<&str>) -> Result<(), String> {
+pub fn launch(
+    device: &Option<String>,
+    mode: Option<&str>,
+    camera: Option<&str>,
+) -> Result<(), String> {
     let mut command = adb(device);
     command.args([
         "shell",
@@ -97,6 +159,14 @@ pub fn launch(device: &Option<String>, mode: Option<&str>) -> Result<(), String>
     if let Some(mode) = mode {
         command.args(["--es", "mode", mode]);
     }
+    if let Some(camera) = camera {
+        command.args(["--es", "camera", camera]);
+    }
+    check_am_start(&mut command, "stream")
+}
+
+/// Executa o `am start` e valida a saída (pode retornar 0 mesmo com erro).
+fn check_am_start(command: &mut Command, context: &str) -> Result<(), String> {
     let output = command
         .output()
         .map_err(|e| format!("não foi possível executar `adb shell am start`: {e}"))?;
@@ -108,7 +178,7 @@ pub fn launch(device: &Option<String>, mode: Option<&str>) -> Result<(), String>
     let combined = format!("{stdout}{stderr}");
     if !output.status.success() || combined.to_ascii_lowercase().contains("error") {
         return Err(format!(
-            "`adb shell am start` falhou: {}. O APK do Camify está instalado?",
+            "`adb shell am start` ({context}) falhou: {}. O APK do Camify está instalado?",
             output_text(&output)
         ));
     }

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use crate::parse::{
-    parse_modes_line, parse_stats, update_handshake, video_nr_from_path, Device, Handshake, Stats,
+    parse_cameras_line, parse_modes_line, parse_probe_text, parse_stats, update_handshake,
+    video_nr_from_path, Camera, Device, Handshake, Stats,
 };
 use crate::process::{self, DaemonConfig, Event};
 
@@ -105,10 +106,17 @@ pub struct CamifyApp {
     refreshing_devices: bool,
     last_device_poll: Option<Instant>,
 
+    // Capacidades consultadas sem iniciar o stream.
+    probing: bool,
+    probed_serial: Option<String>,
+    probe_default_camera: Option<String>,
+    probe_modes: Vec<(String, Vec<String>)>,
+    probe_after_refresh: bool,
+
     // Configuração.
     v4l2: String,
+    camera: String,
     mode: String,
-    launch: bool,
     daemon_path: String,
     viewer_path: String,
 
@@ -130,6 +138,7 @@ pub struct CamifyApp {
     stats: Stats,
     stats_at: Option<Instant>,
     handshake: Handshake,
+    cameras: Vec<Camera>,
     modes: Vec<String>,
 
     // Log.
@@ -164,9 +173,14 @@ impl CamifyApp {
             devices_error: None,
             refreshing_devices: false,
             last_device_poll: None,
+            probing: false,
+            probed_serial: None,
+            probe_default_camera: None,
+            probe_modes: Vec::new(),
+            probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
+            camera: String::new(),
             mode: String::new(),
-            launch: true,
             daemon_path: process::default_daemon_path(),
             viewer_path: "../scripts/view.sh".to_string(),
             child: None,
@@ -182,6 +196,7 @@ impl CamifyApp {
             stats: Stats::default(),
             stats_at: None,
             handshake: Handshake::default(),
+            cameras: Vec::new(),
             modes: Vec::new(),
             log: Vec::new(),
             auto_scroll: true,
@@ -205,6 +220,7 @@ impl CamifyApp {
         }
         self.refreshing_devices = true;
         self.devices_error = None;
+        self.probe_after_refresh = true;
         self.push_log("[gui] consultando `adb devices -l`…", LogKind::Info);
         process::refresh_devices(self.tx.clone(), self.ctx.clone());
     }
@@ -230,8 +246,10 @@ impl CamifyApp {
             binary: self.daemon_path.trim().to_string(),
             serial,
             v4l2: self.v4l2.trim().to_string(),
+            camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
-            launch: self.launch,
+            // A GUI controla o app; o modo só existe se o app estiver ativo.
+            launch: true,
         }
     }
 
@@ -264,8 +282,8 @@ impl CamifyApp {
 
     /// Chamado quando o aparelho efetivo muda (troca física ou seleção
     /// manual). Modos, handshake e o modo escolhido são específicos do
-    /// aparelho: descarta tudo e, se o daemon estiver rodando, reinicia no
-    /// aparelho novo para buscar o handshake/modos de lá.
+    /// aparelho: descarta tudo e consulta as capacidades do novo aparelho
+    /// sem iniciar o stream (ou reinicia o daemon, se já estiver rodando).
     fn on_device_changed(&mut self, previous: Option<String>, current: String) {
         if self.resetting {
             // O reset vai reiniciar o daemon: aponta o reinício para o
@@ -277,48 +295,184 @@ impl CamifyApp {
             return;
         }
 
+        self.probed_serial = None;
+        self.probe_default_camera = None;
+        self.probe_modes.clear();
+
         let had_session = !self.modes.is_empty()
+            || !self.cameras.is_empty()
             || !self.handshake.mode.is_empty()
             || self.child.is_some()
+            || !self.camera.trim().is_empty()
             || !self.mode.trim().is_empty();
-        if !had_session {
+        if had_session {
+            let name = previous
+                .as_deref()
+                .unwrap_or("nenhum aparelho")
+                .to_string();
+            self.push_log(
+                format!(
+                    "[gui] dispositivo efetivo mudou: {name} → {current}; descartando modos do aparelho anterior."
+                ),
+                LogKind::Warn,
+            );
+
+            self.modes.clear();
+            self.cameras.clear();
+            self.handshake.clear();
+            self.stats = Stats::default();
+            self.stats_at = None;
+            self.last_error = None;
+            if !self.camera.trim().is_empty() {
+                self.push_log(
+                    "[gui] câmera selecionada limpa (o id é específico do aparelho).",
+                    LogKind::Info,
+                );
+                self.camera.clear();
+            }
+            if !self.mode.trim().is_empty() {
+                self.push_log(
+                    "[gui] modo selecionado limpo (o token é específico do aparelho).",
+                    LogKind::Info,
+                );
+                self.mode.clear();
+            }
+
+            if self.child.is_some()
+                && self.stop_deadline.is_none()
+                && self.state != RunState::Stopping
+            {
+                let config = self.current_config();
+                self.push_log(
+                    "[gui] reiniciando o camifyd para carregar os modos do novo aparelho…",
+                    LogKind::Info,
+                );
+                self.restart_with_config(config);
+            }
+        }
+
+        self.request_probe(Some(current), false);
+    }
+
+    /// Modos da câmera selecionada segundo o último probe. Com o seletor em
+    /// "Automático", usa a câmera padrão informada pelo app.
+    fn modes_for_selection(&self) -> Vec<String> {
+        let id = if self.camera.trim().is_empty() {
+            self.probe_default_camera.clone()
+        } else {
+            Some(self.camera.trim().to_string())
+        };
+        id.and_then(|id| {
+            self.probe_modes
+                .iter()
+                .find(|(camera, _)| camera == &id)
+                .map(|(_, modes)| modes.clone())
+        })
+        .unwrap_or_default()
+    }
+
+    /// Consulta câmeras/modos do aparelho via `camifyd --probe`, sem stream.
+    ///
+    /// Com o daemon rodando, o handshake da sessão já traz as capacidades,
+    /// então não vale a pena abrir a Activity de novo.
+    fn request_probe(&mut self, serial: Option<String>, force: bool) {
+        if self.resetting || self.child.is_some() || self.daemon_path.trim().is_empty() {
+            return;
+        }
+        let Some(serial) = serial else {
+            return;
+        };
+        if self.probing {
+            return;
+        }
+        if !force && self.probed_serial.as_deref() == Some(serial.as_str()) {
             return;
         }
 
-        let name = previous
-            .as_deref()
-            .unwrap_or("nenhum aparelho")
-            .to_string();
+        self.probing = true;
         self.push_log(
-            format!(
-                "[gui] dispositivo efetivo mudou: {name} → {current}; descartando modos do aparelho anterior."
-            ),
-            LogKind::Warn,
+            format!("[gui] consultando capacidades de {serial} (sem iniciar o stream)…"),
+            LogKind::Info,
         );
+        process::probe_capabilities(
+            &self.daemon_path,
+            Some(serial),
+            &self.desktop_dir,
+            self.tx.clone(),
+            self.ctx.clone(),
+        );
+    }
 
-        self.modes.clear();
-        self.handshake.clear();
-        self.stats = Stats::default();
-        self.stats_at = None;
-        self.last_error = None;
-        if !self.mode.trim().is_empty() {
+    /// Aplica o texto do `camifyd --probe` ou registra o motivo da falha.
+    fn apply_probe_result(&mut self, serial: Option<String>, result: Result<String, String>) {
+        self.probing = false;
+
+        if self.child.is_some() {
+            // O Start pode ter acontecido com o probe em andamento; o
+            // handshake da sessão é a fonte de verdade nesse caso.
             self.push_log(
-                "[gui] modo selecionado limpo (o token é específico do aparelho).",
+                "[gui] probe concluído após o início do stream; capacidades da sessão mantidas.",
                 LogKind::Info,
             );
-            self.mode.clear();
+            return;
         }
 
-        if self.child.is_some()
-            && self.stop_deadline.is_none()
-            && self.state != RunState::Stopping
-        {
-            let config = self.current_config();
+        let current = self.effective_serial();
+        if current.as_deref() != serial.as_deref() {
             self.push_log(
-                "[gui] reiniciando o camifyd para carregar os modos do novo aparelho…",
-                LogKind::Info,
+                format!(
+                    "[gui] capacidades de {} ignoradas (aparelho atual: {}).",
+                    serial.as_deref().unwrap_or("?"),
+                    current.as_deref().unwrap_or("nenhum")
+                ),
+                LogKind::Warn,
             );
-            self.restart_with_config(config);
+            self.request_probe(current, false);
+            return;
+        }
+
+        match result {
+            Ok(text) => {
+                let data = parse_probe_text(&text);
+                let mode_count = data
+                    .modes_by_camera
+                    .iter()
+                    .map(|(_, modes)| modes.len())
+                    .sum::<usize>();
+                if data.cameras.is_empty() && data.modes.is_empty() {
+                    self.push_log(
+                        "[gui] o probe não retornou câmeras/modos; rode o app uma vez \
+                         para verificar as permissões.",
+                        LogKind::Warn,
+                    );
+                } else {
+                    self.push_log(
+                        format!(
+                            "[gui] capacidades: {} câmera(s), {} modo(s); câmera padrão {}.",
+                            data.cameras.len(),
+                            mode_count,
+                            data.default_camera.as_deref().unwrap_or("?")
+                        ),
+                        LogKind::Info,
+                    );
+                }
+
+                self.probed_serial = serial;
+                self.cameras = data.cameras;
+                self.probe_default_camera = data.default_camera;
+                self.probe_modes = data.modes_by_camera;
+                let selected = self.modes_for_selection();
+                self.modes = if selected.is_empty() && self.camera.trim().is_empty() {
+                    // Cobre um probe antigo sem `modes.<id>` para a padrão.
+                    data.modes
+                } else {
+                    selected
+                };
+            }
+            Err(err) => {
+                self.probed_serial = None;
+                self.push_log(format!("[gui] probe falhou: {err}"), LogKind::Error);
+            }
         }
     }
 
@@ -376,6 +530,8 @@ impl CamifyApp {
                 self.stats_at = None;
                 self.handshake.clear();
                 self.modes.clear();
+                // Mantém a dropdown populada até o handshake da sessão chegar.
+                self.modes = self.modes_for_selection();
                 self.push_log(
                     format!("[gui] camifyd iniciado (pid {pid})"),
                     LogKind::Info,
@@ -464,6 +620,7 @@ impl CamifyApp {
         self.stats_at = None;
         self.handshake.clear();
         self.modes.clear();
+        self.modes = self.modes_for_selection();
 
         let daemon = self.child.take();
         let viewer = self.viewer.take();
@@ -643,8 +800,14 @@ impl CamifyApp {
                                 }
                             }
                             self.note_effective_device();
+                            if self.probe_after_refresh {
+                                self.probe_after_refresh = false;
+                                let serial = self.effective_serial();
+                                self.request_probe(serial, true);
+                            }
                         }
                         Err(err) => {
+                            self.probe_after_refresh = false;
                             // Só loga quando o erro muda (o poll periódico
                             // não deve encher o log).
                             if self.devices_error.as_deref() != Some(err.as_str()) {
@@ -653,6 +816,9 @@ impl CamifyApp {
                             self.devices_error = Some(err);
                         }
                     }
+                }
+                Event::ProbeFinished { serial, result } => {
+                    self.apply_probe_result(serial, result);
                 }
                 Event::ResetLine { text, stderr } => {
                     let kind = classify_line(&text, stderr);
@@ -706,6 +872,21 @@ impl CamifyApp {
             if matches!(self.state, RunState::Starting | RunState::Reconnecting) {
                 self.state = RunState::Connected;
             }
+        }
+
+        if let Some(cameras) = parse_cameras_line(text) {
+            if self.cameras != cameras {
+                let names = cameras
+                    .iter()
+                    .map(|camera| format!("{} (id {})", camera.label, camera.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.push_log(
+                    format!("[gui] câmeras do aparelho: {names}"),
+                    LogKind::Info,
+                );
+            }
+            self.cameras = cameras;
         }
 
         if let Some(modes) = parse_modes_line(text) {
@@ -958,27 +1139,124 @@ impl CamifyApp {
                 .hint_text("/dev/video10"),
         );
 
-        ui.label(
-            RichText::new("Modo (opcional)")
-                .size(12.0)
+        ui.label(RichText::new("Câmera").size(12.0).color(MUTED));
+        let selected_camera = if self.camera.trim().is_empty() {
+            "Automático (frontal/padrão)".to_string()
+        } else {
+            self.cameras
+                .iter()
+                .find(|camera| camera.id == self.camera)
+                .map(|camera| camera.label.clone())
+                .unwrap_or_else(|| self.camera.clone())
+        };
+        let cameras = self.cameras.clone();
+        let mut camera_changed = false;
+        egui::ComboBox::from_id_salt("camera_combo")
+            .width(ui.available_width())
+            .selected_text(selected_camera)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(
+                        self.camera.trim().is_empty(),
+                        "Automático (frontal/padrão)",
+                    )
+                    .clicked()
+                {
+                    if !self.camera.trim().is_empty() {
+                        self.camera.clear();
+                        camera_changed = true;
+                    }
+                    ui.close_menu();
+                }
+                for camera in &cameras {
+                    if ui
+                        .selectable_label(self.camera == camera.id, &camera.label)
+                        .clicked()
+                    {
+                        if self.camera != camera.id {
+                            self.camera = camera.id.clone();
+                            camera_changed = true;
+                        }
+                        ui.close_menu();
+                    }
+                }
+            });
+        if self.probing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("consultando câmeras/modos do aparelho…")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+            });
+        } else if cameras.is_empty() {
+            ui.label(
+                RichText::new(
+                    "As câmeras são consultadas ao selecionar o aparelho \
+                     (sem iniciar o stream).",
+                )
+                .size(11.0)
                 .color(MUTED),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut self.mode)
-                .desired_width(f32::INFINITY)
-                .hint_text("ex.: 1920x1080@30:hevc"),
-        );
+            );
+        }
+
+        if camera_changed {
+            let label = if self.camera.trim().is_empty() {
+                "Automático".to_string()
+            } else {
+                self.cameras
+                    .iter()
+                    .find(|camera| camera.id == self.camera)
+                    .map(|camera| camera.label.clone())
+                    .unwrap_or_else(|| self.camera.clone())
+            };
+            // Os modos são específicos da câmera ativa; o probe já os tem
+            // todos, então a dropdown é atualizada sem reiniciar nada.
+            self.mode.clear();
+            self.modes.clear();
+            self.handshake.clear();
+            self.stats = Stats::default();
+            self.stats_at = None;
+            self.modes = self.modes_for_selection();
+            if self.child.is_some()
+                && self.stop_deadline.is_none()
+                && !self.resetting
+                && self.state != RunState::Stopping
+            {
+                self.push_log(
+                    format!("[gui] câmera alterada para {label}; reiniciando o streaming…"),
+                    LogKind::Info,
+                );
+                let config = self.current_config();
+                self.restart_with_config(config);
+            } else {
+                self.push_log(
+                    format!(
+                        "[gui] câmera selecionada: {label} ({} modo(s)).",
+                        self.modes.len()
+                    ),
+                    LogKind::Info,
+                );
+            }
+        }
+
+        ui.label(RichText::new("Modo").size(12.0).color(MUTED));
         let modes = self.modes.clone();
         let selected_mode = if self.mode.trim().is_empty() {
             "Automático (sem --mode)".to_string()
         } else {
             self.mode.clone()
         };
+        let mut mode_changed = false;
         if modes.is_empty() {
             ui.label(
-                RichText::new("Modos aparecem após o handshake do daemon.")
-                    .size(11.0)
-                    .color(MUTED),
+                RichText::new(
+                    "Os modos são consultados ao selecionar o aparelho \
+                     (sem iniciar o stream).",
+                )
+                .size(11.0)
+                .color(MUTED),
             );
         } else {
             egui::ComboBox::from_id_salt("mode_combo")
@@ -989,7 +1267,10 @@ impl CamifyApp {
                         .selectable_label(self.mode.trim().is_empty(), "Automático (sem --mode)")
                         .clicked()
                     {
-                        self.mode.clear();
+                        if !self.mode.trim().is_empty() {
+                            self.mode.clear();
+                            mode_changed = true;
+                        }
                         ui.close_menu();
                     }
                     for mode in &modes {
@@ -997,15 +1278,48 @@ impl CamifyApp {
                             .selectable_label(self.mode == *mode, mode)
                             .clicked()
                         {
-                            self.mode = mode.clone();
+                            if self.mode != *mode {
+                                self.mode = mode.clone();
+                                mode_changed = true;
+                            }
                             ui.close_menu();
                         }
                     }
                 });
         }
 
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.launch, "Abrir app no celular (--launch)");
+        if !modes.is_empty() {
+            ui.label(
+                RichText::new("Com o daemon rodando, trocar o modo reinicia o streaming automaticamente.")
+                    .size(10.5)
+                    .color(MUTED),
+            );
+        }
+
+        if mode_changed {
+            let label = if self.mode.trim().is_empty() {
+                "Automático".to_string()
+            } else {
+                self.mode.clone()
+            };
+            if self.child.is_some()
+                && self.stop_deadline.is_none()
+                && !self.resetting
+                && self.state != RunState::Stopping
+            {
+                self.push_log(
+                    format!("[gui] modo alterado para {label}; reiniciando o streaming…"),
+                    LogKind::Info,
+                );
+                let config = self.current_config();
+                self.restart_with_config(config);
+            } else {
+                self.push_log(
+                    format!("[gui] modo selecionado: {label}."),
+                    LogKind::Info,
+                );
+            }
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -1531,10 +1845,15 @@ mod tests {
             devices_error: None,
             refreshing_devices: false,
             last_device_poll: None,
+            probing: false,
+            probed_serial: None,
+            probe_default_camera: None,
+            probe_modes: Vec::new(),
+            probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
+            camera: String::new(),
             mode: String::new(),
-            launch: false,
-            daemon_path: "camifyd".to_string(),
+            daemon_path: String::new(),
             viewer_path: "view.sh".to_string(),
             child: None,
             state: RunState::Stopped,
@@ -1549,6 +1868,7 @@ mod tests {
             stats: Stats::default(),
             stats_at: None,
             handshake: Handshake::default(),
+            cameras: Vec::new(),
             modes: Vec::new(),
             log: Vec::new(),
             auto_scroll: true,
@@ -1608,6 +1928,73 @@ mod tests {
             .log
             .iter()
             .all(|line| !line.text.contains("dispositivo efetivo mudou")));
+    }
+
+    #[test]
+    fn modos_do_probe_por_camera() {
+        let mut app = app_for_test();
+        app.cameras = vec![
+            Camera {
+                id: "0".to_string(),
+                label: "Traseira".to_string(),
+            },
+            Camera {
+                id: "1".to_string(),
+                label: "Frontal".to_string(),
+            },
+        ];
+        app.probe_default_camera = Some("1".to_string());
+        app.probe_modes = vec![
+            ("0".to_string(), vec!["1920x1080@30:h264".to_string()]),
+            (
+                "1".to_string(),
+                vec![
+                    "1280x720@30:h264".to_string(),
+                    "640x480@30:raw".to_string(),
+                ],
+            ),
+        ];
+
+        // "Automático" usa a câmera padrão informada pelo probe.
+        assert_eq!(
+            app.modes_for_selection(),
+            vec!["1280x720@30:h264", "640x480@30:raw"]
+        );
+        app.camera = "0".to_string();
+        assert_eq!(
+            app.modes_for_selection(),
+            vec!["1920x1080@30:h264"]
+        );
+    }
+
+    #[test]
+    fn probe_popula_dropdowns_sem_stream() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A")];
+        app.selected_serial = Some("A".to_string());
+        app.known_serial = Some("A".to_string());
+
+        let text = "\
+ câmeras     : 0:Traseira (0),1:Frontal (1)
+ câmera      : 1:Frontal (1) (front)
+ modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
+ modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))
+ modos 1     : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
+";
+        app.apply_probe_result(Some("A".to_string()), Ok(text.to_string()));
+
+        assert!(app.child.is_none());
+        assert_eq!(app.cameras.len(), 2);
+        assert_eq!(
+            app.modes,
+            vec!["1280x720@30:h264", "640x480@30:raw"]
+        );
+        assert_eq!(app.probed_serial.as_deref(), Some("A"));
+
+        // Trocar de câmera só troca a lista; não inicia o daemon.
+        app.camera = "0".to_string();
+        assert_eq!(app.modes_for_selection(), vec!["1920x1080@30:h264"]);
+        assert!(app.child.is_none());
     }
 
     #[test]

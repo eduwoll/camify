@@ -23,6 +23,11 @@ pub enum Event {
     ViewerLine { text: String, stderr: bool },
     /// Resultado de `adb devices -l`.
     Devices(Result<Vec<Device>, String>),
+    /// Capacidades consultadas sem iniciar o stream (`camifyd --probe`).
+    ProbeFinished {
+        serial: Option<String>,
+        result: Result<String, String>,
+    },
     /// Saída do processo de reset (pkexec/mensagens de parada).
     ResetLine { text: String, stderr: bool },
     /// Fim do reset do v4l2.
@@ -38,6 +43,7 @@ pub struct DaemonConfig {
     pub binary: String,
     pub serial: Option<String>,
     pub v4l2: String,
+    pub camera: Option<String>,
     pub mode: Option<String>,
     pub launch: bool,
 }
@@ -52,6 +58,10 @@ impl DaemonConfig {
         }
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
+        if let Some(camera) = self.camera.as_deref().filter(|value| !value.trim().is_empty()) {
+            parts.push("--camera".into());
+            parts.push(camera.into());
+        }
         if let Some(mode) = self.mode.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--mode".into());
             parts.push(mode.into());
@@ -158,6 +168,62 @@ pub fn refresh_devices(tx: Sender<Event>, ctx: egui::Context) {
     });
 }
 
+/// Consulta câmeras/modos do aparelho via `camifyd --probe`, sem stream.
+///
+/// Roda numa thread (o processo pode levar alguns segundos até o app
+/// responder) e entrega o texto impresso pelo daemon para a UI interpretar.
+pub fn probe_capabilities(
+    binary: &str,
+    serial: Option<String>,
+    cwd: &Path,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
+    let binary = binary.trim().to_string();
+    let cwd = cwd.to_path_buf();
+    thread::spawn(move || {
+        let result = run_probe(&binary, serial.as_deref(), &cwd);
+        let _ = tx.send(Event::ProbeFinished { serial, result });
+        ctx.request_repaint();
+    });
+}
+
+fn run_probe(binary: &str, serial: Option<&str>, cwd: &Path) -> Result<String, String> {
+    if binary.is_empty() {
+        return Err("caminho do daemon vazio".to_string());
+    }
+
+    let mut command = Command::new(binary);
+    if let Some(serial) = serial.filter(|value| !value.is_empty()) {
+        command.arg("--device").arg(serial);
+    }
+    command
+        .arg("--probe")
+        .current_dir(cwd)
+        .stdin(Stdio::null());
+
+    let output = command
+        .output()
+        .map_err(|err| format!("não foi possível executar o probe ({binary}): {err}"))?;
+
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    Err(if detail.is_empty() {
+        format!("o probe saiu com {}", output.status)
+    } else {
+        detail.to_string()
+    })
+}
+
 /// Inicia o daemon com stdout/stderr conectados ao canal de eventos.
 pub fn spawn_daemon(
     config: &DaemonConfig,
@@ -177,6 +243,9 @@ pub fn spawn_daemon(
         command.arg("--device").arg(serial);
     }
     command.arg("--v4l2").arg(&config.v4l2);
+    if let Some(camera) = config.camera.as_deref().filter(|value| !value.trim().is_empty()) {
+        command.arg("--camera").arg(camera);
+    }
     if let Some(mode) = config.mode.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--mode").arg(mode);
     }

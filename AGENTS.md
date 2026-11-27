@@ -20,7 +20,7 @@ mensagens do repo são em português — mantenha esse idioma.
 cd desktop
 cargo test --workspace                    # testes unitários (Rust)
 cargo test -p camify-core to_annexb       # um teste por filtro de nome
-cargo run --release -p camify-cli -- --v4l2 /dev/video10
+cargo run --release -p camify-cli -- --v4l2 /dev/video10 --launch
 cargo build --release -p camify-gui       # depois execute ./target/release/camify-gui
 ```
 
@@ -44,6 +44,7 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - `--mode` e `--launch` usam `am start` com `FLAG_ACTIVITY_SINGLE_TOP` (`0x20000000`); reenviar o mesmo modo é idempotente.
 - Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
 - O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.
+- A GUI consulta câmeras/modos com `camifyd --probe`: o host escuta na porta+1 (`adb reverse`) e o app envia só o handshake (`probe=1`), sem iniciar o `StreamService` nem abrir o v4l2. Selecionar um aparelho dispara esse probe.
 - Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).
 
 ## Convenções

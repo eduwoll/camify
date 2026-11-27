@@ -67,6 +67,54 @@ pub fn parse_adb_devices(text: &str) -> Vec<Device> {
     devices
 }
 
+/// Câmera anunciada pelo app no handshake (`cameras=id:rótulo,...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Camera {
+    pub id: String,
+    pub label: String,
+}
+
+/// Faz o parsing da linha `câmeras : 0:Traseira (0), 1:Frontal (1)`.
+///
+/// Aceita itens só com o id (rótulo vazio usa o próprio id).
+pub fn parse_cameras_line(line: &str) -> Option<Vec<Camera>> {
+    let text = line.trim();
+    let rest = text.strip_prefix("câmeras")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(':')?;
+
+    let mut cameras = Vec::new();
+    for token in rest.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (id, label) = match token.split_once(':') {
+            Some((id, label)) => (id.trim(), label.trim()),
+            None => (token, token),
+        };
+        if id.is_empty() {
+            continue;
+        }
+        cameras.push(Camera {
+            id: id.to_string(),
+            label: if label.is_empty() {
+                id.to_string()
+            } else {
+                label.to_string()
+            },
+        });
+    }
+
+    if cameras.is_empty() {
+        None
+    } else {
+        Some(cameras)
+    }
+}
+
 /// Última amostra de `[stats]`. Campos ausentes ficam em `None`.
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
@@ -231,17 +279,11 @@ pub fn convert_mode_token(token: &str) -> Option<String> {
     Some(format!("{size}:{}", codec.to_ascii_lowercase()))
 }
 
-/// Faz o parsing da linha `modos : ... (N válido(s))` e devolve os modos
-/// já normalizados e sem duplicatas.
-pub fn parse_modes_line(line: &str) -> Option<Vec<String>> {
-    let text = line.trim();
-    let rest = text.strip_prefix("modos")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start().strip_prefix(':')?;
+/// Normaliza uma lista de tokens `WxH@FPS:BITRATE:CODEC[:#encoder]` e
+/// remove duplicatas. Ignora tokens malformados e o sufixo
+/// ` (N válido(s))`.
+fn modes_from_tokens(rest: &str) -> Vec<String> {
     let rest = rest.trim();
-
     // Remove o sufixo " (3 válido(s))" que o daemon acrescenta.
     let rest = match rest.rfind(" (") {
         Some(index) if rest[index..].contains("válido") => rest[..index].trim_end(),
@@ -257,12 +299,115 @@ pub fn parse_modes_line(line: &str) -> Option<Vec<String>> {
             }
         }
     }
+    modes
+}
 
+/// Faz o parsing da linha `modos : ... (N válido(s))` (câmera padrão) e
+/// devolve os modos já normalizados e sem duplicatas.
+pub fn parse_modes_line(line: &str) -> Option<Vec<String>> {
+    let text = line.trim();
+    let rest = text.strip_prefix("modos")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(':')?;
+
+    let modes = modes_from_tokens(rest);
     if modes.is_empty() {
         None
     } else {
         Some(modes)
     }
+}
+
+/// Faz o parsing de `modos <id> : ...`, usado pelo probe para listar os
+/// modos de cada câmera (o handshake da sessão só traz a câmera ativa).
+pub fn parse_camera_modes_line(line: &str) -> Option<(String, Vec<String>)> {
+    let text = line.trim();
+    let rest = text.strip_prefix("modos")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (id, rest) = rest.split_once(':')?;
+    let id = id.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return None;
+    }
+
+    let modes = modes_from_tokens(rest);
+    if modes.is_empty() {
+        None
+    } else {
+        Some((id.to_string(), modes))
+    }
+}
+
+/// Faz o parsing de `câmera : <id>[:rótulo]` (probe). Não confunde com a
+/// linha `câmeras : ...`.
+fn parse_default_camera_line(line: &str) -> Option<String> {
+    let text = line.trim();
+    let rest = text.strip_prefix("câmera")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(':')?.trim();
+    let id = rest.split(':').next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+/// Capacidades devolvidas pelo `camifyd --probe` (sem stream).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ProbeData {
+    pub cameras: Vec<Camera>,
+    /// Câmera padrão usada quando o seletor está em "Automático".
+    pub default_camera: Option<String>,
+    /// Modos da câmera padrão.
+    pub modes: Vec<String>,
+    /// Modos por id de câmera.
+    pub modes_by_camera: Vec<(String, Vec<String>)>,
+}
+
+/// Interpreta o bloco texto impresso por `camifyd --probe`.
+pub fn parse_probe_text(text: &str) -> ProbeData {
+    let mut data = ProbeData::default();
+
+    for line in text.lines() {
+        if let Some(cameras) = parse_cameras_line(line) {
+            data.cameras = cameras;
+            continue;
+        }
+        if let Some((id, modes)) = parse_camera_modes_line(line) {
+            if !data.modes_by_camera.iter().any(|(known, _)| known == &id) {
+                data.modes_by_camera.push((id, modes));
+            }
+            continue;
+        }
+        if let Some(modes) = parse_modes_line(line) {
+            data.modes = modes;
+            continue;
+        }
+        if let Some(id) = parse_default_camera_line(line) {
+            data.default_camera = Some(id);
+        }
+    }
+
+    if data.default_camera.is_none() {
+        data.default_camera = data
+            .modes_by_camera
+            .first()
+            .map(|(id, _)| id.clone());
+    }
+
+    data
 }
 
 /// Extrai o número de `/dev/videoN` (default 10).
@@ -363,7 +508,31 @@ mod tests {
     }
 
     #[test]
-    fn modes_normalizados() {
+    fn cameras_do_handshake() {
+        // Exatamente o que o camifyd imprime após o handshake do S20 FE.
+        let line = " câmeras     : 0:Traseira (0),1:Frontal (1),2:Traseira (2),3:Frontal (3)";
+        let cameras = parse_cameras_line(line).expect("câmeras");
+        assert_eq!(cameras.len(), 4);
+        assert_eq!(cameras[0].id, "0");
+        assert_eq!(cameras[0].label, "Traseira (0)");
+        assert_eq!(cameras[1].id, "1");
+        assert_eq!(cameras[1].label, "Frontal (1)");
+        assert_eq!(cameras[2].id, "2");
+        assert_eq!(cameras[2].label, "Traseira (2)");
+        assert_eq!(cameras[3].id, "3");
+        assert_eq!(cameras[3].label, "Frontal (3)");
+
+        // Itens sem rótulo usam o próprio id.
+        let cameras = parse_cameras_line(" câmeras : 0, 1:Frontal").expect("câmeras");
+        assert_eq!(cameras[0].label, "0");
+        assert_eq!(cameras[1].label, "Frontal");
+
+        assert!(parse_cameras_line(" câmera : 1 (front)").is_none());
+        assert!(parse_cameras_line(" câmeras : ").is_none());
+    }
+
+    #[test]
+    fn modos_normalizados() {
         let line = " modos       : 640x480@30:2000:raw#x,1920x1080@30:8000:h264#qcom-hw,\
                     1920x1080@30:8000:h264#aosp-sw,1920x1080@60:16000:hevc (4 válido(s))";
         let modes = parse_modes_line(line).expect("modes");
@@ -375,5 +544,63 @@ mod tests {
                 "1920x1080@60:hevc"
             ]
         );
+    }
+
+    #[test]
+    fn modos_por_camera_do_probe() {
+        let line = " modos 0     : 1920x1080@30:8000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))";
+        let (id, modes) = parse_camera_modes_line(line).expect("modos por câmera");
+        assert_eq!(id, "0");
+        assert_eq!(modes, vec!["1920x1080@30:h264", "640x480@30:raw"]);
+
+        // A linha da câmera padrão não tem id.
+        assert!(parse_camera_modes_line(" modos : 640x480@30:2000:raw").is_none());
+        assert!(parse_camera_modes_line(" modos 0:  ").is_none());
+        assert!(parse_camera_modes_line(" modos 0 : lixo").is_none());
+    }
+
+    #[test]
+    fn bloco_do_probe() {
+        let text = "\
+ Camify — capacidades do aparelho (probe, sem stream)
+ dispositivo : SM_G986B (Android 13, sdk 33)
+ câmeras     : 0:Traseira (0),1:Frontal (1)
+ câmera      : 1:Frontal (1) (front)
+ modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
+ modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))
+ modos 1     : 1280x720@30:4000:h264#qcom-hw (1 válido(s))
+";
+        let data = parse_probe_text(text);
+        assert_eq!(data.cameras.len(), 2);
+        assert_eq!(data.cameras[0].label, "Traseira (0)");
+        assert_eq!(data.default_camera.as_deref(), Some("1"));
+        assert_eq!(
+            data.modes,
+            vec!["1280x720@30:h264", "640x480@30:raw"]
+        );
+        assert_eq!(
+            data.modes_by_camera,
+            vec![
+                (
+                    "0".to_string(),
+                    vec!["1920x1080@30:h264".to_string()]
+                ),
+                (
+                    "1".to_string(),
+                    vec!["1280x720@30:h264".to_string()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_sem_camera_explicita_usa_a_primeira() {
+        let text = "\
+ câmeras     : 0:Traseira (0)
+ modos 0     : 640x480@30:2000:raw
+";
+        let data = parse_probe_text(text);
+        assert_eq!(data.default_camera.as_deref(), Some("0"));
+        assert!(data.modes.is_empty());
     }
 }

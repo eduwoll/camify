@@ -29,6 +29,10 @@ object Protocol {
     // Handshake textual
     const val HANDSHAKE_PREFIX = "CAMIFY"
     const val CMD_REQUEST_KEYFRAME = "request_keyframe"
+    /** host -> device: encerra a transmissão (a GUI desktop parou). */
+    const val CMD_STOP = "stop"
+    /** device -> host: a transmissão foi encerrada (notificação, erro etc.). */
+    const val CMD_STOPPED = "stopped"
 
     private val MAGIC = byteArrayOf(0x43, 0x41, 0x4D, 0x49) // "CAMI"
 
@@ -111,6 +115,50 @@ object Protocol {
         "${width}x${height}@$fps:$bitrate:$codec"
 
     /**
+     * Monta o handshake de sondagem de capacidades (`probe`).
+     *
+     * O app conecta no host (`adb reverse`) apenas para enviar câmeras e
+     * modos; nenhum frame é transmitido e a conexão é fechada logo após a
+     * linha vazia. Cada câmera tem sua lista em `modes.<id>`; `modes` e
+     * `camera` descrevem a câmera padrão.
+     */
+    fun probeHandshake(
+        device: String,
+        androidVersion: String,
+        sdk: Int,
+        defaultCameraId: String,
+        facing: String,
+        modes: List<String>,
+        cameras: List<Pair<String, String>>,
+        modesByCamera: List<Pair<String, List<String>>>
+    ): ByteArray {
+        fun clean(value: String): String =
+            value.replace('\n', ' ').replace('\r', ' ').trim()
+
+        val sb = StringBuilder()
+        sb.append(HANDSHAKE_PREFIX).append(' ').append(VERSION).append('\n')
+        sb.append("probe=1\n")
+        sb.append("device=").append(clean(device)).append('\n')
+        sb.append("android=").append(clean(androidVersion)).append('\n')
+        sb.append("sdk=").append(sdk).append('\n')
+        sb.append("camera=").append(clean(defaultCameraId)).append('\n')
+        sb.append("facing=").append(clean(facing)).append('\n')
+        sb.append("modes=").append(modes.joinToString(",") { clean(it) }).append('\n')
+        sb.append("cameras=")
+            .append(cameras.joinToString(",") { (id, label) ->
+                "${clean(id)}:${clean(label)}"
+            })
+            .append('\n')
+        for ((id, cameraModes) in modesByCamera) {
+            sb.append("modes.").append(clean(id)).append('=')
+                .append(cameraModes.joinToString(",") { clean(it) })
+                .append('\n')
+        }
+        sb.append('\n')
+        return sb.toString().toByteArray(Charsets.UTF_8)
+    }
+
+    /**
      * Monta o handshake textual (UTF-8), encerrado por uma linha vazia.
      */
     fun handshake(
@@ -125,7 +173,8 @@ object Protocol {
         bitrate: Int,
         codec: String,
         mode: String,
-        modes: List<String>
+        modes: List<String>,
+        cameras: List<Pair<String, String>>
     ): ByteArray {
         fun clean(value: String): String =
             value.replace('\n', ' ').replace('\r', ' ').trim()
@@ -144,6 +193,11 @@ object Protocol {
         sb.append("codec=").append(clean(codec)).append('\n')
         sb.append("mode=").append(clean(mode)).append('\n')
         sb.append("modes=").append(modes.joinToString(",") { clean(it) }).append('\n')
+        sb.append("cameras=")
+            .append(cameras.joinToString(",") { (id, label) ->
+                "${clean(id)}:${clean(label)}"
+            })
+            .append('\n')
         sb.append('\n')
         return sb.toString().toByteArray(Charsets.UTF_8)
     }

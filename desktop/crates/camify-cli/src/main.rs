@@ -8,6 +8,7 @@ mod adb;
 mod args;
 mod ffmpeg;
 mod handshake;
+mod probe;
 mod procstat;
 mod session;
 mod signals;
@@ -40,6 +41,16 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
 
+    if parsed.probe {
+        return match probe::run(&parsed) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("[probe] {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     loop {
         if signals::requested() {
             break;
@@ -59,6 +70,12 @@ fn main() -> ExitCode {
         if !util::sleep_interruptible(Duration::from_secs(2), None) {
             break;
         }
+    }
+
+    if signals::requested() {
+        // Cobre encerramentos sem sessão ativa (reconexão/handshake falho):
+        // o app também precisa parar quando a GUI para.
+        session::send_stop_best_effort(parsed.port);
     }
 
     println!("[camifyd] encerrado");
