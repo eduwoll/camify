@@ -3,9 +3,22 @@
 //!
 //! O caminho de baixa latência continua: `low_delay`, um thread de decode e
 //! saída rawvideo NV12 em stdout. Quando a resolução do celular difere do
-//! sink fixo (1920x1080), adicionamos apenas `-vf scale`.
+//! sink fixo (1920x1080), adicionamos `-vf scale`; em todos os casos o filtro
+//! final normaliza a faixa de cores para o sink (ver [`RANGE_TO_FULL`]).
 
 use std::process::{Child, Command, Stdio};
+
+/// O sink é NV12 anunciado como faixa completa (`V4L2_COLORSPACE_SRGB`), igual
+/// ao raw do Camera2. Os encoders do Android, porém, costumam emitir faixa
+/// limitada (VUI `tv`, 16–235/16–240); sem esta conversão o H.264/HEVC/MPEG-4
+/// chega "lavado" ao sink e o raw parece mais saturado.
+///
+/// Usamos `lutyuv` em vez de `scale`/`colorspace`: a conversão de faixa via
+/// swscale custa ~11 ms de CPU por frame em 1080p (e a de matriz BT.709→601,
+/// ~70 ms), contra ~4 ms do LUT. A matriz BT.709 do H.264 permanece como está
+/// (diferença média ~1/255 em RGB no BT.601 do sink); o problema visível era a
+/// faixa limitada. Se o encoder emitir full range, o LUT satura os extremos.
+const RANGE_TO_FULL: &str = "lutyuv=y='clip((val-16)*255/219,0,255)':u='clip((val-128)*255/224+128,0,255)':v='clip((val-128)*255/224+128,0,255)'";
 
 /// Argumentos base do decoder, sem o `-f <codec>` de entrada.
 const FFMPEG_DECODE_ARGS: &[&str] = &[
@@ -93,15 +106,21 @@ pub fn spawn_decode(input_format: &str, scale: Option<(u32, u32)>) -> Result<Chi
     if let Some(pos) = args.iter().position(|arg| arg == "-i") {
         args.splice(pos..pos, ["-f".to_string(), demuxer.to_string()]);
     }
-    if let Some((width, height)) = scale {
-        if let Some(pos) = args.iter().position(|arg| arg == "-an") {
-            args.splice(
-                pos..pos,
-                ["-vf".to_string(), format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2")],
-            );
-        }
+    if let Some(pos) = args.iter().position(|arg| arg == "-an") {
+        args.splice(pos..pos, ["-vf".to_string(), decode_filter(scale)]);
     }
     spawn_with(&args)
+}
+
+/// Filtro de vídeo do decode: resize/letterbox (quando necessário) e, sempre,
+/// conversão de faixa limitada para completa.
+fn decode_filter(scale: Option<(u32, u32)>) -> String {
+    match scale {
+        Some((width, height)) => format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,{RANGE_TO_FULL}"
+        ),
+        None => RANGE_TO_FULL.to_string(),
+    }
 }
 
 /// Escala NV12 raw para o formato fixo do sink, sem decode.
@@ -151,6 +170,18 @@ mod tests {
     fn rejeita_formato_de_entrada_desconhecido() {
         assert!(spawn_decode("vp9", None).is_err());
         assert!(spawn_decode("", None).is_err());
+    }
+
+    #[test]
+    fn decode_sempre_converte_para_faixa_completa() {
+        assert!(decode_filter(None).starts_with("lutyuv="));
+        assert!(decode_filter(None).contains("(val-16)*255/219"));
+
+        let com_resize = decode_filter(Some((1920, 1080)));
+        assert!(com_resize.starts_with(
+            "scale=1920:1080:force_original_aspect_ratio=decrease"
+        ));
+        assert!(com_resize.contains(",lutyuv=y='clip((val-16)*255/219"));
     }
 
     #[test]

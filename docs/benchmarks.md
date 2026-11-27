@@ -279,6 +279,27 @@ baixa latência e para links USB 3.0 no futuro.
 - A imagem sai girada 90° quando o celular está em pé. Montar na horizontal
   resolve; rotação no host/app fica para o M2.
 
+## Faixa de cores: H.264 vs raw (2026-11-27)
+
+Sintoma no S20 FE: o raw parecia mais saturado/contrastado que o H.264.
+
+- Causa: o raw entrega `YUV_420_888` do Camera2 em faixa completa (JFIF,
+  0–255) direto no sink, que anuncia `V4L2_COLORSPACE_SRGB` (full range). O
+  encoder do S20 FE emite H.264 em faixa limitada (VUI `color_range=tv`,
+  BT.709) e o `ffmpeg` decodificava para NV12 sem expandir.
+- Medição do stream: raw Y 5–207; H.264 decodificado Y 15–200. O croma do
+  H.264 ficava em ~224/255 do raw (3,9 vs 4,4 de raio médio), exatamente a
+  compressão de faixa limitada.
+- Correção: `lutyuv` no decode (`desktop/crates/camify-cli/src/ffmpeg.rs`)
+  expande Y (16–235) e croma (16–240) para 0–255 antes do sink. `scale`
+  custava ~11 ms/frame e `colorspace` (matriz BT.709→601) ~70 ms/frame em
+  1080p; o LUT custa ~4 ms.
+- Resultado no sink: H.264 agora Y 0–255 e croma 10,0, igual ao raw
+  (10,0–10,8). Decode ficou em ~20 ms/frame e p50 ~70 ms, sem regressão.
+- A matriz BT.709 do H.264 não é convertida para BT.601 (diferença média de
+  ~1/255 em RGB); o problema visível era a faixa. O LUT assume faixa
+  limitada — se algum encoder emitir full range, os extremos saturam.
+
 ## Pendente
 
 - Sink `v4l2loopback` (carregado com `pkexec`).
