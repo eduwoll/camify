@@ -46,7 +46,8 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - `--camera`/`--mode` vão no serial do acessório (`serial|camera|mode`); o app resolve o modo ao receber o attach. `--launch`/`--transport` não existem mais.
 - Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
 - O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.
-- A GUI lista aparelhos com `camifyd --list-usb` e consulta capacidades com `camifyd --probe`: o host troca para AOA com o serial `...|||probe`, o app envia só o handshake e fecha, sem abrir câmera/`StreamService`. Nada de adb reverse.
+- A GUI lista aparelhos com `camifyd --list-usb` e consulta capacidades **só quando o usuário clica em Sondar** com `camifyd --probe`: o host troca para AOA com o serial `...|||probe`, o app envia só o handshake e fecha, sem abrir câmera/`StreamService`. Nada de adb reverse nem probe automático ao selecionar.
+- `--reset-usb` libera um aparelho preso em AOA; a GUI faz isso no Atualizar/inicialização (nunca no poll periódico, para não derrubar stream nem reabrir o app à toa). O banner do daemon não pode ir no stdout de `--list-usb` (a GUI o confundiria com um aparelho).
 - AOA via usbfs direto (sem libusb): strings via `SEND_STRING` (52, terminadas em NUL), `ACCESSORY_START` (53), e a interface 0 precisa de `USBDEVFS_CLAIMINTERFACE` antes do bulk. O serial do descritor carrega `serial|camera|mode`.
 - No app, o fd do acessório vai para o `StreamService` como **int** (`detachFd`/`fromFd`): Android recusa `ParcelFileDescriptor` no Intent de um service. O Samsung pede confirmação do acessório na primeira conexão.
 - Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).

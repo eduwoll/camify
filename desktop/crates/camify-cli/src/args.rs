@@ -23,6 +23,7 @@ OPÇÕES:
                        Sink v4l2loopback (padrão: /dev/video10)
     --device <SERIAL>  Serial USB do aparelho (ex.: R58M123ABC)
     --list-usb         Lista aparelhos USB que suportam AOA
+    --reset-usb        Reseta um aparelho preso em AOA (volta ao USB normal)
     --probe            Consulta câmeras e modos sem iniciar o stream
     --dry-run          Processa e descarta os frames (não abre o v4l2)
     --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
@@ -50,6 +51,7 @@ pub struct Args {
     pub dry_run: bool,
     pub probe: bool,
     pub list_usb: bool,
+    pub reset_usb: bool,
     pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
@@ -70,6 +72,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         dry_run: false,
         probe: false,
         list_usb: false,
+        reset_usb: false,
         camera: None,
         mode: None,
         device: None,
@@ -83,6 +86,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "--dry-run" => args.dry_run = true,
             "--probe" => args.probe = true,
             "--list-usb" => args.list_usb = true,
+            "--reset-usb" => args.reset_usb = true,
             "--camera" => {
                 i += 1;
                 let value = raw
@@ -197,6 +201,7 @@ mod tests {
         assert!(!args.dry_run);
         assert!(!args.probe);
         assert!(!args.list_usb);
+        assert!(!args.reset_usb);
         assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
@@ -221,6 +226,7 @@ mod tests {
             "--dry-run",
             "--probe",
             "--list-usb",
+            "--reset-usb",
         ]);
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
@@ -229,6 +235,7 @@ mod tests {
         assert!(args.dry_run);
         assert!(args.probe);
         assert!(args.list_usb);
+        assert!(args.reset_usb);
     }
 
     #[test]

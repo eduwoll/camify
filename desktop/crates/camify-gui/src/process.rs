@@ -161,8 +161,22 @@ pub fn list_devices(binary: &str) -> Result<Vec<Device>, String> {
 }
 
 /// Dispara `--list-usb` numa thread e entrega o resultado pelo canal.
-pub fn refresh_devices(binary: String, tx: Sender<Event>, ctx: egui::Context) {
+///
+/// `reset_aoa` libera um aparelho preso em modo acessório (ex.: depois de um
+/// probe interrompido). Não use com o daemon rodando, para não derrubar o
+/// stream.
+pub fn refresh_devices(
+    binary: String,
+    reset_aoa: bool,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
     thread::spawn(move || {
+        if reset_aoa && !binary.trim().is_empty() {
+            let _ = Command::new(&binary)
+                .arg("--reset-usb")
+                .output();
+        }
         let result = list_devices(&binary);
         let _ = tx.send(Event::Devices(result));
         ctx.request_repaint();

@@ -46,11 +46,16 @@ pub fn parse_usb_devices(text: &str) -> Vec<Device> {
         if line.is_empty() || line.starts_with('[') {
             continue;
         }
-        let mut parts = line.split('\t');
-        let Some(serial) = parts.next().map(str::trim).filter(|value| !value.is_empty()) else {
+        let fields: Vec<&str> = line.split('\t').collect();
+        // O daemon emite um banner e logs; só linhas tabuladas são aparelhos.
+        if fields.len() < 2 {
             continue;
-        };
-        let model = parts.next().map(str::trim).unwrap_or("");
+        }
+        let serial = fields[0].trim();
+        if serial.is_empty() {
+            continue;
+        }
+        let model = fields[1].trim();
         devices.push(Device {
             serial: serial.to_string(),
             model: if model.is_empty() {
@@ -439,7 +444,8 @@ mod tests {
 
     #[test]
     fn usb_devices() {
-        let text = "R58M123ABC\tSAMSUNG_Android\t04e8:6860\n\
+        let text = "Camify daemon 0.1.0 — Ctrl+C para encerrar\n\
+                    R58M123ABC\tSAMSUNG_Android\t04e8:6860\n\
                     emulator-5554\tserial-2\t18d1:4ee7\n";
         let devices = parse_usb_devices(text);
         assert_eq!(devices.len(), 2);
@@ -448,6 +454,7 @@ mod tests {
         assert_eq!(devices[0].label(), "SAMSUNG_Android — R58M123ABC");
         assert!(devices[0].ready());
         assert!(parse_usb_devices("").is_empty());
+        assert!(parse_usb_devices("Camify daemon 0.1.0 — Ctrl+C\n").is_empty());
     }
 
     #[test]

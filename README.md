@@ -68,10 +68,11 @@ A janela mostra os aparelhos USB que suportam AOA, caminho v4l2, modo,
 botões Iniciar/Parar, Abrir viewer, cards de fps/bitrate/latência/drops e o
 log do daemon.
 
-Câmera e modo são apenas selecionáveis. Ao selecionar um aparelho, a GUI
-consulta as câmeras e os formatos disponíveis com `camifyd --probe` (pelo
-próprio acessório), sem abrir a câmera nem iniciar o stream; a dropdown já vem
-populada antes do primeiro **Iniciar**. Trocar a câmera ou o modo com a
+Câmera e modo são apenas selecionáveis. Clique em **Sondar** para consultar
+as câmeras e os formatos com `camifyd --probe` (pelo acessório, sem iniciar o
+stream); o app abre no celular durante a sondagem, mas a câmera não é ligada.
+Sem sondar, o primeiro **Iniciar** usa o modo padrão e a dropdown é preenchida
+pelo handshake da sessão. Trocar a câmera ou o modo com a
 transmissão ativa reinicia o streaming automaticamente: a câmera abre no modo
 padrão dela e o modo escolhido é aplicado em seguida. Iniciar e Parar
 controlam também o app no celular: parar na GUI encerra a transmissão lá, e se
@@ -97,6 +98,7 @@ para a sessão existente. A GUI não tem mais seletor de transporte.
 ```bash
 cd desktop
 cargo run --release -p camify-cli -- --list-usb
+cargo run --release -p camify-cli -- --reset-usb
 cargo run --release -p camify-cli -- --probe --device R58M123ABC
 cargo run --release -p camify-cli -- --device R58M123ABC --dry-run
 ```

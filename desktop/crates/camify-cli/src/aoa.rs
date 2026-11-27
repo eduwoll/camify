@@ -80,6 +80,29 @@ pub fn list_usb() -> Result<(), String> {
     Ok(())
 }
 
+/// Reseta aparelho(s) preso(s) em AOA de volta ao USB normal.
+pub fn reset_usb(serial: Option<&str>) -> Result<(), String> {
+    let wanted = serial.map(str::trim).filter(|value| !value.is_empty());
+    let mut found = 0usize;
+    for info in usb::devices() {
+        if info.vid != GOOGLE_VID || !ACCESSORY_PIDS.contains(&info.pid) {
+            continue;
+        }
+        if let Some(wanted) = wanted {
+            if info.serial.as_deref() != Some(wanted) {
+                continue;
+            }
+        }
+        println!("[aoa] resetando {} ({}) para o modo USB normal", info.name, info.id());
+        reset_to_normal(&info);
+        found += 1;
+    }
+    if found == 0 {
+        println!("[aoa] nenhum aparelho em AOA para resetar");
+    }
+    Ok(())
+}
+
 /// Probe de capacidades pelo acessório, sem câmera/stream e sem adb.
 pub fn probe(args: &Args) -> Result<(), String> {
     let original = find_android(args.device.as_deref())?;

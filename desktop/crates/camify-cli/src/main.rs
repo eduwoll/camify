@@ -37,10 +37,6 @@ fn main() -> ExitCode {
     };
 
     signals::install();
-    println!(
-        "Camify daemon {} — Ctrl+C para encerrar",
-        env!("CARGO_PKG_VERSION")
-    );
 
     if parsed.list_usb {
         return match aoa::list_usb() {
@@ -61,6 +57,21 @@ fn main() -> ExitCode {
             }
         };
     }
+
+    if parsed.reset_usb {
+        return match aoa::reset_usb(parsed.device.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("[usb] {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    println!(
+        "Camify daemon {} — Ctrl+C para encerrar",
+        env!("CARGO_PKG_VERSION")
+    );
 
     loop {
         if signals::requested() {

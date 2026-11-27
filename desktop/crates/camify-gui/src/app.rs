@@ -112,7 +112,6 @@ pub struct CamifyApp {
     probed_serial: Option<String>,
     probe_default_camera: Option<String>,
     probe_modes: Vec<(String, Vec<String>)>,
-    probe_after_refresh: bool,
 
     // Configuração.
     v4l2: String,
@@ -178,7 +177,6 @@ impl CamifyApp {
             probed_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
-            probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),
@@ -221,10 +219,13 @@ impl CamifyApp {
         }
         self.refreshing_devices = true;
         self.devices_error = None;
-        self.probe_after_refresh = true;
         self.push_log("[gui] consultando dispositivos USB (AOA)…", LogKind::Info);
+        // Sem daemon ativo, libera um aparelho que possa ter ficado em AOA
+        // após um probe interrompido. Com stream ativo, não mexe no USB.
+        let reset_aoa = self.child.is_none();
         process::refresh_devices(
             self.daemon_path.trim().to_string(),
+            reset_aoa,
             self.tx.clone(),
             self.ctx.clone(),
         );
@@ -239,6 +240,7 @@ impl CamifyApp {
         self.refreshing_devices = true;
         process::refresh_devices(
             self.daemon_path.trim().to_string(),
+            false,
             self.tx.clone(),
             self.ctx.clone(),
         );
@@ -358,7 +360,6 @@ impl CamifyApp {
             }
         }
 
-        self.request_probe(Some(current), false);
     }
 
     /// Modos da câmera selecionada segundo o último probe. Com o seletor em
@@ -819,14 +820,8 @@ impl CamifyApp {
                                 }
                             }
                             self.note_effective_device();
-                            if self.probe_after_refresh {
-                                self.probe_after_refresh = false;
-                                let serial = self.effective_serial();
-                                self.request_probe(serial, true);
-                            }
                         }
                         Err(err) => {
-                            self.probe_after_refresh = false;
                             // Só loga quando o erro muda (o poll periódico
                             // não deve encher o log).
                             if self.devices_error.as_deref() != Some(err.as_str()) {
@@ -1110,6 +1105,7 @@ impl CamifyApp {
             .collect::<Vec<_>>();
 
         let mut refresh = false;
+        let mut probe_now = false;
         egui::ComboBox::from_id_salt("device_combo")
             .width(ui.available_width())
             .selected_text(selected_text)
@@ -1132,6 +1128,17 @@ impl CamifyApp {
             {
                 refresh = true;
             }
+            let probe_button = ui.add_enabled(
+                !self.resetting && self.child.is_none() && !self.probing,
+                egui::Button::new("Sondar"),
+            );
+            let probe_button = probe_button.on_hover_text(
+                "Consulta câmeras/modos pelo AOA. O app abre no celular, mas a \
+                 câmera não é iniciada.",
+            );
+            if probe_button.clicked() {
+                probe_now = true;
+            }
             if self.refreshing_devices {
                 ui.spinner();
                 ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
@@ -1148,6 +1155,12 @@ impl CamifyApp {
         }
         if refresh {
             self.refresh_devices();
+        }
+        if probe_now {
+            let serial = self
+                .effective_serial()
+                .or_else(|| self.selected_serial.clone());
+            self.request_probe(serial, true);
         }
 
         ui.add_space(6.0);
@@ -1212,8 +1225,8 @@ impl CamifyApp {
         } else if cameras.is_empty() {
             ui.label(
                 RichText::new(
-                    "As câmeras são consultadas ao selecionar o aparelho \
-                     (sem iniciar o stream).",
+                    "Clique em Sondar para consultar câmeras/modos (o app abre, \
+                     mas a câmera não é iniciada).",
                 )
                 .size(11.0)
                 .color(MUTED),
@@ -1271,8 +1284,8 @@ impl CamifyApp {
         if modes.is_empty() {
             ui.label(
                 RichText::new(
-                    "Os modos são consultados ao selecionar o aparelho \
-                     (sem iniciar o stream).",
+                    "Clique em Sondar para consultar os modos; ou inicie o \
+                     stream para carregar do handshake.",
                 )
                 .size(11.0)
                 .color(MUTED),
@@ -1868,7 +1881,6 @@ mod tests {
             probed_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
-            probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),

@@ -1906,6 +1906,7 @@ mod tests {
             dry_run: true,
             probe: false,
             list_usb: false,
+            reset_usb: false,
             camera: None,
             mode: None,
             device: None,
