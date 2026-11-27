@@ -6,10 +6,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
@@ -45,6 +48,7 @@ class MainActivity : Activity() {
 
     private var cameras: List<CameraInfo> = emptyList()
     private var pendingAutostart = false
+    private var pendingAccessory = false
     private var permissionRequested = false
     private var startRequestedAt = 0L
     private var uiError: String? = null
@@ -67,6 +71,7 @@ class MainActivity : Activity() {
         buildUi()
         loadCameras()
         maybeSendProbe()
+        maybeStartAccessory()
         requestNeededPermissions()
     }
 
@@ -93,6 +98,7 @@ class MainActivity : Activity() {
         Log.d("Camify", "onNewIntent autostart=$pendingAutostart mode=${intent.getStringExtra("mode")}")
         intent.removeExtra("autostart")
         maybeSendProbe()
+        maybeStartAccessory()
         if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
             maybeAutostart()
         }
@@ -201,6 +207,10 @@ class MainActivity : Activity() {
             ?: cameras.firstOrNull()
     }
 
+    /** Modo padrão: o primeiro H.264 (maior resolução), senão o primeiro disponível. */
+    private fun defaultMode(camera: CameraInfo): Mode? =
+        camera.modes.firstOrNull { it.codec == Codec.H264 } ?: camera.modes.firstOrNull()
+
     /**
      * Extra `probePort`: devolve as capacidades ao PC sem iniciar o stream.
      *
@@ -216,9 +226,80 @@ class MainActivity : Activity() {
         Probe.sendAsync(this, port, cameras, defaultCamera())
     }
 
-    /** Modo padrão: o primeiro H.264 (maior resolução), senão o primeiro disponível. */
-    private fun defaultMode(camera: CameraInfo): Mode? =
-        camera.modes.firstOrNull { it.codec == Codec.H264 } ?: camera.modes.firstOrNull()
+    /**
+     * Intent `USB_ACCESSORY_ATTACHED`: inicia o stream pelo fd do acessório.
+     *
+     * O serial do descritor pode carregar `serial|camera|mode`, o que permite
+     * ao host escolher câmera/modo no AOA sem depender do adb.
+     */
+    private fun maybeStartAccessory() {
+        val usb = getSystemService(USB_SERVICE) as? UsbManager ?: return
+        val action = intent?.action
+        val fromAttach = action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED
+        if (!fromAttach && usb.accessoryList.isNullOrEmpty()) return
+
+        @Suppress("DEPRECATION")
+        val extra = intent?.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY)
+        val accessory = extra ?: usb.accessoryList?.firstOrNull() ?: return
+
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pendingAccessory = true
+            requestNeededPermissions()
+            return
+        }
+        pendingAccessory = false
+
+        if (!usb.hasPermission(accessory)) {
+            Log.e("Camify", "AOA: sem permissão para o acessório ${accessory.model}")
+            showError("Permissão do acessório USB negada.")
+            return
+        }
+
+        val pfd = try {
+            usb.openAccessory(accessory)
+        } catch (t: Throwable) {
+            Log.e("Camify", "AOA: openAccessory falhou: ${t.message}")
+            null
+        }
+        if (pfd == null) {
+            showError("Não foi possível abrir o acessório USB.")
+            return
+        }
+
+        if (cameras.isEmpty()) loadCameras()
+
+        // O host pode codificar a escolha no serial: "serial|camera|mode".
+        val parts = (accessory.serial ?: "").split('|')
+        val requestedCamera = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val requestedMode = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
+        val resolved = resolveRequestedMode(requestedMode)
+        val camera = resolved?.first
+            ?: requestedCamera?.let { id -> cameras.firstOrNull { it.id == id } }
+            ?: defaultCamera()
+        val mode = resolved?.second ?: camera?.let { defaultMode(it) }
+
+        if (camera == null || mode == null) {
+            runCatching { pfd.close() }
+            showError("Nenhuma câmera/modo compatível para iniciar no AOA.")
+            return
+        }
+
+        Log.d("Camify", "AOA: camera=${camera.id} mode=${mode.id} serial=${accessory.serial}")
+        // FDs não podem ser gravados no Intent de um service; como o fd é do
+        // mesmo processo, passamos o número e o service o adota via fromFd.
+        val fd = pfd.detachFd()
+        val service = Intent(this, StreamService::class.java)
+            .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
+            .putExtra(StreamService.EXTRA_MODE, mode.id)
+            .putExtra(StreamService.EXTRA_ACCESSORY_FD, fd)
+        try {
+            startForegroundService(service)
+        } catch (t: Throwable) {
+            Log.e("Camify", "AOA: startForegroundService falhou: ${t.message}")
+            showError("Falha ao iniciar o serviço AOA: ${t.message ?: t.javaClass.simpleName}")
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+        }
+    }
 
     // ------------------------------------------------------------------
     // Permissões
@@ -267,6 +348,7 @@ class MainActivity : Activity() {
         if (cameras.isEmpty()) loadCameras()
         maybeAutostart()
         maybeSwitchCamera()
+        if (pendingAccessory) maybeStartAccessory()
     }
 
     /** Extra opcional `camera=<id>` para trocar de câmera em runtime. */

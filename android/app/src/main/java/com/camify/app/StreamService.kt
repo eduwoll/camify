@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.util.concurrent.Executors
 
@@ -27,6 +28,11 @@ class StreamService : Service() {
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
+        /**
+         * fd bruto do acessório AOA (int). FDs não podem ir no Intent de um
+         * service; o fd é do mesmo processo, então o service o adota.
+         */
+        const val EXTRA_ACCESSORY_FD = "accessoryFd"
 
         private const val CHANNEL_ID = "camify"
         private const val NOTIFICATION_ID = 1
@@ -39,6 +45,8 @@ class StreamService : Service() {
     private var source: VideoSource? = null
     private var cameraId: String = "0"
     private var stopping = false
+    /** O stream atual usa o fd do acessório AOA (sem TCP/ServerSocket). */
+    private var aoaTransport = false
     /** Câmeras enumeradas no início; o handshake anuncia todas à GUI. */
     private var cameras: List<CameraInfo> = emptyList()
 
@@ -114,14 +122,40 @@ class StreamService : Service() {
     // ------------------------------------------------------------------
 
     private fun startStreaming(intent: Intent?) {
-        if (sender != null) return
+        val accessory = accessoryFrom(intent)
+        if (sender != null) {
+            if (accessory == null) return
+            // Um novo anexo AOA substitui o stream atual (TCP ou AOA).
+            generation++
+            releaseStream()
+            Status.running = false
+            Status.clearError()
+        }
         startStreaming(
             requestedCamera = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: cameraId,
-            requestedMode = intent?.getStringExtra(EXTRA_MODE)
+            requestedMode = intent?.getStringExtra(EXTRA_MODE),
+            accessory = accessory
         )
     }
 
-    private fun startStreaming(requestedCamera: String, requestedMode: String?) {
+    private fun accessoryFrom(intent: Intent?): ParcelFileDescriptor? {
+        val fd = intent?.getIntExtra(EXTRA_ACCESSORY_FD, -1) ?: -1
+        if (fd < 0) return null
+        intent?.removeExtra(EXTRA_ACCESSORY_FD)
+        return try {
+            ParcelFileDescriptor.fromFd(fd)
+        } catch (t: Throwable) {
+            Log.e("Camify", "fd do acessório inválido: ${t.message}")
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            null
+        }
+    }
+
+    private fun startStreaming(
+        requestedCamera: String,
+        requestedMode: String?,
+        accessory: ParcelFileDescriptor? = null
+    ) {
         if (sender != null) return
         stopping = false
 
@@ -140,8 +174,9 @@ class StreamService : Service() {
             return
         }
 
+        aoaTransport = accessory != null
         Status.reset()
-        launchStream(camera, mode)
+        launchStream(camera, mode, accessory)
         updateNotification()
     }
 
@@ -151,6 +186,11 @@ class StreamService : Service() {
      */
     private fun setMode(requested: String?) {
         if (requested.isNullOrBlank()) return
+        if (aoaTransport) {
+            Status.lastError =
+                "Troca de modo não é suportada no transporte AOA; pare e inicie de novo."
+            return
+        }
 
         if (sender == null) {
             // Serviço parado: apenas inicia já no modo pedido.
@@ -203,6 +243,11 @@ class StreamService : Service() {
      */
     private fun setCamera(requestedId: String?) {
         if (requestedId.isNullOrBlank()) return
+        if (aoaTransport) {
+            Status.lastError =
+                "Troca de câmera não é suportada no transporte AOA; pare e inicie de novo."
+            return
+        }
         if (sender == null) {
             cameraId = requestedId
             return
@@ -252,7 +297,11 @@ class StreamService : Service() {
     }
 
     /** Cria sender + source para o modo pedido e inicia a transmissão. */
-    private fun launchStream(camera: CameraInfo, mode: Mode) {
+    private fun launchStream(
+        camera: CameraInfo,
+        mode: Mode,
+        accessory: ParcelFileDescriptor? = null
+    ) {
         cameraId = camera.id
         Status.cameraId = camera.id
         Status.cameraLabel = camera.label
@@ -278,14 +327,15 @@ class StreamService : Service() {
                 submit {
                     if (streamGeneration == generation) fail(message)
                 }
-            }
+            },
+            accessory = accessory
         )
         sender = frameSender
 
         try {
             frameSender.start()
         } catch (t: Throwable) {
-            fail("Falha no servidor TCP: ${t.message ?: t.javaClass.simpleName}")
+            fail("Falha ao iniciar o transporte: ${t.message ?: t.javaClass.simpleName}")
             return
         }
 
@@ -381,6 +431,7 @@ class StreamService : Service() {
     }
 
     private fun fail(message: String) {
+        Log.e("Camify", "falha no stream: $message")
         Status.lastError = message
         stopEverything()
     }
@@ -394,6 +445,7 @@ class StreamService : Service() {
         val currentSender = sender
         sender = null
         runCatching { currentSender?.stop() }
+        aoaTransport = false
 
         Status.clientConnected = false
         Status.fps = 0

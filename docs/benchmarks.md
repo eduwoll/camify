@@ -300,6 +300,38 @@ Sintoma no S20 FE: o raw parecia mais saturado/contrastado que o H.264.
   ~1/255 em RGB); o problema visível era a faixa. O LUT assume faixa
   limitada — se algum encoder emitir full range, os extremos saturam.
 
+## AOA vs ADB (2026-11-27)
+
+Transporte AOA implementado no `camifyd` (`--transport aoa`) usando usbfs do
+Linux direto (`USBDEVFS_*`, sem libusb/crates). O host envia as strings do
+acessório (`SEND_STRING`, 52), inicia com `ACCESSORY_START` (53) e bombeia os
+endpoints bulk 0x81/0x01 para a mesma sessão de `127.0.0.1:5000`.
+
+Medição no S20 FE, USB 2.0, mesmo modo (1080p30 H.264 8 Mbps, câmera frontal),
+`--dry-run` (decode + descarte), amostras de `[stats]`:
+
+| Transporte | fps | Mbps | p50 | p95 | decode | rtt |
+|---|---|---|---|---|---|---|
+| AOA | 30,0 | 8,0 | 85,0 ms | 90,6 ms | 18,4 ms | 0,9 ms |
+| ADB | 30,1 | 8,1 | 84,1 ms | 91,0 ms | 18,4 ms | 1,8 ms |
+
+- A latência sensor→host é **equivalente** (diferença < 1 ms, dentro do
+  ruído): o gargalo é o pipeline do celular (captura + encoder) e o decode
+  no ffmpeg, não o transporte.
+- O RTT do PING/PONG cai pela metade (~1,8 → 0,9 ms), como esperado por não
+  passar pelo `adb forward`.
+- O AOA não mudou fps, bitrate ou quedas.
+- Observações de campo:
+  * O Samsung pede confirmação para abrir o app do acessório na primeira
+    conexão; marcar "Sempre abrir" evita o diálogo nas seguintes.
+  * O PID `18d1:2d01` mantém o ADB disponível durante o AOA (controle/probe);
+    `2d00` é só acessório. O reset da porta no fim da sessão devolve o MTP/adb.
+  * Câmera e modo vão no serial do descritor (`serial|camera|mode`), então o
+    host escolhe o modo sem adb; trocar modo/câmera durante o AOA ainda não é
+    suportado (pare e inicie de novo).
+  * A interface 0 precisa ser reclamada (`USBDEVFS_CLAIMINTERFACE`) antes do
+    bulk; sem isso o kernel avisa e o OUT pode fechar a sessão.
+
 ## Pendente
 
 - Sink `v4l2loopback` (carregado com `pkexec`).

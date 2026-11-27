@@ -5,6 +5,7 @@
 //! de `camify-core`.
 
 mod adb;
+mod aoa;
 mod args;
 mod ffmpeg;
 mod handshake;
@@ -13,6 +14,7 @@ mod procstat;
 mod session;
 mod signals;
 mod sink;
+mod usb;
 mod util;
 
 use std::process::ExitCode;

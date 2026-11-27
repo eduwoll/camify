@@ -13,7 +13,7 @@ use crate::parse::{
     parse_cameras_line, parse_modes_line, parse_probe_text, parse_stats, update_handshake,
     video_nr_from_path, Camera, Device, Handshake, Stats,
 };
-use crate::process::{self, DaemonConfig, Event};
+use crate::process::{self, DaemonConfig, Event, Transport};
 
 const LOG_LIMIT: usize = 500;
 
@@ -115,6 +115,7 @@ pub struct CamifyApp {
 
     // Configuração.
     v4l2: String,
+    transport: Transport,
     camera: String,
     mode: String,
     daemon_path: String,
@@ -179,6 +180,7 @@ impl CamifyApp {
             probe_modes: Vec::new(),
             probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
+            transport: Transport::Adb,
             camera: String::new(),
             mode: String::new(),
             daemon_path: process::default_daemon_path(),
@@ -246,10 +248,11 @@ impl CamifyApp {
             binary: self.daemon_path.trim().to_string(),
             serial,
             v4l2: self.v4l2.trim().to_string(),
+            transport: self.transport,
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
-            // A GUI controla o app; o modo só existe se o app estiver ativo.
-            launch: true,
+            // O AOA inicia o app pelo acessório USB; o adb só controla o TCP.
+            launch: self.transport == Transport::Adb,
         }
     }
 
@@ -1132,6 +1135,40 @@ impl CamifyApp {
         }
 
         ui.add_space(6.0);
+        ui.label(RichText::new("Transporte").size(12.0).color(MUTED));
+        let previous_transport = self.transport;
+        egui::ComboBox::from_id_salt("transport_combo")
+            .width(ui.available_width())
+            .selected_text(self.transport.label())
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.transport, Transport::Adb, Transport::Adb.label());
+                ui.selectable_value(&mut self.transport, Transport::Aoa, Transport::Aoa.label());
+            });
+        if self.transport != previous_transport {
+            if self.transport == Transport::Aoa {
+                self.push_log(
+                    "[gui] transporte AOA: o app é iniciado pelo acessório USB \
+                     (confirme no celular na primeira conexão).",
+                    LogKind::Info,
+                );
+            } else {
+                self.push_log("[gui] transporte ADB (TCP).", LogKind::Info);
+            }
+            if self.child.is_some()
+                && self.stop_deadline.is_none()
+                && !self.resetting
+                && self.state != RunState::Stopping
+            {
+                let config = self.current_config();
+                self.push_log(
+                    "[gui] transporte alterado; reiniciando o streaming…",
+                    LogKind::Info,
+                );
+                self.restart_with_config(config);
+            }
+        }
+
+        ui.add_space(6.0);
         ui.label(RichText::new("Caminho v4l2").size(12.0).color(MUTED));
         ui.add(
             egui::TextEdit::singleline(&mut self.v4l2)
@@ -1851,6 +1888,7 @@ mod tests {
             probe_modes: Vec::new(),
             probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
+            transport: Transport::Adb,
             camera: String::new(),
             mode: String::new(),
             daemon_path: String::new(),

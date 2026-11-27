@@ -84,6 +84,29 @@ cargo run --release -p camify-cli -- --probe --device R58M123ABC
 O probe abre o app no celular só para enumerar Camera2 + MediaCodec; nenhum
 serviço de câmera é iniciado.
 
+### Transporte AOA (USB direto)
+
+Além do TCP sobre `adb forward`, a GUI e o CLI têm o transporte **AOA**
+(Android Open Accessory): o vídeo vai por bulk USB direto, sem adb no caminho.
+Na GUI, escolha **Transporte → AOA (USB direto)** antes de Iniciar. O daemon
+encontra o aparelho no usbfs, envia as strings do acessório, troca o USB para
+`18d1:2d00/2d01` e faz uma ponte local para a sessão existente.
+
+```bash
+cd desktop
+cargo run --release -p camify-cli -- --transport aoa --device R58M123ABC --dry-run
+```
+
+- Na primeira conexão o Samsung pede para abrir o app do acessório; marque
+  **Sempre abrir o app Camify** para as próximas.
+- Câmera e modo escolhidos na GUI vão no serial do acessório
+  (`serial|camera|mode`), então funcionam sem adb.
+- Trocar câmera/modo **durante** o AOA ainda não é suportado; pare e inicie de
+  novo (ou use o ADB).
+- Em USB 2.0 a latência ficou igual à do ADB (p50 ~85 ms no S20 FE); veja
+  `docs/benchmarks.md`. O RTT cai de ~1,8 ms para ~0,9 ms.
+- Ao parar, a porta USB é resetada e o aparelho volta ao modo MTP/adb.
+
 Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.

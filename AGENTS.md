@@ -45,6 +45,8 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
 - O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.
 - A GUI consulta câmeras/modos com `camifyd --probe`: o host escuta na porta+1 (`adb reverse`) e o app envia só o handshake (`probe=1`), sem iniciar o `StreamService` nem abrir o v4l2. Selecionar um aparelho dispara esse probe.
+- `--transport aoa` usa usbfs direto (sem libusb): strings via `SEND_STRING` (52, terminadas em NUL), `ACCESSORY_START` (53), e a interface 0 precisa de `USBDEVFS_CLAIMINTERFACE` antes do bulk. O serial do descritor carrega `serial|camera|mode`.
+- No app, o fd do acessório vai para o `StreamService` como **int** (`detachFd`/`fromFd`): Android recusa `ParcelFileDescriptor` no Intent de um service. O Samsung pede confirmação do acessório na primeira conexão.
 - Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).
 
 ## Convenções

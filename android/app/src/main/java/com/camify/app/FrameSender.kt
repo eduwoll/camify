@@ -1,10 +1,13 @@
 package com.camify.app
 
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -20,8 +23,11 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
- * Servidor TCP local (127.0.0.1:5000): handshake textual, frames binários,
- * controle de keyframe e PING/PONG. Aceita um cliente por vez.
+ * Servidor TCP local (127.0.0.1:5000) **ou** transporte AOA: handshake
+ * textual, frames binários, controle de keyframe e PING/PONG.
+ *
+ * Com [accessory] preenchido, o app já foi iniciado pelo intent de acessório
+ * e os streams vêm do fd USB; nenhum `ServerSocket` é aberto.
  */
 class FrameSender(
     private val cameraId: String,
@@ -33,7 +39,9 @@ class FrameSender(
     private val onKeyframeRequest: () -> Unit,
     /** O host pediu para encerrar a transmissão (comando TEXT `stop`). */
     private val onStopRequest: () -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    /** Quando presente, transmite pelo fd do acessório AOA em vez de TCP. */
+    private val accessory: ParcelFileDescriptor? = null
 ) {
     companion object {
         private const val VIDEO_SLOT_CAPACITY = 1
@@ -79,6 +87,7 @@ class FrameSender(
     private var nextVideoSendUs = 0L
 
     private var acceptThread: Thread? = null
+    private var accessoryThread: Thread? = null
     private var writerThread: Thread? = null
     private var statsThread: Thread? = null
 
@@ -87,7 +96,13 @@ class FrameSender(
         if (running) return
         running = true
         Status.clientConnected = false
-        acceptThread = thread(name = "camify-accept", isDaemon = true) { acceptLoop() }
+        if (accessory != null) {
+            accessoryThread = thread(name = "camify-accessory", isDaemon = true) {
+                handleAccessory(accessory)
+            }
+        } else {
+            acceptThread = thread(name = "camify-accept", isDaemon = true) { acceptLoop() }
+        }
         statsThread = thread(name = "camify-stats", isDaemon = true) { statsLoop() }
     }
 
@@ -208,7 +223,9 @@ class FrameSender(
 
     @Synchronized
     fun stop() {
-        if (!running && serverSocket == null && clientSocket == null) return
+        if (!running && serverSocket == null && clientSocket == null && accessoryThread == null) {
+            return
+        }
         running = false
 
         closeQuietly(serverSocket)
@@ -216,13 +233,17 @@ class FrameSender(
         closeQuietly(clientSocket)
         clientSocket = null
         clientOut = null
+        // Fechar o fd do acessório desbloqueia as leituras/escritas pendentes.
+        runCatching { accessory?.close() }
         videoQueue.clear()
         controlQueue.clear()
 
         val accept = acceptThread
+        val accessoryWorker = accessoryThread
         val writer = writerThread
         val stats = statsThread
         acceptThread = null
+        accessoryThread = null
         writerThread = null
         statsThread = null
 
@@ -230,6 +251,10 @@ class FrameSender(
         if (accept != null && accept !== current) {
             accept.interrupt()
             runCatching { accept.join(1000) }
+        }
+        if (accessoryWorker != null && accessoryWorker !== current) {
+            accessoryWorker.interrupt()
+            runCatching { accessoryWorker.join(1000) }
         }
         if (writer != null && writer !== current) {
             writer.interrupt()
@@ -282,7 +307,6 @@ class FrameSender(
     }
 
     private fun handleClient(socket: Socket) {
-        var writer: Thread? = null
         try {
             socket.tcpNoDelay = true
             socket.soTimeout = 0
@@ -293,6 +317,40 @@ class FrameSender(
             val input = BufferedInputStream(socket.getInputStream(), RECV_BUFFER)
 
             clientSocket = socket
+            handleStream(input, out, { socket.isClosed }, { closeQuietly(socket) })
+        } catch (_: Exception) {
+            // Conexão caiu; limpeza no finally do handleStream.
+        } finally {
+            if (clientSocket === socket) clientSocket = null
+        }
+    }
+
+    /** Transmite pelo fd do acessório AOA (sem socket TCP). */
+    private fun handleAccessory(pfd: ParcelFileDescriptor) {
+        try {
+            val out = BufferedOutputStream(FileOutputStream(pfd.fileDescriptor), 256 * 1024)
+            val input = BufferedInputStream(FileInputStream(pfd.fileDescriptor), RECV_BUFFER)
+            handleStream(input, out, { !running }, { runCatching { pfd.close() } })
+            Log.d("Camify", "transporte AOA encerrado")
+        } catch (t: Throwable) {
+            if (running) {
+                Log.w("Camify", "AOA encerrado: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * Handshake + writer + reader para qualquer transporte. O `close` do
+     * chamador encerra o socket/fd; aqui cuidamos das filas e do writer.
+     */
+    private fun handleStream(
+        input: InputStream,
+        out: OutputStream,
+        isClosed: () -> Boolean,
+        close: () -> Unit
+    ) {
+        var writer: Thread? = null
+        try {
             videoQueue.clear()
             controlQueue.clear()
 
@@ -322,7 +380,7 @@ class FrameSender(
             }
 
             writer = thread(name = "camify-writer", isDaemon = true) {
-                writerLoop(socket, out)
+                writerLoop(out, isClosed)
             }
             writerThread = writer
 
@@ -331,18 +389,15 @@ class FrameSender(
                 runCatching { onKeyframeRequest() }
             }
 
-            readerLoop(socket, input, out)
+            readerLoop(input, out, isClosed)
         } catch (_: Exception) {
             // Conexão caiu; limpeza no finally.
         } finally {
             Status.clientConnected = false
-            if (clientSocket === socket) {
-                clientSocket = null
-                clientOut = null
-            }
+            clientOut = null
             videoQueue.clear()
             controlQueue.clear()
-            closeQuietly(socket)
+            close()
             val w = writer
             if (w != null && w !== Thread.currentThread()) {
                 w.interrupt()
@@ -368,9 +423,9 @@ class FrameSender(
         cameras = cameras
     )
 
-    private fun writerLoop(socket: Socket, out: OutputStream) {
+    private fun writerLoop(out: OutputStream, isClosed: () -> Boolean) {
         try {
-            while (running && !socket.isClosed) {
+            while (running && !isClosed()) {
                 // Controle primeiro; depois o slot de vídeo mais recente.
                 val frame = controlQueue.poll()
                     ?: videoQueue.poll(200, TimeUnit.MILLISECONDS)
@@ -428,13 +483,13 @@ class FrameSender(
         } catch (_: InterruptedException) {
             // Parada normal.
         } catch (_: Exception) {
-            closeQuietly(socket)
+            // O handleStream fecha o transporte no finally.
         }
     }
 
-    private fun readerLoop(socket: Socket, input: InputStream, out: OutputStream) {
+    private fun readerLoop(input: InputStream, out: OutputStream, isClosed: () -> Boolean) {
         val header = ByteArray(Protocol.HEADER_SIZE)
-        while (running && !socket.isClosed) {
+        while (running && !isClosed()) {
             if (!readFully(input, header, 0, header.size)) break
             val parsed = Protocol.parseHeader(header) ?: break
             if (parsed.payloadSize > MAX_INBOUND_PAYLOAD) break

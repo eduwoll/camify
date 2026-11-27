@@ -22,11 +22,11 @@ use camify_core::{
     LatencyStats, RateCounter, HEADER_SIZE,
 };
 
-use crate::args::Args;
+use crate::args::{Args, Transport};
 use crate::handshake::{self, Handshake, StreamCodec};
 use crate::sink::Sink;
 use crate::util::{lock, sleep_interruptible, unix_us};
-use crate::{adb, ffmpeg, procstat, signals};
+use crate::{adb, aoa, ffmpeg, procstat, signals};
 
 /// Limite de sanidade para um payload de frame (proteção contra lixo no socket).
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -49,6 +49,8 @@ const FLOW_PAUSE_MS: u32 = 500;
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// No AOA a confirmação do acessório/permissão no celular pode demorar mais.
+const AOA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fatia de espera usada ao sondar o primeiro frame quando o handshake não
 /// declara codec. Mantém Ctrl+C responsivo mesmo sem tráfego.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -86,50 +88,80 @@ pub fn run(args: &Args) -> SessionEnd {
             }
         }
     };
-    let (stream, reader, handshake) = prepared;
-    run_stream(args, stream, reader, handshake)
+    let (stream, reader, handshake, bridge) = prepared;
+    let end = run_stream(args, stream, reader, handshake);
+    // Mantém a ponte AOA viva durante toda a sessão; ao sair, o reset da
+    // porta devolve o aparelho ao modo USB normal.
+    drop(bridge);
+    end
 }
 
-type Prepared = (TcpStream, BufReader<TcpStream>, Handshake);
+type Prepared = (
+    TcpStream,
+    BufReader<TcpStream>,
+    Handshake,
+    Option<aoa::Bridge>,
+);
 
 /// Verifica o adb, cria o forward, opcionalmente inicia o app e lê o handshake.
+///
+/// No transporte AOA, quem cria o "encaminhamento" é a ponte USB local: o
+/// aparelho entra em modo acessório e a sessão conecta na mesma porta local.
 fn prepare(args: &Args) -> Result<Prepared, String> {
-    let state = adb::state(&args.device)?;
-    match args.device.as_deref() {
-        Some(serial) => println!("[adb] estado: {state} (serial {serial})"),
-        None => println!("[adb] estado: {state}"),
-    }
-
-    adb::forward(&args.device, args.port)?;
-    println!(
-        "[adb] forward tcp:{} -> tcp:{}",
-        args.port, args.port
-    );
-
-    if args.launch || args.mode.is_some() || args.camera.is_some() {
-        adb::launch(
-            &args.device,
-            args.mode.as_deref(),
-            args.camera.as_deref(),
-        )?;
-        let camera = args
-            .camera
-            .as_deref()
-            .map(|value| format!(", camera={value}"))
-            .unwrap_or_default();
-        match args.mode.as_deref() {
-            Some(mode) => println!("[adb] app reiniciado no modo {mode}{camera}"),
-            None => println!("[adb] app iniciado com autostart=true{camera}"),
+    let bridge = match args.transport {
+        Transport::Aoa => {
+            let bridge = aoa::Bridge::start(args)?;
+            println!(
+                "[aoa] ponte local pronta em 127.0.0.1:{} (vídeo pelo USB, sem adb forward)",
+                args.port
+            );
+            Some(bridge)
         }
-    }
+        Transport::Adb => {
+            let state = adb::state(&args.device)?;
+            match args.device.as_deref() {
+                Some(serial) => println!("[adb] estado: {state} (serial {serial})"),
+                None => println!("[adb] estado: {state}"),
+            }
+
+            adb::forward(&args.device, args.port)?;
+            println!(
+                "[adb] forward tcp:{} -> tcp:{}",
+                args.port, args.port
+            );
+
+            if args.launch || args.mode.is_some() || args.camera.is_some() {
+                adb::launch(
+                    &args.device,
+                    args.mode.as_deref(),
+                    args.camera.as_deref(),
+                )?;
+                let camera = args
+                    .camera
+                    .as_deref()
+                    .map(|value| format!(", camera={value}"))
+                    .unwrap_or_default();
+                match args.mode.as_deref() {
+                    Some(mode) => println!("[adb] app reiniciado no modo {mode}{camera}"),
+                    None => println!("[adb] app iniciado com autostart=true{camera}"),
+                }
+            }
+            None
+        }
+    };
 
     let stream = connect_with_retry(args.port)?;
+    let handshake_timeout = if args.transport == Transport::Aoa {
+        AOA_HANDSHAKE_TIMEOUT
+    } else {
+        HANDSHAKE_TIMEOUT
+    };
 
     stream
         .set_nodelay(true)
         .map_err(|e| format!("não foi possível ativar TCP_NODELAY: {e}"))?;
     stream
-        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+        .set_read_timeout(Some(handshake_timeout))
         .map_err(|e| format!("não foi possível configurar timeout de leitura: {e}"))?;
 
     let reader_stream = stream
@@ -144,7 +176,7 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
                     "tempo esgotado ({} s) aguardando o handshake. O app Camify \
                      está aberto e o streaming foi iniciado?",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                    handshake_timeout.as_secs()
                 ),
                 _ => format!("falha no handshake: {err}"),
             };
@@ -156,7 +188,7 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
         .set_read_timeout(None)
         .map_err(|e| format!("não foi possível remover o timeout de leitura: {e}"))?;
 
-    Ok((stream, reader, handshake))
+    Ok((stream, reader, handshake, bridge))
 }
 
 /// Conecta em 127.0.0.1:port com 10 tentativas de 500 ms.
@@ -659,6 +691,7 @@ fn print_session_header(
         "raw NV12 (escrita direta, sem ffmpeg)".to_string()
     };
     println!(" caminho     : {path}");
+    println!(" transporte  : {}", args.transport.label());
     println!(
         " adb         : {}",
         args.device.as_deref().unwrap_or("(dispositivo único)")
@@ -1948,6 +1981,7 @@ mod tests {
             dry_run: true,
             launch: false,
             probe: false,
+            transport: Transport::Adb,
             camera: None,
             mode: None,
             device: None,

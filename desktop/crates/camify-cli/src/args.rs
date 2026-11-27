@@ -23,6 +23,7 @@ OPÇÕES:
                        Sink v4l2loopback (padrão: /dev/video10)
     --device <SERIAL>  Serial do aparelho para `adb -s <SERIAL>`
     --probe            Consulta câmeras e modos sem iniciar o stream
+    --transport <MODO> adb (padrão) ou aoa (USB bulk direto)
     --dry-run          Processa e descarta os frames (não abre o v4l2)
     --launch           Inicia o app Camify no celular com autostart
     --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
@@ -36,12 +37,39 @@ EXEMPLOS:
     camifyd --launch --dry-run
     camifyd --mode 640x480@30:raw --dry-run
     camifyd --probe --device R58M123ABC
+    camifyd --transport aoa --dry-run
 
 O módulo v4l2loopback não é carregado automaticamente. Se o dispositivo
 não existir, rode:
     ./scripts/v4l2loopback.sh
 
 ";
+/// Transporte do vídeo entre o aparelho e o daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP sobre `adb forward` (padrão).
+    Adb,
+    /// USB bulk direto no modo Android Open Accessory.
+    Aoa,
+}
+
+impl Transport {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "adb" => Some(Self::Adb),
+            "aoa" => Some(Self::Aoa),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adb => "ADB",
+            Self::Aoa => "AOA",
+        }
+    }
+}
+
 /// Argumentos efetivos do daemon.
 #[derive(Debug, Clone)]
 pub struct Args {
@@ -50,6 +78,7 @@ pub struct Args {
     pub dry_run: bool,
     pub launch: bool,
     pub probe: bool,
+    pub transport: Transport,
     pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
@@ -70,6 +99,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         dry_run: false,
         launch: false,
         probe: false,
+        transport: Transport::Adb,
         camera: None,
         mode: None,
         device: None,
@@ -83,6 +113,14 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "--dry-run" => args.dry_run = true,
             "--launch" => args.launch = true,
             "--probe" => args.probe = true,
+            "--transport" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--transport exige adb ou aoa".to_string())?;
+                args.transport = Transport::parse(value)
+                    .ok_or_else(|| format!("transporte inválido: {value:?} (use adb ou aoa)"))?;
+            }
             "--camera" => {
                 i += 1;
                 let value = raw
@@ -130,6 +168,10 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
                     args.device = Some(parse_device(value)?);
                 } else if let Some(value) = arg.strip_prefix("--camera=") {
                     args.camera = Some(parse_camera(value)?);
+                } else if let Some(value) = arg.strip_prefix("--transport=") {
+                    args.transport = Transport::parse(value).ok_or_else(|| {
+                        format!("transporte inválido: {value:?} (use adb ou aoa)")
+                    })?;
                 } else if arg.starts_with('-') {
                     return Err(format!("opção desconhecida: {arg}"));
                 } else {
@@ -197,6 +239,7 @@ mod tests {
         assert!(!args.dry_run);
         assert!(!args.launch);
         assert!(!args.probe);
+        assert_eq!(args.transport, Transport::Adb);
         assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
@@ -221,6 +264,7 @@ mod tests {
             "--dry-run",
             "--launch",
             "--probe",
+            "--transport=aoa",
         ]);
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
@@ -229,6 +273,16 @@ mod tests {
         assert!(args.dry_run);
         assert!(args.launch);
         assert!(args.probe);
+        assert_eq!(args.transport, Transport::Aoa);
+    }
+
+    #[test]
+    fn transporte_por_espaco_e_invalido() {
+        let args = parse_ok(&["--transport", "AOA"]);
+        assert_eq!(args.transport, Transport::Aoa);
+        assert!(parse(vec!["--transport".into()]).is_err());
+        assert!(parse(vec!["--transport".into(), "usb".into()]).is_err());
+        assert!(parse(vec!["--transport=usb".into()]).is_err());
     }
 
     #[test]

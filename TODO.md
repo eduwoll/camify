@@ -70,7 +70,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 
 ## M3 — Produto no Linux
 
-- [ ] Transporte AOA (libusb/nusb) sem depender de `adb`
+- [x] Transporte AOA (usbfs direto) para o vídeo, sem depender de `adb`
+- [x] Seletor de transporte ADB/AOA na GUI e comparação de latência
 - [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer

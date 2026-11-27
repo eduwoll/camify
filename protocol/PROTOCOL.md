@@ -1,8 +1,10 @@
 # Protocolo Camify v1
 
-Transporte: TCP sobre `adb forward tcp:5000 tcp:5000` (M1). O app escuta em
-`127.0.0.1:5000`; o host conecta. Em fases futuras o mesmo framing roda sobre
-AOA bulk.
+Transporte: TCP sobre `adb forward tcp:5000 tcp:5000` (padrão) ou bulk USB
+direto no modo Android Open Accessory (AOA). Nos dois casos o fluxo de bytes é
+idêntico: handshake texto, framing binário e comandos TEXT. No AOA o host é
+quem inicia o modo acessório e o app recebe o fd via `USB_ACCESSORY_ATTACHED`;
+o `camifyd` faz uma ponte local para reaproveitar a mesma sessão.
 
 ## Handshake (texto)
 

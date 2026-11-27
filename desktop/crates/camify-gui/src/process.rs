@@ -37,6 +37,24 @@ pub enum Event {
     },
 }
 
+/// Transporte do vídeo entre o daemon e o aparelho.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP sobre `adb forward` (padrão).
+    Adb,
+    /// USB bulk direto no modo Android Open Accessory.
+    Aoa,
+}
+
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adb => "ADB (TCP)",
+            Self::Aoa => "AOA (USB direto)",
+        }
+    }
+}
+
 /// Parâmetros para iniciar o `camifyd`.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
@@ -45,6 +63,7 @@ pub struct DaemonConfig {
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
+    pub transport: Transport,
     pub launch: bool,
 }
 
@@ -58,6 +77,10 @@ impl DaemonConfig {
         }
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
+        if self.transport == Transport::Aoa {
+            parts.push("--transport".into());
+            parts.push("aoa".into());
+        }
         if let Some(camera) = self.camera.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--camera".into());
             parts.push(camera.into());
@@ -243,6 +266,9 @@ pub fn spawn_daemon(
         command.arg("--device").arg(serial);
     }
     command.arg("--v4l2").arg(&config.v4l2);
+    if config.transport == Transport::Aoa {
+        command.arg("--transport").arg("aoa");
+    }
     if let Some(camera) = config.camera.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--camera").arg(camera);
     }
@@ -552,7 +578,7 @@ fn reset_log(tx: &Sender<Event>, ctx: &egui::Context, text: impl Into<String>, s
 
 #[cfg(test)]
 mod tests {
-    use super::v4l2_reset_script;
+    use super::{v4l2_reset_script, DaemonConfig, Transport};
 
     #[test]
     fn script_de_reset() {
@@ -562,5 +588,22 @@ mod tests {
              video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=2"
         );
         assert!(v4l2_reset_script(7).contains("video_nr=7"));
+    }
+
+    #[test]
+    fn comando_aoa_nao_passa_launch() {
+        let config = DaemonConfig {
+            binary: "camifyd".to_string(),
+            serial: Some("ABC".to_string()),
+            v4l2: "/dev/video10".to_string(),
+            camera: None,
+            mode: Some("1920x1080@30:h264".to_string()),
+            transport: Transport::Aoa,
+            launch: false,
+        };
+        let line = config.command_line();
+        assert!(line.contains("--transport aoa"));
+        assert!(line.contains("--mode 1920x1080@30:h264"));
+        assert!(!line.contains("--launch"));
     }
 }

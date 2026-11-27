@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Filtro do acessório AOA. O host (camifyd com transporte aoa) envia
+  exatamente estes valores no descritor; qualquer divergência impede o
+  Android de iniciar o app quando o aparelho entra no modo acessório.
+-->
+<resources>
+    <usb-accessory
+        manufacturer="Camify"
+        model="Camify Webcam"
+        version="1.0" />
+</resources>
