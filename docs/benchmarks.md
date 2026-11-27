@@ -59,9 +59,13 @@ Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
 |---|---|---|---|---|---|
 | H.264 | `c2.exynos.h264.encoder` | 1080p30 | 8 Mbps | ~110–127 ms | ~21 ms |
 | HEVC | `c2.exynos.hevc.encoder` | 1080p30 | 5,2 Mbps | **~104 ms** | ~24 ms |
-| MPEG-4 | — | — | — | — | **não exposto** |
+| MPEG-4 | `c2.android.mpeg4.encoder` | **176x144@30** | ~0,3 Mbps | ~102–129 ms | — |
 
-O A57 (Android 17/Exynos) expôs H.264, HEVC e raw; **nenhum encoder MPEG-4**.
+O A57 (Android 17/Exynos) expôs H.264, HEVC e raw; o MPEG-4 só existe em
+software e o encoder anuncia largura/altura máximas de 176x144 (QCIF). Testar
+640x480 falha na configuração com `BAD_VALUE`, então a dropdown usa o maior
+tamanho que o encoder aceita de fato — útil apenas para validar o caminho
+MPEG-4, não para webcam. O fallback de tamanhos fica em `Capabilities.kt`.
 HEVC ficou com latência ligeiramente menor e 35% menos bitrate que H.264.
 
 ## HEVC e MPEG-4 (2026-11-26)

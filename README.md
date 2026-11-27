@@ -95,7 +95,8 @@ docs/      medições e decisões
   não há 60 fps nele.
 - **Dropdown de compressão separada**: H.264, HEVC, MPEG-4 e RAW para cada
   câmera; a dropdown de Modo mostra as resoluções/encoders do codec escolhido.
-  HEVC funciona em 1080p; MPEG-4 só em 640x480 no S20 FE (experimental).
+  HEVC funciona em 1080p; MPEG-4 é experimental e limitado pelo aparelho:
+  640x480 no S20 FE e apenas 176x144 no A57 (encoders de software).
 - **Dropdown de modos com encoders**: cada resolução H.264 mostra o encoder
   (`qcom-hw`, `exynos-hw`, `aosp-sw` etc.). O hardware é o padrão; o software
   aparece para comparação.

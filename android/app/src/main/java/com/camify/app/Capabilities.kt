@@ -296,9 +296,19 @@ object Capabilities {
         for ((codec, bases) in CODEC_BASES) {
             val encoders = encodersByCodec[codec].orEmpty()
             if (encoders.isEmpty()) continue
-            val group = buildVideoModes(chars, encoderSizes, encoders, codec, bases, aeMax)
-            group.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
-            modes.addAll(group)
+            val built = buildVideoModes(chars, encoderSizes, encoders, codec, bases, aeMax)
+            // Capabilities mentirosas/limitadas (ex.: MPEG-4 só até 176x144):
+            // cai para o maior tamanho de câmera que o encoder aceita de fato.
+            val group = if (built.isEmpty()) {
+                fallbackVideoModes(chars, encoderSizes, encoders, codec, aeMax)
+            } else {
+                built
+            }
+            if (group.isEmpty()) logRejectedCodec(codec, encoders)
+            val sorted = group.sortedWith(
+                compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps }
+            )
+            modes.addAll(sorted.distinctBy { it.id })
         }
 
         val rawCandidates = rawSizes
@@ -367,7 +377,79 @@ object Capabilities {
     /** Banda bruta em bits/s, anunciada no handshake do modo raw. */
     private fun rawBitrate(w: Int, h: Int, fps: Int): Int = w * h * 3 / 2 * fps * 8
 
-    /** Encoders de um MIME, hardware primeiro, sem tags duplicadas. */
+    /**
+     * Fallback para encoders que anunciam menos que os tamanhos padrão
+     * (ex.: MPEG-4 do A57 só até 176x144). Escolhe, por encoder, o maior
+     * tamanho de câmera dentro do range anunciado, com o bitrate ~0,33 bpp.
+     */
+    private fun fallbackVideoModes(
+        chars: CameraCharacteristics,
+        encoderSizes: Set<Pair<Int, Int>>,
+        encoders: List<Encoder>,
+        codec: Codec,
+        aeMax: Int
+    ): List<Mode> {
+        val modes = ArrayList<Mode>()
+        for (encoder in encoders) {
+            val maxW: Int
+            val maxH: Int
+            val fpsRange: android.util.Range<Int>
+            try {
+                maxW = encoder.caps.supportedWidths.upper
+                maxH = encoder.caps.supportedHeights.upper
+                fpsRange = encoder.caps.supportedFrameRates
+            } catch (_: Throwable) {
+                continue
+            }
+            val size = encoderSizes
+                .filter { (w, h) ->
+                    w >= 160 && h >= 120 && w <= maxW && h <= maxH && w * h <= RAW_MAX_PIXELS
+                }
+                .maxByOrNull { it.first.toLong() * it.second }
+                ?: continue
+
+            val cameraFps = cameraMaxFps(chars, Size(size.first, size.second))
+            val maxFps = min(
+                if (cameraFps > 0) cameraFps else aeMax.toDouble(),
+                aeMax.toDouble()
+            )
+            for (fps in FPS_CANDIDATES) {
+                if (fps > maxFps) continue
+                if (fps < fpsRange.lower || fps > fpsRange.upper) continue
+                val bitrate = (size.first.toLong() * size.second * fps / 3)
+                    .toInt()
+                    .coerceAtLeast(300_000)
+                modes.add(
+                    Mode(
+                        size.first, size.second, fps, bitrate, codec,
+                        encoderName = encoder.name,
+                        encoderTag = encoder.tag
+                    )
+                )
+            }
+        }
+        return modes
+    }
+
+    /** Diagnóstico: um codec com encoder mas nenhum modo aprovado pelo filtro. */
+    private fun logRejectedCodec(codec: Codec, encoders: List<Encoder>) {
+        val detail = encoders.joinToString { encoder ->
+            try {
+                val c = encoder.caps
+                "${encoder.name}[w=${c.supportedWidths.lower}..${c.supportedWidths.upper} " +
+                    "h=${c.supportedHeights.lower}..${c.supportedHeights.upper}]"
+            } catch (_: Throwable) {
+                encoder.name
+            }
+        }
+        Log.d("Camify", "codec ${codec.wire} sem modos utilizáveis: $detail")
+    }
+
+    /**
+     * Encoders de um MIME, hardware primeiro. Tags duplicadas (C2 + OMX)
+     * continuam na lista: o tamanho decide qual serve, e o dedup por tag
+     * acontece só nos modos aprovados.
+     */
     private fun loadEncoders(mime: String?): List<Encoder> {
         if (mime == null) return emptyList()
         val result = ArrayList<Encoder>()
@@ -399,7 +481,6 @@ object Capabilities {
         }
         return result
             .sortedByDescending { it.hardware }
-            .distinctBy { it.tag }
     }
 
     private fun encoderTag(name: String, hardware: Boolean): String {
