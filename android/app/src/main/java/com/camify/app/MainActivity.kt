@@ -264,7 +264,9 @@ class MainActivity : Activity() {
         camera?.let { service.putExtra(StreamService.EXTRA_CAMERA_ID, it.id) }
         mode?.let { service.putExtra(StreamService.EXTRA_MODE, it.id) }
         return try {
-            if (probe) startService(service) else startForegroundService(service)
+            // Probe e stream entram em foreground: o attach pode chegar com
+            // o app em background e startService seria recusado.
+            startForegroundService(service)
             true
         } catch (t: Throwable) {
             Log.e("Camify", "AOA: startService falhou: ${t.message}")

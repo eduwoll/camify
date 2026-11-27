@@ -177,7 +177,19 @@ pub fn refresh_devices(
                 .arg("--reset-usb")
                 .output();
         }
-        let result = list_devices(&binary);
+        let mut result = list_devices(&binary);
+        // Após o reset o USB reenumera; a primeira listagem pode cair no
+        // intervalo sem dispositivo. Tenta de novo por alguns segundos.
+        if reset_aoa {
+            for _ in 0..6 {
+                let empty = matches!(&result, Ok(devices) if devices.is_empty());
+                if !empty {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+                result = list_devices(&binary);
+            }
+        }
         let _ = tx.send(Event::Devices(result));
         ctx.request_repaint();
     });

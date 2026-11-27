@@ -118,11 +118,9 @@ Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.
 
-Ao trocar o aparelho USB (desconectar um e conectar outro), a GUI detecta a
-mudança sozinha (consulta o USB a cada 2 s; **Atualizar** força na hora),
-descarta os modos do aparelho anterior e consulta as capacidades do novo sem
-iniciar o stream. Se já houver transmissão ativa, o daemon é reiniciado no
-aparelho novo.
+A GUI não faz polling do USB. Ao trocar o aparelho, clique em **Atualizar**
+(com o daemon parado) para relistar; depois de um Stop ela relista sozinha. O
+seletor de dispositivo fica bloqueado durante a sondagem e o streaming.
 
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática

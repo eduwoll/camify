@@ -85,6 +85,7 @@ class StreamService : Service() {
             if (!stopping) sender?.sendTextNow(Protocol.CMD_STOPPED)
             releaseStream()
             cancelProbe()
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             Status.running = false
             Status.modeId = ""
         }
@@ -135,6 +136,7 @@ class StreamService : Service() {
 
     /** Sondagem curta: abre o acessório, envia o handshake e encerra o serviço. */
     private fun probeAccessory(intent: Intent?) {
+        if (!enterForeground("Sondando capacidades…")) return
         val accessory = accessoryFrom(intent) ?: run {
             stopSelf()
             return

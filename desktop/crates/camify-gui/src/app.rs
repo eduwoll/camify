@@ -105,7 +105,6 @@ pub struct CamifyApp {
     known_serial: Option<String>,
     devices_error: Option<String>,
     refreshing_devices: bool,
-    last_device_poll: Option<Instant>,
 
     // Capacidades consultadas sem iniciar o stream.
     probing: bool,
@@ -172,7 +171,6 @@ impl CamifyApp {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            last_device_poll: None,
             probing: false,
             probed_serial: None,
             probe_default_camera: None,
@@ -226,21 +224,6 @@ impl CamifyApp {
         process::refresh_devices(
             self.daemon_path.trim().to_string(),
             reset_aoa,
-            self.tx.clone(),
-            self.ctx.clone(),
-        );
-    }
-
-    /// Consulta periódica e silenciosa: detecta troca de aparelho sem exigir
-    /// o botão Atualizar e sem encher o log quando nada mudou.
-    fn poll_devices(&mut self) {
-        if self.refreshing_devices || self.resetting {
-            return;
-        }
-        self.refreshing_devices = true;
-        process::refresh_devices(
-            self.daemon_path.trim().to_string(),
-            false,
             self.tx.clone(),
             self.ctx.clone(),
         );
@@ -1109,30 +1092,41 @@ impl CamifyApp {
 
         let mut refresh = false;
         let mut probe_now = false;
-        egui::ComboBox::from_id_salt("device_combo")
-            .width(ui.available_width())
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                for (serial, label) in &choices {
-                    let selected = self.selected_serial.as_ref() == serial.as_ref();
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.selected_serial = serial.clone();
-                        ui.close_menu();
+        let device_locked = self.probing || self.child.is_some() || self.resetting;
+
+        ui.add_enabled_ui(!device_locked, |ui| {
+            egui::ComboBox::from_id_salt("device_combo")
+                .width(ui.available_width())
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    for (serial, label) in &choices {
+                        let selected = self.selected_serial.as_ref() == serial.as_ref();
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.selected_serial = serial.clone();
+                            ui.close_menu();
+                        }
                     }
-                }
-            });
+                });
+        });
+        if device_locked {
+            ui.label(
+                RichText::new("dispositivo bloqueado durante sondagem/streaming")
+                    .size(10.5)
+                    .color(MUTED),
+            );
+        }
         // Seleção manual de outro aparelho: invalida os modos do anterior.
         self.note_effective_device();
 
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!self.resetting, egui::Button::new("Atualizar"))
+                .add_enabled(!device_locked, egui::Button::new("Atualizar"))
                 .clicked()
             {
                 refresh = true;
             }
             let probe_button = ui.add_enabled(
-                !self.resetting && self.child.is_none() && !self.probing,
+                !device_locked,
                 egui::Button::new("Sondar"),
             );
             let probe_button = probe_button.on_hover_text(
@@ -1145,7 +1139,7 @@ impl CamifyApp {
             if self.refreshing_devices {
                 ui.spinner();
                 ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
-            } else if self.devices.is_empty() {
+            } else if self.devices.is_empty() && !device_locked {
                 ui.label(
                     RichText::new("nenhum dispositivo listado")
                         .size(11.0)
@@ -1722,15 +1716,6 @@ impl eframe::App for CamifyApp {
         // Mantém a UI viva para drenar o canal e atualizar a idade do stats.
         ctx.request_repaint_after(Duration::from_millis(100));
 
-        // Revalida os aparelhos a cada 2 s para reagir a trocas no cabo.
-        if self
-            .last_device_poll
-            .map_or(true, |at| at.elapsed() >= Duration::from_secs(2))
-        {
-            self.last_device_poll = Some(Instant::now());
-            self.poll_devices();
-        }
-
         self.drain_events();
         self.poll_processes();
 
@@ -1879,7 +1864,6 @@ mod tests {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            last_device_poll: None,
             probing: false,
             probed_serial: None,
             probe_default_camera: None,
