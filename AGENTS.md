@@ -1,0 +1,51 @@
+# Camify — instruções para agentes
+
+Webcam USB via Android: app Kotlin (Camera2 → MediaCodec) envia frames por TCP
+sobre `adb forward`; o daemon Rust `camifyd` decodifica com `ffmpeg` (H.264,
+HEVC, MPEG-4) ou escreve NV12 raw direto no `v4l2loopback`. Docs, logs e
+mensagens do repo são em português — mantenha esse idioma.
+
+## Comandos
+
+```bash
+./scripts/build-android.sh        # gradlew assembleDebug; APK em android/app/build/outputs/apk/debug/
+./scripts/install-android.sh      # adb install -r do APK acima
+./scripts/v4l2loopback.sh         # cria /dev/video10 (usa pkexec; nunca sudo)
+./scripts/reset-v4l2loopback.sh   # recarrega o módulo quando o sink fica inconsistente
+./scripts/dev.sh                  # adb forward + daemon; cai em --dry-run sem /dev/video10
+./scripts/view.sh                 # ffplay no formato atual do sink
+./scripts/run-mode.sh 640x480@30:raw
+
+cd desktop
+cargo test --workspace                    # testes unitários (Rust)
+cargo test -p camify-core to_annexb       # um teste por filtro de nome
+cargo run --release -p camify-cli -- --v4l2 /dev/video10
+cargo build --release -p camify-gui       # depois execute ./target/release/camify-gui
+```
+
+- Não há CI, lint ou formatter configurados; a verificação é `cargo test --workspace` e compilar os dois binários.
+- `camifyd` sempre roda `adb get-state` e `adb forward`; não existe modo sem adb (o `--no-adb` citado em `tools/mock_device.py` não foi implementado). Sem o app transmitindo, o handshake expira em 15 s.
+
+## Estrutura e limites
+
+- `desktop/crates/camify-core`: header binário, AVCC→Annex B, métricas. **Sem dependências externas** (só `std`).
+- `desktop/crates/camify-cli`: daemon `camifyd`, também **só `std`**. Não adicione crates externas aqui; a decisão do M1 é intencional.
+- `desktop/crates/camify-gui`: eframe/egui 0.29 (`glow` + `x11`). **Não depende de `camify-core`**: inicia o `camifyd` e interpreta as linhas do stdout/stderr dele (`[stats]`, handshake, modos) em `parse.rs`. Mudar o formato dessas linhas quebra a GUI — atualize `parse.rs` e os testes junto.
+- A GUI procura o daemon ao lado do próprio executável e depois em `desktop/target/release/camifyd`; para usar a GUI, compile também `camify-cli`.
+- `android/`: Kotlin sem AndroidX/Compose (M1), `minSdk 30`, `compileSdk 35`, JDK 17. O caminho do SDK fica em `android/local.properties` (ignorado pelo git).
+- `protocol/PROTOCOL.md` é o contrato: header fixo de 32 bytes, little-endian, handshake em texto. Qualquer mudança deve ser espelhada em `android/.../Protocol.kt`, `desktop/crates/camify-core/src/lib.rs` e no `PROTOCOL.md`.
+
+## Gotchas de runtime
+
+- O sink é **sempre 1920x1080 NV12**; modos menores são escalados/letterboxed pelo daemon. Não fixe `-video_size` do modo do celular ao abrir o `/dev/video10` (use `scripts/view.sh`).
+- Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, o loopback ficou inconsistente (normal após matar o daemon no meio da escrita): rode `./scripts/reset-v4l2loopback.sh`.
+- Raw usa slot único (latest-frame-wins) e flow control por idade/pausa; H.264/HEVC **não** podem descartar P-frames.
+- `--mode` e `--launch` usam `am start` com `FLAG_ACTIVITY_SINGLE_TOP` (`0x20000000`); reenviar o mesmo modo é idempotente.
+- Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
+- O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.
+- Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).
+
+## Convenções
+
+- Commits seguem o padrão do histórico: `M2: ...`, `docs: ...`, `fix: ...`, `chore: ...`, `test: ...`, `protocol: ...`.
+- Ao concluir itens, atualize os checkboxes de `TODO.md`; ao mudar o pipeline, registre medições em `docs/benchmarks.md`.

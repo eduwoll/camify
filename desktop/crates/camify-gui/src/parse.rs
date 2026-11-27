@@ -265,9 +265,35 @@ pub fn parse_modes_line(line: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Extrai o número de `/dev/videoN` (default 10).
+///
+/// Usado no comando de reset do v4l2loopback. Caminhos sem dígitos no final
+/// caem no valor padrão.
+pub fn video_nr_from_path(path: &str) -> u32 {
+    let digits: String = path
+        .trim()
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    digits.parse().unwrap_or(10)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_nr() {
+        assert_eq!(video_nr_from_path("/dev/video10"), 10);
+        assert_eq!(video_nr_from_path("/dev/video0"), 0);
+        assert_eq!(video_nr_from_path("/dev/video42"), 42);
+        assert_eq!(video_nr_from_path("/dev/video"), 10);
+        assert_eq!(video_nr_from_path(""), 10);
+    }
 
     #[test]
     fn adb_devices() {

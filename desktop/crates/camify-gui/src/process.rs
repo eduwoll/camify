@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -22,9 +23,17 @@ pub enum Event {
     ViewerLine { text: String, stderr: bool },
     /// Resultado de `adb devices -l`.
     Devices(Result<Vec<Device>, String>),
+    /// Saída do processo de reset (pkexec/mensagens de parada).
+    ResetLine { text: String, stderr: bool },
+    /// Fim do reset do v4l2.
+    ResetFinished {
+        success: bool,
+        exit_code: Option<i32>,
+    },
 }
 
 /// Parâmetros para iniciar o `camifyd`.
+#[derive(Clone, Debug)]
 pub struct DaemonConfig {
     pub binary: String,
     pub serial: Option<String>,
@@ -306,4 +315,183 @@ pub fn send_sigterm(pid: u32) -> bool {
 #[cfg(not(unix))]
 pub fn send_sigterm(_pid: u32) -> bool {
     false
+}
+
+/// Script exato passado para `pkexec sh -c`.
+pub fn v4l2_reset_script(video_nr: u32) -> String {
+    format!(
+        "modprobe -r v4l2loopback 2>/dev/null; \
+         modprobe v4l2loopback video_nr={video_nr} card_label=Camify \
+         exclusive_caps=1 max_buffers=2"
+    )
+}
+
+/// Recarrega o v4l2loopback via pkexec numa thread.
+///
+/// O daemon e o viewer já vêm com SIGTERM enviado pela UI; esta thread espera
+/// os processos saírem (com SIGKILL de segurança) antes de chamar o pkexec.
+/// Nada aqui bloqueia a UI.
+pub fn reset_v4l2_async(
+    video_nr: u32,
+    daemon: Option<Child>,
+    viewer: Option<Child>,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        if let Some(child) = daemon {
+            stop_child_for_reset(child, "camifyd", &tx, &ctx);
+        }
+        if let Some(child) = viewer {
+            stop_child_for_reset(child, "viewer", &tx, &ctx);
+        }
+
+        let script = v4l2_reset_script(video_nr);
+        reset_log(
+            &tx,
+            &ctx,
+            format!("[reset] pkexec sh -c '{script}'"),
+            false,
+        );
+
+        let output = Command::new("pkexec")
+            .arg("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .output();
+
+        match output {
+            Ok(output) => {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    if !line.trim().is_empty() {
+                        reset_log(&tx, &ctx, line.to_string(), false);
+                    }
+                }
+                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                    if !line.trim().is_empty() {
+                        reset_log(&tx, &ctx, line.to_string(), true);
+                    }
+                }
+
+                let code = output.status.code();
+                let success = output.status.success();
+                if success {
+                    reset_log(&tx, &ctx, "[reset] pkexec concluído (código 0)", false);
+                } else {
+                    let reason = match code {
+                        Some(126) => "autorização negada/cancelada",
+                        Some(127) => "falha ao executar o pkexec",
+                        Some(_) => "falha ao recarregar o módulo",
+                        None => "processo encerrado por sinal",
+                    };
+                    reset_log(
+                        &tx,
+                        &ctx,
+                        format!(
+                            "[reset] pkexec falhou (código {}): {reason}",
+                            code.map(|value| value.to_string())
+                                .unwrap_or_else(|| "sinal".to_string())
+                        ),
+                        true,
+                    );
+                }
+
+                let _ = tx.send(Event::ResetFinished { success, exit_code: code });
+            }
+            Err(err) => {
+                reset_log(
+                    &tx,
+                    &ctx,
+                    format!("[reset] não foi possível executar `pkexec`: {err}"),
+                    true,
+                );
+                let _ = tx.send(Event::ResetFinished {
+                    success: false,
+                    exit_code: None,
+                });
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Espera um filho encerrar; força SIGKILL depois de 2 s.
+fn stop_child_for_reset(mut child: Child, name: &str, tx: &Sender<Event>, ctx: &egui::Context) {
+    let pid = child.id();
+    let _ = send_sigterm(pid);
+    reset_log(
+        tx,
+        ctx,
+        format!("[reset] aguardando {name} (pid {pid}) encerrar para liberar o v4l2…"),
+        false,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                reset_log(
+                    tx,
+                    ctx,
+                    format!("[reset] {name} encerrado ({status})"),
+                    false,
+                );
+                return;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let status = child.wait();
+                    reset_log(
+                        tx,
+                        ctx,
+                        format!(
+                            "[reset] {name} não saiu em 2 s; SIGKILL enviado ({})",
+                            status
+                                .map(|status| status.to_string())
+                                .unwrap_or_else(|err| format!("erro: {err}"))
+                        ),
+                        true,
+                    );
+                    return;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                reset_log(
+                    tx,
+                    ctx,
+                    format!("[reset] erro ao esperar {name} (pid {pid}): {err}"),
+                    true,
+                );
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+fn reset_log(tx: &Sender<Event>, ctx: &egui::Context, text: impl Into<String>, stderr: bool) {
+    let _ = tx.send(Event::ResetLine {
+        text: text.into(),
+        stderr,
+    });
+    ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::v4l2_reset_script;
+
+    #[test]
+    fn script_de_reset() {
+        assert_eq!(
+            v4l2_reset_script(10),
+            "modprobe -r v4l2loopback 2>/dev/null; modprobe v4l2loopback \
+             video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=2"
+        );
+        assert!(v4l2_reset_script(7).contains("video_nr=7"));
+    }
 }

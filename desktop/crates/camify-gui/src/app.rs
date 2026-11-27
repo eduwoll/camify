@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use crate::parse::{
-    parse_modes_line, parse_stats, update_handshake, Device, Handshake, Stats,
+    parse_modes_line, parse_stats, update_handshake, video_nr_from_path, Device, Handshake, Stats,
 };
 use crate::process::{self, DaemonConfig, Event};
 
@@ -34,6 +34,7 @@ enum RunState {
     Connected,
     Reconnecting,
     Stopping,
+    Resetting,
 }
 
 impl RunState {
@@ -44,6 +45,7 @@ impl RunState {
             Self::Connected => "Conectado",
             Self::Reconnecting => "Reconectando",
             Self::Stopping => "Parando",
+            Self::Resetting => "Resetando v4l2…",
         }
     }
 
@@ -53,6 +55,7 @@ impl RunState {
             Self::Starting | Self::Stopping => YELLOW,
             Self::Connected => GREEN,
             Self::Reconnecting => ORANGE,
+            Self::Resetting => ORANGE,
         }
     }
 }
@@ -113,6 +116,12 @@ pub struct CamifyApp {
     stop_deadline: Option<Instant>,
     viewer: Option<Child>,
     last_error: Option<String>,
+    last_config: Option<DaemonConfig>,
+
+    // Reset do v4l2loopback via pkexec.
+    resetting: bool,
+    auto_reset_used: bool,
+    pending_restart: Option<DaemonConfig>,
 
     // Status.
     stats: Stats,
@@ -160,6 +169,10 @@ impl CamifyApp {
             stop_deadline: None,
             viewer: None,
             last_error: None,
+            last_config: None,
+            resetting: false,
+            auto_reset_used: false,
+            pending_restart: None,
             stats: Stats::default(),
             stats_at: None,
             handshake: Handshake::default(),
@@ -181,7 +194,7 @@ impl CamifyApp {
     }
 
     fn refresh_devices(&mut self) {
-        if self.refreshing_devices {
+        if self.refreshing_devices || self.resetting {
             return;
         }
         self.refreshing_devices = true;
@@ -190,24 +203,40 @@ impl CamifyApp {
         process::refresh_devices(self.tx.clone(), self.ctx.clone());
     }
 
-    fn start_daemon(&mut self) {
-        if self.child.is_some() {
-            return;
-        }
-
+    fn current_config(&self) -> DaemonConfig {
         let serial = self
             .selected_serial
             .as_ref()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
-        let config = DaemonConfig {
+        DaemonConfig {
             binary: self.daemon_path.trim().to_string(),
-            serial: serial.clone(),
+            serial,
             v4l2: self.v4l2.trim().to_string(),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
             launch: self.launch,
-        };
+        }
+    }
+
+    fn start_daemon(&mut self) {
+        if self.child.is_some() || self.resetting {
+            return;
+        }
+        // Um novo Start do usuário rearma o reset automático do v4l2.
+        self.auto_reset_used = false;
+        let config = self.current_config();
+        self.start_with_config(config);
+    }
+
+    /// Inicia o daemon com uma configuração já resolvida.
+    ///
+    /// Também é usado pelo reset do v4l2 para reiniciar com a mesma
+    /// configuração que estava rodando. Não mexe no `auto_reset_used`.
+    fn start_with_config(&mut self, config: DaemonConfig) {
+        if self.child.is_some() || self.resetting {
+            return;
+        }
 
         if config.v4l2.is_empty() {
             self.last_error = Some("informe o caminho v4l2 (ex.: /dev/video10)".to_string());
@@ -215,7 +244,7 @@ impl CamifyApp {
             return;
         }
 
-        if serial.is_none() {
+        if config.serial.is_none() {
             self.push_log(
                 "[gui] nenhum dispositivo selecionado; o camifyd vai tentar o único aparelho do adb",
                 LogKind::Warn,
@@ -236,6 +265,7 @@ impl CamifyApp {
             Ok(child) => {
                 let pid = child.id();
                 self.child = Some(child);
+                self.last_config = Some(config);
                 self.state = RunState::Starting;
                 self.stop_deadline = None;
                 self.last_error = None;
@@ -262,8 +292,115 @@ impl CamifyApp {
         }
     }
 
+    /// Para o daemon/viewer e recarrega o módulo v4l2loopback via pkexec.
+    ///
+    /// `automatic == true` só é aceito uma vez por Start e exige um daemon
+    /// da própria GUI em execução.
+    fn begin_reset(&mut self, automatic: bool) {
+        if self.resetting {
+            return;
+        }
+        if automatic && (self.auto_reset_used || self.child.is_none()) {
+            return;
+        }
+
+        let was_running = self.child.is_some()
+            && self.stop_deadline.is_none()
+            && self.state != RunState::Stopping;
+        let config = if was_running {
+            Some(
+                self.last_config
+                    .clone()
+                    .unwrap_or_else(|| self.current_config()),
+            )
+        } else {
+            None
+        };
+
+        let v4l2 = config
+            .as_ref()
+            .map(|config| config.v4l2.clone())
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| self.v4l2.trim().to_string());
+        let video_nr = video_nr_from_path(&v4l2);
+
+        if automatic {
+            self.push_log(
+                "[gui] VIDIOC_S_FMT falhou; reset automático do v4l2 (uma vez por Start).",
+                LogKind::Warn,
+            );
+        } else {
+            self.push_log("[gui] reset manual do v4l2 solicitado.", LogKind::Info);
+        }
+
+        // Qualquer reset consome a tentativa automática desta execução.
+        self.auto_reset_used = true;
+        self.pending_restart = config;
+        self.stop_deadline = None;
+        self.resetting = true;
+        self.state = RunState::Resetting;
+        self.last_error = None;
+        self.stats = Stats::default();
+        self.stats_at = None;
+        self.handshake.clear();
+        self.modes.clear();
+
+        let daemon = self.child.take();
+        let viewer = self.viewer.take();
+
+        if let Some(child) = daemon.as_ref() {
+            let pid = child.id();
+            let sent = process::send_sigterm(pid);
+            self.push_log(
+                format!(
+                    "[gui] reset v4l2: SIGTERM no camifyd (pid {pid}){}",
+                    if sent { "" } else { " falhou" }
+                ),
+                if sent { LogKind::Info } else { LogKind::Warn },
+            );
+        }
+        if let Some(child) = viewer.as_ref() {
+            let pid = child.id();
+            let sent = process::send_sigterm(pid);
+            self.push_log(
+                format!(
+                    "[gui] reset v4l2: SIGTERM no viewer (pid {pid}){}",
+                    if sent { "" } else { " falhou" }
+                ),
+                if sent { LogKind::Info } else { LogKind::Warn },
+            );
+        }
+        if daemon.is_none() && viewer.is_none() {
+            self.push_log(
+                "[gui] reset v4l2 sem daemon/viewer ativos; liberando o dispositivo.",
+                LogKind::Info,
+            );
+        }
+
+        self.push_log(
+            format!("[gui] reset v4l2: video_nr={video_nr}; aguardando o pkexec…"),
+            LogKind::Info,
+        );
+
+        process::reset_v4l2_async(video_nr, daemon, viewer, self.tx.clone(), self.ctx.clone());
+    }
+
+    fn maybe_auto_reset(&mut self, text: &str) {
+        if self.resetting
+            || self.auto_reset_used
+            || self.child.is_none()
+            || self.stop_deadline.is_some()
+            || self.state == RunState::Stopping
+        {
+            return;
+        }
+        if is_s_fmt_error(text) {
+            self.begin_reset(true);
+        }
+    }
+
     fn stop_daemon(&mut self) {
-        if self.stop_deadline.is_some() {
+        if self.resetting || self.stop_deadline.is_some() {
             return;
         }
         let Some(child) = self.child.as_ref() else {
@@ -289,6 +426,16 @@ impl CamifyApp {
     }
 
     fn open_viewer(&mut self) {
+        if self.resetting {
+            return;
+        }
+        if self.viewer.is_some() {
+            self.push_log(
+                "[gui] o viewer já está aberto; feche-o antes de abrir outro.",
+                LogKind::Warn,
+            );
+            return;
+        }
         self.push_log(
             format!("[gui] abrindo viewer: {}", self.viewer_path.trim()),
             LogKind::Info,
@@ -376,6 +523,45 @@ impl CamifyApp {
                         }
                     }
                 }
+                Event::ResetLine { text, stderr } => {
+                    let kind = classify_line(&text, stderr);
+                    self.push_log(text, kind);
+                }
+                Event::ResetFinished { success, exit_code } => {
+                    self.resetting = false;
+                    if success {
+                        self.push_log("[gui] reset do v4l2 concluído.", LogKind::Info);
+                        if let Some(config) = self.pending_restart.take() {
+                            self.push_log(
+                                "[gui] reiniciando o camifyd com a configuração anterior…",
+                                LogKind::Info,
+                            );
+                            self.state = RunState::Stopped;
+                            self.start_with_config(config);
+                        } else {
+                            self.state = RunState::Stopped;
+                        }
+                    } else {
+                        self.pending_restart = None;
+                        self.state = RunState::Stopped;
+                        let detail = match exit_code {
+                            Some(126) => {
+                                "autorização negada/cancelada (126)".to_string()
+                            }
+                            Some(127) => "falha ao executar o pkexec (127)".to_string(),
+                            Some(code) => format!("código {code}"),
+                            None => "processo encerrado por sinal".to_string(),
+                        };
+                        self.last_error =
+                            Some(format!("reset do v4l2 falhou ({detail}); veja o log"));
+                        self.push_log(
+                            format!(
+                                "[gui] reset do v4l2 falhou ({detail}); o camifyd NÃO será reiniciado automaticamente."
+                            ),
+                            LogKind::Error,
+                        );
+                    }
+                }
             }
         }
     }
@@ -397,17 +583,26 @@ impl CamifyApp {
 
         update_handshake(text, &mut self.handshake);
 
-        if trimmed.starts_with("[reconexão]") && self.state != RunState::Stopping {
+        if trimmed.starts_with("[reconexão]")
+            && self.state != RunState::Stopping
+            && !self.resetting
+        {
             self.state = RunState::Reconnecting;
-        } else if trimmed.contains("sessão iniciada") && self.state != RunState::Stopping {
+        } else if trimmed.contains("sessão iniciada")
+            && self.state != RunState::Stopping
+            && !self.resetting
+        {
             self.state = RunState::Connected;
         } else if trimmed.starts_with("[sessão]")
             && trimmed.contains("encerrada")
             && self.state != RunState::Stopping
+            && !self.resetting
         {
             // O daemon segue vivo e vai imprimir [reconexão] em seguida.
             self.state = RunState::Reconnecting;
         }
+
+        self.maybe_auto_reset(trimmed);
     }
 
     fn poll_processes(&mut self) {
@@ -590,7 +785,10 @@ impl CamifyApp {
             });
 
         ui.horizontal(|ui| {
-            if ui.button("Atualizar").clicked() {
+            if ui
+                .add_enabled(!self.resetting, egui::Button::new("Atualizar"))
+                .clicked()
+            {
                 refresh = true;
             }
             if self.refreshing_devices {
@@ -691,28 +889,54 @@ impl CamifyApp {
         );
 
         ui.add_space(10.0);
-        let can_start = self.child.is_none();
-        let can_stop = self.child.is_some() && self.stop_deadline.is_none();
+        let can_start = self.child.is_none() && !self.resetting;
+        let can_stop =
+            self.child.is_some() && self.stop_deadline.is_none() && !self.resetting;
+        let can_reset = !self.resetting;
 
         let mut start = false;
         let mut stop = false;
+        let mut reset = false;
         ui.horizontal(|ui| {
-            let button = egui::Button::new(RichText::new("▶  Iniciar").strong())
+            let button = egui::Button::new(RichText::new("▶ Iniciar").strong())
                 .fill(Color32::from_rgb(38, 92, 62))
-                .min_size(egui::vec2(128.0, 34.0));
+                .min_size(egui::vec2(104.0, 34.0));
             if ui.add_enabled(can_start, button).clicked() {
                 start = true;
             }
-            let button = egui::Button::new(RichText::new("■  Parar").strong())
+            let button = egui::Button::new(RichText::new("■ Parar").strong())
                 .fill(Color32::from_rgb(104, 43, 43))
-                .min_size(egui::vec2(112.0, 34.0));
+                .min_size(egui::vec2(90.0, 34.0));
             if ui.add_enabled(can_stop, button).clicked() {
                 stop = true;
             }
+            let button = egui::Button::new(RichText::new("Reset v4l2").strong())
+                .fill(Color32::from_rgb(88, 68, 30))
+                .min_size(egui::vec2(108.0, 34.0));
+            let response = ui.add_enabled(can_reset, button);
+            let response = response.on_hover_text(
+                "Recarrega o módulo v4l2loopback via pkexec.\n\
+                 Pode pedir autorização no desktop.\n\
+                 Se o daemon estiver rodando, ele é reiniciado após o reset.",
+            );
+            if response.clicked() {
+                reset = true;
+            }
         });
+        if self.resetting {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Resetando v4l2… pkexec pode pedir autorização")
+                        .size(11.5)
+                        .color(ORANGE),
+                );
+            });
+        }
         let viewer = egui::Button::new(RichText::new("Abrir viewer").strong())
             .min_size(egui::vec2(ui.available_width(), 30.0));
-        if ui.add(viewer).clicked() {
+        if ui.add_enabled(!self.resetting, viewer).clicked() {
             self.open_viewer();
         }
 
@@ -726,6 +950,9 @@ impl CamifyApp {
         }
         if stop {
             self.stop_daemon();
+        }
+        if reset {
+            self.begin_reset(false);
         }
     }
 
@@ -753,6 +980,7 @@ impl CamifyApp {
                     RunState::Reconnecting => ("• reconectando", ORANGE),
                     RunState::Starting => ("• iniciando", YELLOW),
                     RunState::Stopping => ("• parando", YELLOW),
+                    RunState::Resetting => ("• resetando v4l2", ORANGE),
                     RunState::Stopped => ("• parado", MUTED),
                 };
                 ui.label(RichText::new(text).size(12.0).color(color));
@@ -1067,8 +1295,12 @@ impl Drop for CamifyApp {
     }
 }
 
-fn classify_line(text: &str, stderr: bool) -> LogKind {
-    let trimmed = text.trim_start();
+fn is_s_fmt_error(text: &str) -> bool {
+    text.contains("VIDIOC_S_FMT")
+        && (text.contains("Invalid argument") || text.contains("S_FMT falhou"))
+}
+
+fn classify_line(text: &str, stderr: bool) -> LogKind {    let trimmed = text.trim_start();
     if trimmed.starts_with("[reconexão]") {
         LogKind::Warn
     } else if trimmed.starts_with("[stats]") {
@@ -1080,6 +1312,8 @@ fn classify_line(text: &str, stderr: bool) -> LogKind {
         || trimmed.contains("panic")
     {
         LogKind::Error
+    } else if trimmed.starts_with("[reset]") {
+        LogKind::Warn
     } else if trimmed.starts_with("[gui]") || trimmed.starts_with("[link]") {
         LogKind::Info
     } else {
@@ -1128,4 +1362,21 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
     let mut output: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     output.push('…');
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_s_fmt_error;
+
+    #[test]
+    fn detecta_erro_s_fmt() {
+        assert!(is_s_fmt_error(
+            "[sessão] VIDIOC_S_FMT falhou em /dev/video10: Invalid argument (errno 22)"
+        ));
+        assert!(is_s_fmt_error(
+            "VIDIOC_S_FMT falhou em /dev/video10: Invalid argument"
+        ));
+        assert!(!is_s_fmt_error("VIDIOC_S_FMT ok em /dev/video10"));
+        assert!(!is_s_fmt_error("Invalid argument em outro ioctl"));
+    }
 }

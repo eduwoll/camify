@@ -52,6 +52,10 @@ cargo build --release -p camify-gui
 A janela mostra dispositivos ADB, caminho v4l2, modo, botões Iniciar/Parar,
 Abrir viewer, cards de fps/bitrate/latência/drops e o log do daemon.
 
+Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
+v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
+daemon. O botão **Reset v4l2** faz o mesmo manualmente.
+
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática
 no host está no roadmap do M2).
