@@ -73,6 +73,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
 - [x] Reset automático/manual do v4l2 via pkexec na GUI
+- [x] Troca de aparelho ADB limpa os modos e reinicia o daemon na GUI
 - [ ] Tray/autostart
 - [ ] Documentação de uso e solução de problemas
 - [ ] Matriz de testes: OBS, Chrome, Firefox, Zoom, Teams

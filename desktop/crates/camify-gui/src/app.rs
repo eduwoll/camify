@@ -100,6 +100,7 @@ pub struct CamifyApp {
     // Dispositivos.
     devices: Vec<Device>,
     selected_serial: Option<String>,
+    known_serial: Option<String>,
     devices_error: Option<String>,
     refreshing_devices: bool,
 
@@ -114,6 +115,7 @@ pub struct CamifyApp {
     child: Option<Child>,
     state: RunState,
     stop_deadline: Option<Instant>,
+    pending_start: Option<DaemonConfig>,
     viewer: Option<Child>,
     last_error: Option<String>,
     last_config: Option<DaemonConfig>,
@@ -157,6 +159,7 @@ impl CamifyApp {
             rx,
             devices: Vec::new(),
             selected_serial: None,
+            known_serial: None,
             devices_error: None,
             refreshing_devices: false,
             v4l2: "/dev/video10".to_string(),
@@ -167,6 +170,7 @@ impl CamifyApp {
             child: None,
             state: RunState::Stopped,
             stop_deadline: None,
+            pending_start: None,
             viewer: None,
             last_error: None,
             last_config: None,
@@ -216,6 +220,93 @@ impl CamifyApp {
             v4l2: self.v4l2.trim().to_string(),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
             launch: self.launch,
+        }
+    }
+
+    /// Serial que o daemon usaria agora: o selecionado, se pronto, ou o
+    /// primeiro aparelho pronto (comportamento "Automático").
+    fn effective_serial(&self) -> Option<String> {
+        let ready = self.devices.iter().filter(|device| device.ready());
+        if let Some(serial) = self.selected_serial.as_ref() {
+            if ready.clone().any(|device| &device.serial == serial) {
+                return Some(serial.clone());
+            }
+        }
+        ready.map(|device| device.serial.clone()).next()
+    }
+
+    /// Registra o aparelho efetivo atual e, se mudou, invalida o estado
+    /// específico do aparelho anterior (modos/handshake/modo escolhido).
+    fn note_effective_device(&mut self) {
+        let Some(current) = self.effective_serial() else {
+            // Lista vazia: mantém o último serial conhecido para não tratar
+            // um sumiço momentâneo do adb como troca de aparelho.
+            return;
+        };
+        let previous = self.known_serial.replace(current.clone());
+        if previous.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        self.on_device_changed(previous, current);
+    }
+
+    /// Chamado quando o aparelho efetivo muda (troca física ou seleção
+    /// manual). Modos, handshake e o modo escolhido são específicos do
+    /// aparelho: descarta tudo e, se o daemon estiver rodando, reinicia no
+    /// aparelho novo para buscar o handshake/modos de lá.
+    fn on_device_changed(&mut self, previous: Option<String>, current: String) {
+        if self.resetting {
+            // O reset vai reiniciar o daemon: aponta o reinício para o
+            // aparelho atual em vez do antigo.
+            if let Some(config) = self.pending_restart.as_mut() {
+                config.serial = Some(current);
+                config.mode = None;
+            }
+            return;
+        }
+
+        let had_session = !self.modes.is_empty()
+            || !self.handshake.mode.is_empty()
+            || self.child.is_some()
+            || !self.mode.trim().is_empty();
+        if !had_session {
+            return;
+        }
+
+        let name = previous
+            .as_deref()
+            .unwrap_or("nenhum aparelho")
+            .to_string();
+        self.push_log(
+            format!(
+                "[gui] dispositivo efetivo mudou: {name} → {current}; descartando modos do aparelho anterior."
+            ),
+            LogKind::Warn,
+        );
+
+        self.modes.clear();
+        self.handshake.clear();
+        self.stats = Stats::default();
+        self.stats_at = None;
+        self.last_error = None;
+        if !self.mode.trim().is_empty() {
+            self.push_log(
+                "[gui] modo selecionado limpo (o token é específico do aparelho).",
+                LogKind::Info,
+            );
+            self.mode.clear();
+        }
+
+        if self.child.is_some()
+            && self.stop_deadline.is_none()
+            && self.state != RunState::Stopping
+        {
+            let config = self.current_config();
+            self.push_log(
+                "[gui] reiniciando o camifyd para carregar os modos do novo aparelho…",
+                LogKind::Info,
+            );
+            self.restart_with_config(config);
         }
     }
 
@@ -292,6 +383,22 @@ impl CamifyApp {
         }
     }
 
+    /// Para o daemon atual (se houver) e inicia outro com a configuração
+    /// dada assim que o processo anterior terminar. Usado na troca de
+    /// aparelho, sem envolver o reset do v4l2.
+    fn restart_with_config(&mut self, config: DaemonConfig) {
+        if self.child.is_none() {
+            if !self.resetting {
+                self.start_with_config(config);
+            }
+            return;
+        }
+        if self.stop_deadline.is_none() && self.state != RunState::Stopping {
+            self.stop_daemon();
+        }
+        self.pending_start = Some(config);
+    }
+
     /// Para o daemon/viewer e recarrega o módulo v4l2loopback via pkexec.
     ///
     /// `automatic == true` só é aceito uma vez por Start e exige um daemon
@@ -335,6 +442,7 @@ impl CamifyApp {
 
         // Qualquer reset consome a tentativa automática desta execução.
         self.auto_reset_used = true;
+        self.pending_start = None;
         self.pending_restart = config;
         self.stop_deadline = None;
         self.resetting = true;
@@ -403,6 +511,9 @@ impl CamifyApp {
         if self.resetting || self.stop_deadline.is_some() {
             return;
         }
+        // Um Stop explícito cancela qualquer reinício pendente (troca de
+        // aparelho); o restart_with_config define o dele depois.
+        self.pending_start = None;
         let Some(child) = self.child.as_ref() else {
             self.state = RunState::Stopped;
             return;
@@ -516,6 +627,7 @@ impl CamifyApp {
                                     LogKind::Info,
                                 );
                             }
+                            self.note_effective_device();
                         }
                         Err(err) => {
                             self.devices_error = Some(err.clone());
@@ -681,6 +793,14 @@ impl CamifyApp {
             };
             self.push_log(format!("[gui] viewer encerrado ({status})"), kind);
         }
+
+        // Reinício pendente (troca de aparelho) só começa depois que o
+        // processo anterior saiu de fato.
+        if self.child.is_none() && !self.resetting {
+            if let Some(config) = self.pending_start.take() {
+                self.start_with_config(config);
+            }
+        }
     }
 
     /// Encerramento ordenado do daemon: SIGTERM, espera até 2 s, SIGKILL.
@@ -783,6 +903,8 @@ impl CamifyApp {
                     }
                 }
             });
+        // Seleção manual de outro aparelho: invalida os modos do anterior.
+        self.note_effective_device();
 
         ui.horizontal(|ui| {
             if ui
@@ -1366,7 +1488,98 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_s_fmt_error;
+    use super::*;
+
+    fn app_for_test() -> CamifyApp {
+        let (tx, rx) = mpsc::channel();
+        CamifyApp {
+            ctx: egui::Context::default(),
+            desktop_dir: std::env::temp_dir(),
+            tx,
+            rx,
+            devices: Vec::new(),
+            selected_serial: None,
+            known_serial: None,
+            devices_error: None,
+            refreshing_devices: false,
+            v4l2: "/dev/video10".to_string(),
+            mode: String::new(),
+            launch: false,
+            daemon_path: "camifyd".to_string(),
+            viewer_path: "view.sh".to_string(),
+            child: None,
+            state: RunState::Stopped,
+            stop_deadline: None,
+            pending_start: None,
+            viewer: None,
+            last_error: None,
+            last_config: None,
+            resetting: false,
+            auto_reset_used: false,
+            pending_restart: None,
+            stats: Stats::default(),
+            stats_at: None,
+            handshake: Handshake::default(),
+            modes: Vec::new(),
+            log: Vec::new(),
+            auto_scroll: true,
+        }
+    }
+
+    fn device(serial: &str) -> Device {
+        Device {
+            serial: serial.to_string(),
+            model: serial.to_string(),
+            state: "device".to_string(),
+        }
+    }
+
+    #[test]
+    fn troca_de_aparelho_descarta_modos_e_modo() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A")];
+        app.selected_serial = Some("A".to_string());
+        app.note_effective_device();
+        assert_eq!(app.known_serial.as_deref(), Some("A"));
+
+        app.modes = vec!["1920x1080@30:8000:h264#hw".to_string()];
+        app.mode = "1920x1080@30:8000:h264#hw".to_string();
+        app.handshake.mode = "1920x1080@30:8000:h264".to_string();
+
+        app.devices = vec![device("B")];
+        app.selected_serial = Some("B".to_string());
+        app.note_effective_device();
+
+        assert_eq!(app.known_serial.as_deref(), Some("B"));
+        assert!(app.modes.is_empty());
+        assert!(app.mode.is_empty());
+        assert!(app.handshake.mode.is_empty());
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.text.contains("dispositivo efetivo mudou")));
+    }
+
+    #[test]
+    fn lista_vazia_nao_descarta_modos() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A")];
+        app.selected_serial = Some("A".to_string());
+        app.note_effective_device();
+        app.modes = vec!["m".to_string()];
+
+        // adb momentaneamente sem aparelho: não é troca de dispositivo.
+        app.devices.clear();
+        app.selected_serial = None;
+        app.note_effective_device();
+
+        assert_eq!(app.known_serial.as_deref(), Some("A"));
+        assert_eq!(app.modes, vec!["m".to_string()]);
+        assert!(app
+            .log
+            .iter()
+            .all(|line| !line.text.contains("dispositivo efetivo mudou")));
+    }
 
     #[test]
     fn detecta_erro_s_fmt() {
