@@ -22,7 +22,8 @@ object Probe {
         context: Context,
         pfd: ParcelFileDescriptor,
         cameras: List<CameraInfo>,
-        defaultCamera: CameraInfo?
+        defaultCamera: CameraInfo?,
+        onDone: () -> Unit = {}
     ) {
         val appContext = context.applicationContext
         thread(name = "camify-probe-aoa", isDaemon = true) {
@@ -43,6 +44,7 @@ object Probe {
                 Log.e("Camify", "probe AOA falhou: ${t.message ?: t.javaClass.simpleName}")
             } finally {
                 runCatching { pfd.close() }
+                runCatching { onDone() }
             }
         }
     }

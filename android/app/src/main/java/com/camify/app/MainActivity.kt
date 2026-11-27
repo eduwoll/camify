@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -187,10 +186,11 @@ class MainActivity : Activity() {
         camera.modes.firstOrNull { it.codec == Codec.H264 } ?: camera.modes.firstOrNull()
 
     /**
-     * Intent `USB_ACCESSORY_ATTACHED`: inicia o stream pelo fd do acessório.
+     * Intent `USB_ACCESSORY_ATTACHED`: entrega o acessório ao `StreamService`.
      *
-     * O serial do descritor pode carregar `serial|camera|mode`, o que permite
-     * ao host escolher câmera/modo no AOA sem depender do adb.
+     * O serviço é quem abre o fd (o acessório é exclusivo e pode haver um
+     * stream antigo para fechar antes). O serial do descritor carrega
+     * `serial|camera|mode` ou `...|||probe`.
      */
     private fun maybeStartAccessory() {
         val usb = getSystemService(USB_SERVICE) as? UsbManager ?: return
@@ -202,27 +202,10 @@ class MainActivity : Activity() {
         val extra = intent?.getParcelableExtra<UsbAccessory>(UsbManager.EXTRA_ACCESSORY)
         val accessory = extra ?: usb.accessoryList?.firstOrNull() ?: return
 
-        if (!hasPermission(Manifest.permission.CAMERA)) {
-            pendingAccessory = true
-            requestNeededPermissions()
-            return
-        }
         pendingAccessory = false
-
         if (!usb.hasPermission(accessory)) {
             Log.e("Camify", "AOA: sem permissão para o acessório ${accessory.model}")
             showError("Permissão do acessório USB negada.")
-            return
-        }
-
-        val pfd = try {
-            usb.openAccessory(accessory)
-        } catch (t: Throwable) {
-            Log.e("Camify", "AOA: openAccessory falhou: ${t.message}")
-            null
-        }
-        if (pfd == null) {
-            showError("Não foi possível abrir o acessório USB.")
             return
         }
 
@@ -234,10 +217,17 @@ class MainActivity : Activity() {
             ?.equals(Probe.MODE_PROBE, ignoreCase = true) == true
         if (isProbe) {
             Log.d("Camify", "AOA: probe de capacidades (sem câmera)")
-            // O fd passa a ser do Probe; ele fecha ao final. Encerra a
-            // Activity para o próximo attach (stream) começar do zero.
-            Probe.sendOverAccessory(this, pfd, cameras, defaultCamera())
-            handler.postDelayed({ finishAndRemoveTask() }, 1500)
+            if (startAccessoryService(accessory, probe = true)) {
+                // O serviço faz o probe e se encerra; a Activity não é mais
+                // necessária e o próximo attach começa do zero.
+                finishAndRemoveTask()
+            }
+            return
+        }
+
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            pendingAccessory = true
+            requestNeededPermissions()
             return
         }
 
@@ -250,25 +240,36 @@ class MainActivity : Activity() {
         val mode = resolved?.second ?: camera?.let { defaultMode(it) }
 
         if (camera == null || mode == null) {
-            runCatching { pfd.close() }
             showError("Nenhuma câmera/modo compatível para iniciar no AOA.")
             return
         }
 
         Log.d("Camify", "AOA: camera=${camera.id} mode=${mode.id} serial=${accessory.serial}")
-        // FDs não podem ser gravados no Intent de um service; como o fd é do
-        // mesmo processo, passamos o número e o service o adota via fromFd.
-        val fd = pfd.detachFd()
+        startAccessoryService(accessory, probe = false, camera = camera, mode = mode)
+    }
+
+    /**
+     * Inicia o serviço com o `UsbAccessory` (Parcelable, sem fd). O serviço
+     * abre o acessório depois de fechar um stream anterior.
+     */
+    private fun startAccessoryService(
+        accessory: UsbAccessory,
+        probe: Boolean,
+        camera: CameraInfo? = null,
+        mode: Mode? = null
+    ): Boolean {
         val service = Intent(this, StreamService::class.java)
-            .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
-            .putExtra(StreamService.EXTRA_MODE, mode.id)
-            .putExtra(StreamService.EXTRA_ACCESSORY_FD, fd)
-        try {
-            startForegroundService(service)
+            .putExtra(StreamService.EXTRA_ACCESSORY, accessory)
+        if (probe) service.action = StreamService.ACTION_PROBE
+        camera?.let { service.putExtra(StreamService.EXTRA_CAMERA_ID, it.id) }
+        mode?.let { service.putExtra(StreamService.EXTRA_MODE, it.id) }
+        return try {
+            if (probe) startService(service) else startForegroundService(service)
+            true
         } catch (t: Throwable) {
-            Log.e("Camify", "AOA: startForegroundService falhou: ${t.message}")
+            Log.e("Camify", "AOA: startService falhou: ${t.message}")
             showError("Falha ao iniciar o serviço AOA: ${t.message ?: t.javaClass.simpleName}")
-            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            false
         }
     }
 

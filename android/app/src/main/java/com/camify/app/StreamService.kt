@@ -10,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
@@ -23,14 +25,13 @@ class StreamService : Service() {
     companion object {
         const val ACTION_START = "com.camify.app.action.START"
         const val ACTION_STOP = "com.camify.app.action.STOP"
+        /** Probe de capacidades: abre o acessório, envia e encerra o serviço. */
+        const val ACTION_PROBE = "com.camify.app.action.PROBE"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
-        /**
-         * fd bruto do acessório AOA (int). FDs não podem ir no Intent de um
-         * service; o fd é do mesmo processo, então o service o adota.
-         */
-        const val EXTRA_ACCESSORY_FD = "accessoryFd"
+        /** `UsbAccessory` (Parcelable) recebido no attach; o serviço abre o fd. */
+        const val EXTRA_ACCESSORY = "accessory"
 
         private const val CHANNEL_ID = "camify"
         private const val NOTIFICATION_ID = 1
@@ -42,6 +43,10 @@ class StreamService : Service() {
     private var stopping = false
     /** Câmeras enumeradas no início; o handshake anuncia todas à GUI. */
     private var cameras: List<CameraInfo> = emptyList()
+    /** fd do probe em andamento (fechado se um stream/probe novo chegar). */
+    private var probePfd: ParcelFileDescriptor? = null
+    /** Invalida o callback de um probe antigo. */
+    private var probeToken = 0
 
     /** Serializa start/stop/troca de modo numa única thread de controle. */
     private val transitionLock = Any()
@@ -64,6 +69,7 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> submit { stopEverything() }
+            ACTION_PROBE -> submit { probeAccessory(intent) }
             else -> submit { startStreaming(intent) }
         }
         return START_NOT_STICKY
@@ -78,6 +84,7 @@ class StreamService : Service() {
             // ficar tentando reconectar um stream que não existe mais.
             if (!stopping) sender?.sendTextNow(Protocol.CMD_STOPPED)
             releaseStream()
+            cancelProbe()
             Status.running = false
             Status.modeId = ""
         }
@@ -104,33 +111,88 @@ class StreamService : Service() {
     // ------------------------------------------------------------------
 
     private fun startStreaming(intent: Intent?) {
-        val accessory = accessoryFrom(intent)
+        val accessory = accessoryFrom(intent) ?: return
         if (sender != null) {
-            if (accessory == null) return
-            // Um novo anexo AOA substitui o stream atual (TCP ou AOA).
+            // Um novo anexo AOA substitui o stream atual. Precisa fechar o
+            // fd antigo antes de abrir o novo (o acessório é exclusivo).
             generation++
             releaseStream()
             Status.running = false
             Status.clearError()
         }
+        cancelProbe()
+
+        val pfd = openAccessoryWithRetry(accessory) ?: run {
+            fail("Não foi possível abrir o acessório USB.")
+            return
+        }
         startStreaming(
             requestedCamera = intent?.getStringExtra(EXTRA_CAMERA_ID) ?: cameraId,
             requestedMode = intent?.getStringExtra(EXTRA_MODE),
-            accessory = accessory
+            accessory = pfd
         )
     }
 
-    private fun accessoryFrom(intent: Intent?): ParcelFileDescriptor? {
-        val fd = intent?.getIntExtra(EXTRA_ACCESSORY_FD, -1) ?: -1
-        if (fd < 0) return null
-        intent?.removeExtra(EXTRA_ACCESSORY_FD)
-        return try {
-            ParcelFileDescriptor.fromFd(fd)
-        } catch (t: Throwable) {
-            Log.e("Camify", "fd do acessório inválido: ${t.message}")
-            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-            null
+    /** Sondagem curta: abre o acessório, envia o handshake e encerra o serviço. */
+    private fun probeAccessory(intent: Intent?) {
+        val accessory = accessoryFrom(intent) ?: run {
+            stopSelf()
+            return
         }
+        if (sender != null) {
+            generation++
+            releaseStream()
+            Status.running = false
+        }
+        cancelProbe()
+
+        val pfd = openAccessoryWithRetry(accessory) ?: run {
+            Log.e("Camify", "AOA: não foi possível abrir o acessório para o probe")
+            stopSelf()
+            return
+        }
+        probePfd = pfd
+        val token = ++probeToken
+        refreshCameras()
+        val default = cameras.firstOrNull { it.facing == Facing.FRONT } ?: cameras.firstOrNull()
+        Log.d("Camify", "AOA: probe no serviço (${cameras.size} câmera(s))")
+        Probe.sendOverAccessory(this, pfd, cameras, default) {
+            probePfd = null
+            submit {
+                if (token == probeToken && sender == null) stopSelf()
+            }
+        }
+    }
+
+    private fun accessoryFrom(intent: Intent?): UsbAccessory? {
+        if (intent == null) return null
+        @Suppress("DEPRECATION")
+        return intent.getParcelableExtra<UsbAccessory>(EXTRA_ACCESSORY)
+    }
+
+    private fun cancelProbe() {
+        probeToken++
+        val pfd = probePfd
+        probePfd = null
+        runCatching { pfd?.close() }
+    }
+
+    /** O fd do acessório é exclusivo; tenta até o fd antigo fechar. */
+    private fun openAccessoryWithRetry(accessory: UsbAccessory): ParcelFileDescriptor? {
+        val usb = getSystemService(USB_SERVICE) as? UsbManager ?: return null
+        repeat(10) {
+            try {
+                usb.openAccessory(accessory)?.let { return it }
+            } catch (t: Throwable) {
+                Log.e("Camify", "AOA: openAccessory falhou: ${t.message}")
+            }
+            try {
+                Thread.sleep(100)
+            } catch (_: InterruptedException) {
+                return null
+            }
+        }
+        return null
     }
 
     private fun startStreaming(

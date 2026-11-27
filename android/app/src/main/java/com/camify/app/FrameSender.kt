@@ -81,6 +81,8 @@ class FrameSender(
     @Volatile private var lastCsd: ByteArray? = null
     /** Enquanto now < pauseUntilUs, o vídeo é descartado para drenar o link. */
     @Volatile private var pauseUntilUs = 0L
+    /** Último tráfego recebido do host (PING/TEXT); watchdog do AOA. */
+    @Volatile private var lastHostActivityUs = 0L
     /** Limite de fps de envio para não encher o link (0 = sem limite). */
     @Volatile private var maxFpsCap = 0
     /** Próximo instante permitido (token bucket) para o cap de fps. */
@@ -331,10 +333,17 @@ class FrameSender(
             val out = BufferedOutputStream(FileOutputStream(pfd.fileDescriptor), 256 * 1024)
             val input = BufferedInputStream(FileInputStream(pfd.fileDescriptor), RECV_BUFFER)
             handleStream(input, out, { !running }, { runCatching { pfd.close() } })
-            Log.d("Camify", "transporte AOA encerrado")
+            if (running) {
+                // O host resetou/desconectou o acessório sem pedir `stop`.
+                Log.w("Camify", "transporte AOA encerrado sem pedido de stop")
+                onError("acessório USB desconectado")
+            } else {
+                Log.d("Camify", "transporte AOA encerrado")
+            }
         } catch (t: Throwable) {
             if (running) {
                 Log.w("Camify", "AOA encerrado: ${t.message ?: t.javaClass.simpleName}")
+                onError("acessório USB desconectado")
             }
         }
     }
@@ -361,6 +370,7 @@ class FrameSender(
 
             Status.clientConnected = true
             clientOut = out
+            lastHostActivityUs = Clock.elapsedUs()
 
             // Modos com encoder (H.264/HEVC/MPEG-4) reenviam o CSD ao conectar.
             if (mode.codec != Codec.RAW) {
@@ -482,8 +492,13 @@ class FrameSender(
             }
         } catch (_: InterruptedException) {
             // Parada normal.
-        } catch (_: Exception) {
-            // O handleStream fecha o transporte no finally.
+        } catch (t: Exception) {
+            // O handleStream fecha o transporte no finally; avisa o serviço
+            // para ele não continuar codificando sem host (fd zumbi).
+            if (running) {
+                Log.w("Camify", "writer AOA falhou: ${t.message ?: t.javaClass.simpleName}")
+                onError("falha ao enviar no transporte USB")
+            }
         }
     }
 
@@ -493,6 +508,7 @@ class FrameSender(
             if (!readFully(input, header, 0, header.size)) break
             val parsed = Protocol.parseHeader(header) ?: break
             if (parsed.payloadSize > MAX_INBOUND_PAYLOAD) break
+            lastHostActivityUs = Clock.elapsedUs()
 
             val payload = ByteArray(parsed.payloadSize)
             if (payload.isNotEmpty() && !readFully(input, payload, 0, payload.size)) break
@@ -593,6 +609,18 @@ class FrameSender(
             lastFrames = Status.framesSent
             lastBytes = Status.bytesSent
             lastTime = now
+
+            // O host sai sem FIN quando morre/reseta; sem PING/texto por
+            // vários segundos o fd pode ficar zumbi. Encerra o transporte.
+            val last = lastHostActivityUs
+            if (Status.clientConnected && last > 0) {
+                val idleMs = (Clock.elapsedUs() - last) / 1000
+                if (idleMs > 6_000) {
+                    Log.w("Camify", "host inativo há ${idleMs}ms; encerrando transporte")
+                    fail("host inativo no transporte USB")
+                    return
+                }
+            }
         }
     }
 
@@ -602,6 +630,7 @@ class FrameSender(
         Status.lastError = message
         closeQuietly(serverSocket)
         closeQuietly(clientSocket)
+        runCatching { accessory?.close() }
         onError(message)
     }
 
