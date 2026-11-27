@@ -15,6 +15,7 @@ mensagens do repo são em português — mantenha esse idioma.
 ./scripts/dev.sh                  # adb forward + daemon; cai em --dry-run sem /dev/video10
 ./scripts/view.sh                 # ffplay no formato atual do sink
 ./scripts/run-mode.sh 640x480@30:raw
+./scripts/init.sh                 # prepara v4l2loopback + adb + binários e abre a GUI
 
 cd desktop
 cargo test --workspace                    # testes unitários (Rust)

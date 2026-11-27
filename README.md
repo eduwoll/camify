@@ -43,9 +43,18 @@ camifyd --mode 1920x1080@30:h264   # padrão
 
 ## GUI desktop
 
+Forma mais rápida — verifica o ambiente, cria o `v4l2loopback` se faltar,
+confere o celular no `adb`, compila o que faltar e abre a GUI:
+
+```bash
+./scripts/init.sh            # --no-build para não recompilar, --check só verifica
+```
+
+Manualmente:
+
 ```bash
 cd desktop
-cargo build --release -p camify-gui
+cargo build --release -p camify-cli -p camify-gui
 ./target/release/camify-gui
 ```
 
