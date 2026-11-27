@@ -56,11 +56,12 @@ Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.
 
-Ao trocar o aparelho ADB (desconectar um e conectar outro) e clicar
-**Atualizar**, a GUI descarta os modos do aparelho anterior e reinicia o daemon
-no novo aparelho, para repopular a dropdown de Modo com o handshake correto.
-Se o daemon não estiver rodando, os modos antigos apenas são limpos e voltam no
-próximo **Iniciar**.
+Ao trocar o aparelho ADB (desconectar um e conectar outro), a GUI detecta a
+mudança sozinha (consulta o `adb` a cada 2 s; **Atualizar** força na hora),
+descarta os modos do aparelho anterior e reinicia o daemon no novo aparelho,
+para repopular a dropdown de Modo com o handshake correto. Se o daemon não
+estiver rodando, os modos antigos apenas são limpos e voltam no próximo
+**Iniciar**.
 
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática

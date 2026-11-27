@@ -103,6 +103,7 @@ pub struct CamifyApp {
     known_serial: Option<String>,
     devices_error: Option<String>,
     refreshing_devices: bool,
+    last_device_poll: Option<Instant>,
 
     // Configuração.
     v4l2: String,
@@ -162,6 +163,7 @@ impl CamifyApp {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
+            last_device_poll: None,
             v4l2: "/dev/video10".to_string(),
             mode: String::new(),
             launch: true,
@@ -204,6 +206,16 @@ impl CamifyApp {
         self.refreshing_devices = true;
         self.devices_error = None;
         self.push_log("[gui] consultando `adb devices -l`…", LogKind::Info);
+        process::refresh_devices(self.tx.clone(), self.ctx.clone());
+    }
+
+    /// Consulta periódica e silenciosa: detecta troca de aparelho sem exigir
+    /// o botão Atualizar e sem encher o log quando nada mudou.
+    fn poll_devices(&mut self) {
+        if self.refreshing_devices || self.resetting {
+            return;
+        }
+        self.refreshing_devices = true;
         process::refresh_devices(self.tx.clone(), self.ctx.clone());
     }
 
@@ -597,6 +609,7 @@ impl CamifyApp {
                     match result {
                         Ok(devices) => {
                             let count = devices.len();
+                            let changed = self.devices != devices;
                             if self
                                 .selected_serial
                                 .as_ref()
@@ -610,28 +623,34 @@ impl CamifyApp {
                             }
                             self.devices = devices;
                             self.devices_error = None;
-                            if count == 0 {
-                                self.push_log(
-                                    "[gui] adb: nenhum dispositivo. Verifique o cabo, a depuração USB e `adb devices`.",
-                                    LogKind::Warn,
-                                );
-                            } else {
-                                let names = self
-                                    .devices
-                                    .iter()
-                                    .map(|device| device.label())
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
-                                self.push_log(
-                                    format!("[gui] adb: {count} dispositivo(s): {names}"),
-                                    LogKind::Info,
-                                );
+                            if changed {
+                                if count == 0 {
+                                    self.push_log(
+                                        "[gui] adb: nenhum dispositivo. Verifique o cabo, a depuração USB e `adb devices`.",
+                                        LogKind::Warn,
+                                    );
+                                } else {
+                                    let names = self
+                                        .devices
+                                        .iter()
+                                        .map(|device| device.label())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    self.push_log(
+                                        format!("[gui] adb: {count} dispositivo(s): {names}"),
+                                        LogKind::Info,
+                                    );
+                                }
                             }
                             self.note_effective_device();
                         }
                         Err(err) => {
-                            self.devices_error = Some(err.clone());
-                            self.push_log(format!("[gui] {err}"), LogKind::Error);
+                            // Só loga quando o erro muda (o poll periódico
+                            // não deve encher o log).
+                            if self.devices_error.as_deref() != Some(err.as_str()) {
+                                self.push_log(format!("[gui] {err}"), LogKind::Error);
+                            }
+                            self.devices_error = Some(err);
                         }
                     }
                 }
@@ -1354,6 +1373,15 @@ impl eframe::App for CamifyApp {
         // Mantém a UI viva para drenar o canal e atualizar a idade do stats.
         ctx.request_repaint_after(Duration::from_millis(100));
 
+        // Revalida os aparelhos a cada 2 s para reagir a trocas no cabo.
+        if self
+            .last_device_poll
+            .map_or(true, |at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_device_poll = Some(Instant::now());
+            self.poll_devices();
+        }
+
         self.drain_events();
         self.poll_processes();
 
@@ -1502,6 +1530,7 @@ mod tests {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
+            last_device_poll: None,
             v4l2: "/dev/video10".to_string(),
             mode: String::new(),
             launch: false,
