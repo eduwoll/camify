@@ -1,10 +1,9 @@
 //! `camifyd` — daemon desktop do Camify.
 //!
-//! Fluxo: adb forward -> handshake -> ffmpeg (H.264/HEVC/MPEG-4 -> NV12) ou
-//! escrita direta de NV12 raw -> v4l2loopback. Sem dependências externas além
-//! de `camify-core`.
+//! Fluxo: AOA (USB bulk) -> handshake -> ffmpeg (H.264/HEVC/MPEG-4 -> NV12)
+//! ou escrita direta de NV12 raw -> v4l2loopback. Sem dependências externas
+//! além de `camify-core`; o adb não é usado em runtime.
 
-mod adb;
 mod aoa;
 mod args;
 mod ffmpeg;
@@ -43,6 +42,16 @@ fn main() -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
 
+    if parsed.list_usb {
+        return match aoa::list_usb() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("[usb] {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if parsed.probe {
         return match probe::run(&parsed) {
             Ok(()) => ExitCode::SUCCESS,
@@ -72,12 +81,6 @@ fn main() -> ExitCode {
         if !util::sleep_interruptible(Duration::from_secs(2), None) {
             break;
         }
-    }
-
-    if signals::requested() {
-        // Cobre encerramentos sem sessão ativa (reconexão/handshake falho):
-        // o app também precisa parar quando a GUI para.
-        session::send_stop_best_effort(parsed.port);
     }
 
     println!("[camifyd] encerrado");

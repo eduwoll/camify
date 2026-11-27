@@ -55,6 +55,8 @@ pub struct DeviceInfo {
     pub vid: u16,
     pub pid: u16,
     pub serial: Option<String>,
+    /// String `product` do sysfs (ex.: SAMSUNG_Android).
+    pub product: Option<String>,
 }
 
 impl DeviceInfo {
@@ -103,6 +105,7 @@ pub fn devices() -> Vec<DeviceInfo> {
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         let serial = read_trim(&sysfs.join("serial"));
+        let product = read_trim(&sysfs.join("product"));
         result.push(DeviceInfo {
             name,
             sysfs,
@@ -111,6 +114,7 @@ pub fn devices() -> Vec<DeviceInfo> {
             vid,
             pid,
             serial,
+            product,
         });
     }
     result
@@ -229,9 +233,15 @@ impl UsbDevice {
     }
 
     /// Reset de porta: força a reenumeração (usado para sair do AOA).
+    ///
+    /// `ENODEV`/`EPIPE` são esperados: o dispositivo já desconectou para
+    /// reenumerar antes de o ioctl retornar.
     pub fn reset(&self) -> io::Result<()> {
-        self.ioctl(USBDEVFS_RESET, std::ptr::null_mut())?;
-        Ok(())
+        match self.ioctl(USBDEVFS_RESET, std::ptr::null_mut()) {
+            Ok(_) => Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(19) | Some(32)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Endpoints bulk (IN, OUT) da interface informada, lidos do sysfs.

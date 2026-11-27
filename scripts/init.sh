@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepara o ambiente (v4l2loopback, adb, binários) e abre a GUI do Camify.
+# Prepara o ambiente (v4l2loopback, USB/AOA, binários) e abre a GUI do Camify.
 #
 # Uso:
 #   ./scripts/init.sh              # verifica tudo, compila o que faltar e abre a GUI
@@ -12,7 +12,6 @@ ROOT="$(cd "$HERE/.." && pwd)"
 DESKTOP="$ROOT/desktop"
 VIDEO_NR="${VIDEO_NR:-10}"
 DEV="${DEV:-/dev/video${VIDEO_NR}}"
-PKG="com.camify.app"
 
 BUILD=1
 CHECK_ONLY=0
@@ -43,7 +42,6 @@ warn() {
 
 # --- 1. Ferramentas obrigatórias -------------------------------------------
 command -v cargo >/dev/null 2>&1 || fail "cargo não encontrado (instale o Rust)."
-command -v adb >/dev/null 2>&1 || fail "adb não encontrado (instale android-tools / platform-tools)."
 command -v pkexec >/dev/null 2>&1 || warn "pkexec não encontrado; o reset automático do v4l2loopback pela GUI não vai funcionar."
 
 # --- 2. Sink v4l2loopback --------------------------------------------------
@@ -56,23 +54,9 @@ else
   fi
 fi
 
-# --- 3. Celular via adb ----------------------------------------------------
-adb start-server >/dev/null 2>&1 || true
-
-# Uma linha por aparelho pronto: <serial> <estado>
-mapfile -t DEVICES < <(adb devices | awk 'NR > 1 && $2 == "device" { print $1 }')
-if [ "${#DEVICES[@]}" -eq 0 ]; then
-  warn "nenhum aparelho adb em estado 'device'."
-  warn "conecte o celular com depuração USB e autorize o computador;"
-  warn "a GUI vai abrir, mas o daemon só conecta com o celular presente."
-elif [ "${#DEVICES[@]}" -gt 1 ]; then
-  warn "${#DEVICES[@]} aparelhos conectados (${DEVICES[*]}); escolha um na GUI."
-else
-  echo "OK: aparelho adb ${DEVICES[0]}"
-  if ! adb -s "${DEVICES[0]}" shell pm list packages "$PKG" 2>/dev/null | grep -qx "package:$PKG"; then
-    warn "$PKG não está instalado em ${DEVICES[0]}; rode ./scripts/install-android.sh."
-  fi
-fi
+# --- 3. Celular ---------------------------------------------------------
+# A GUI descobre o aparelho por USB (AOA); não é necessário adb em runtime.
+echo "Conecte o celular por USB; a GUI lista os aparelhos que suportam AOA."
 
 if pgrep -x camifyd >/dev/null 2>&1; then
   warn "já existe um camifyd rodando; pare-o antes de usar o botão Iniciar da GUI."

@@ -2,20 +2,22 @@
 
 Transforma um Android em webcam USB com foco em baixa latência.
 
-- **Android**: captura Camera2 → encoder H.264 por hardware → socket local (ADB).
+- **Android**: captura Camera2 → encoder H.264 por hardware → USB bulk (AOA).
 - **Desktop Linux**: daemon Rust recebe os frames, decodifica e publica em
   `v4l2loopback`, que aparece como webcam para OBS, Chrome, Firefox, Zoom etc.
 
 ## Estado atual
 
-Fatia vertical M1: **H.264 1080p30 sobre USB 2.0 (ADB)**.
-O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
+Estado atual: **H.264/HEVC/MPEG-4/raw sobre USB 2.0 via AOA**, sem adb no
+runtime (descoberta, probe, controle e vídeo pelo próprio USB). O adb é usado
+apenas para instalar o APK durante o desenvolvimento.
 
 ## Requisitos
 
-- Android 11+ (testado em Galaxy S20 FE 5G, Android 13)
-- `adb` no host e depuração USB ativada
+- Android 11+ com suporte a USB Accessory (testado em Galaxy S20 FE 5G, Android 13)
+- Permissão de escrita no `/dev/bus/usb` (grupo `plugdev`/regra udev do Android)
 - Linux com `v4l2loopback` (o módulo precisa ser carregado com `pkexec`)
+- `adb` apenas para instalar o APK em desenvolvimento; o runtime não usa adb
 - `ffmpeg` no host
 - Rust stable e JDK 17 para compilar
 
@@ -29,13 +31,13 @@ O modo raw NV12 e o transporte AOA vêm nas próximas fases (ver `TODO.md`).
 ./scripts/build-android.sh
 ./scripts/install-android.sh
 
-# 3. daemon (--launch abre o app no celular e inicia o streaming)
-cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10 --launch
+# 3. daemon (AOA: o app é aberto pelo acessório USB)
+cd desktop && cargo run -p camify-cli -- --v4l2 /dev/video10
 ```
 
 O app Android é somente um painel de status/estatísticas: quem inicia, para,
 escolhe a câmera e troca o modo é a GUI desktop (ou o `camifyd` com
-`--launch`/`--camera`/`--mode`).
+`--camera`/`--mode` no serial do acessório).
 
 Para escolher câmera/modo pelo desktop (o app é reiniciado com a escolha):
 
@@ -48,7 +50,7 @@ camifyd --mode 1920x1080@30:h264   # padrão
 ## GUI desktop
 
 Forma mais rápida — verifica o ambiente, cria o `v4l2loopback` se faltar,
-confere o celular no `adb`, compila o que faltar e abre a GUI:
+confere o USB/AOA, compila o que faltar e abre a GUI:
 
 ```bash
 ./scripts/init.sh            # --no-build para não recompilar, --check só verifica
@@ -62,12 +64,13 @@ cargo build --release -p camify-cli -p camify-gui
 ./target/release/camify-gui
 ```
 
-A janela mostra dispositivos ADB, caminho v4l2, modo, botões Iniciar/Parar,
-Abrir viewer, cards de fps/bitrate/latência/drops e o log do daemon.
+A janela mostra os aparelhos USB que suportam AOA, caminho v4l2, modo,
+botões Iniciar/Parar, Abrir viewer, cards de fps/bitrate/latência/drops e o
+log do daemon.
 
 Câmera e modo são apenas selecionáveis. Ao selecionar um aparelho, a GUI
-consulta as câmeras e os formatos disponíveis com `camifyd --probe` (via
-`adb reverse`), sem abrir a câmera nem iniciar o stream; a dropdown já vem
+consulta as câmeras e os formatos disponíveis com `camifyd --probe` (pelo
+próprio acessório), sem abrir a câmera nem iniciar o stream; a dropdown já vem
 populada antes do primeiro **Iniciar**. Trocar a câmera ou o modo com a
 transmissão ativa reinicia o streaming automaticamente: a câmera abre no modo
 padrão dela e o modo escolhido é aplicado em seguida. Iniciar e Parar
@@ -84,38 +87,40 @@ cargo run --release -p camify-cli -- --probe --device R58M123ABC
 O probe abre o app no celular só para enumerar Camera2 + MediaCodec; nenhum
 serviço de câmera é iniciado.
 
-### Transporte AOA (USB direto)
+### Transporte AOA (único)
 
-Além do TCP sobre `adb forward`, a GUI e o CLI têm o transporte **AOA**
-(Android Open Accessory): o vídeo vai por bulk USB direto, sem adb no caminho.
-Na GUI, escolha **Transporte → AOA (USB direto)** antes de Iniciar. O daemon
-encontra o aparelho no usbfs, envia as strings do acessório, troca o USB para
-`18d1:2d00/2d01` e faz uma ponte local para a sessão existente.
+O transporte é o **AOA** (Android Open Accessory): o vídeo vai por bulk USB
+direto, sem adb no caminho. O daemon encontra o aparelho no usbfs, envia as
+strings do acessório, troca o USB para `18d1:2d00/2d01` e faz uma ponte local
+para a sessão existente. A GUI não tem mais seletor de transporte.
 
 ```bash
 cd desktop
-cargo run --release -p camify-cli -- --transport aoa --device R58M123ABC --dry-run
+cargo run --release -p camify-cli -- --list-usb
+cargo run --release -p camify-cli -- --probe --device R58M123ABC
+cargo run --release -p camify-cli -- --device R58M123ABC --dry-run
 ```
 
 - Na primeira conexão o Samsung pede para abrir o app do acessório; marque
   **Sempre abrir o app Camify** para as próximas.
 - Câmera e modo escolhidos na GUI vão no serial do acessório
   (`serial|camera|mode`), então funcionam sem adb.
-- Trocar câmera/modo **durante** o AOA ainda não é suportado; pare e inicie de
-  novo (ou use o ADB).
-- Em USB 2.0 a latência ficou igual à do ADB (p50 ~85 ms no S20 FE); veja
-  `docs/benchmarks.md`. O RTT cai de ~1,8 ms para ~0,9 ms.
-- Ao parar, a porta USB é resetada e o aparelho volta ao modo MTP/adb.
+- Trocar câmera/modo **durante** o AOA não é suportado; pare e inicie de novo.
+- Em USB 2.0 a latência ficou igual à do ADB legado (p50 ~85 ms no S20 FE);
+  veja `docs/benchmarks.md`. O RTT do PING/PONG fica em ~0,9 ms.
+- Ao parar, a porta USB é resetada e o aparelho volta ao modo MTP normal.
+- O `adb` só aparece em `scripts/install-android.sh` (instalação do APK em
+  desenvolvimento).
 
 Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.
 
-Ao trocar o aparelho ADB (desconectar um e conectar outro), a GUI detecta a
-mudança sozinha (consulta o `adb` a cada 2 s; **Atualizar** força na hora),
+Ao trocar o aparelho USB (desconectar um e conectar outro), a GUI detecta a
+mudança sozinha (consulta o USB a cada 2 s; **Atualizar** força na hora),
 descarta os modos do aparelho anterior e consulta as capacidades do novo sem
 iniciar o stream. Se já houver transmissão ativa, o daemon é reiniciado no
-aparelho novo para carregar o handshake da sessão.
+aparelho novo.
 
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática

@@ -23,8 +23,6 @@ class StreamService : Service() {
     companion object {
         const val ACTION_START = "com.camify.app.action.START"
         const val ACTION_STOP = "com.camify.app.action.STOP"
-        const val ACTION_SET_MODE = "com.camify.app.action.SET_MODE"
-        const val ACTION_SET_CAMERA = "com.camify.app.action.SET_CAMERA"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
@@ -36,17 +34,12 @@ class StreamService : Service() {
 
         private const val CHANNEL_ID = "camify"
         private const val NOTIFICATION_ID = 1
-
-        /** Espera o Camera2 concluir o close antes de reabrir o device. */
-        private const val MODE_SWITCH_SETTLE_MS = 300L
     }
 
     private var sender: FrameSender? = null
     private var source: VideoSource? = null
     private var cameraId: String = "0"
     private var stopping = false
-    /** O stream atual usa o fd do acessório AOA (sem TCP/ServerSocket). */
-    private var aoaTransport = false
     /** Câmeras enumeradas no início; o handshake anuncia todas à GUI. */
     private var cameras: List<CameraInfo> = emptyList()
 
@@ -71,17 +64,6 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> submit { stopEverything() }
-
-            ACTION_SET_MODE -> {
-                val modeId = intent.getStringExtra(EXTRA_MODE)
-                submit { setMode(modeId) }
-            }
-
-            ACTION_SET_CAMERA -> {
-                val newCamera = intent.getStringExtra(EXTRA_CAMERA_ID)
-                submit { setCamera(newCamera) }
-            }
-
             else -> submit { startStreaming(intent) }
         }
         return START_NOT_STICKY
@@ -174,126 +156,9 @@ class StreamService : Service() {
             return
         }
 
-        aoaTransport = accessory != null
         Status.reset()
         launchStream(camera, mode, accessory)
         updateNotification()
-    }
-
-    /**
-     * Troca o modo com o serviço já rodando: derruba source + sender atuais
-     * (fecha o ServerSocket, o host reconecta) e sobe o novo par.
-     */
-    private fun setMode(requested: String?) {
-        if (requested.isNullOrBlank()) return
-        if (aoaTransport) {
-            Status.lastError =
-                "Troca de modo não é suportada no transporte AOA; pare e inicie de novo."
-            return
-        }
-
-        if (sender == null) {
-            // Serviço parado: apenas inicia já no modo pedido.
-            Log.d("Camify", "set_mode (parado) -> $requested")
-            startStreaming(requestedCamera = cameraId, requestedMode = requested)
-            return
-        }
-
-        val camera = resolveCamera(cameraId) ?: run {
-            fail("Câmera indisponível para trocar de modo")
-            return
-        }
-        val mode = resolveMode(camera, requested) ?: run {
-            fail("Modo $requested indisponível em ${camera.label}")
-            return
-        }
-
-        val previous = Status.modeId
-        if (mode.id == previous) {
-            Log.d("Camify", "set_mode ignorado (já ativo): ${mode.id}")
-            return
-        }
-
-        Log.d("Camify", "set_mode $previous -> ${mode.id} (camera=${camera.id})")
-
-        // Invalida callbacks do stream antigo antes de derrubá-lo.
-        generation++
-        releaseStream()
-
-        // Camera2 fecha o device de forma assíncrona; evita CAMERA_IN_USE.
-        try {
-            Thread.sleep(MODE_SWITCH_SETTLE_MS)
-        } catch (_: InterruptedException) {
-            return
-        }
-        if (destroyed) return
-
-        Status.clearError()
-        launchStream(camera, mode)
-        updateNotification()
-        Log.d("Camify", "set_mode ok: ${Status.modeId}")
-    }
-
-    /**
-     * Troca a câmera mantendo o FrameSender/socket. Em modos com encoder
-     * (H.264/HEVC/MPEG-4) reaproveita o encoder (troca só a sessão Camera2);
-     * em raw recria apenas o source.
-     * Exige que a nova câmera suporte o modo ativo, para o host não precisar
-     * renegociar codec/resolução.
-     */
-    private fun setCamera(requestedId: String?) {
-        if (requestedId.isNullOrBlank()) return
-        if (aoaTransport) {
-            Status.lastError =
-                "Troca de câmera não é suportada no transporte AOA; pare e inicie de novo."
-            return
-        }
-        if (sender == null) {
-            cameraId = requestedId
-            return
-        }
-
-        val camera = resolveCamera(requestedId) ?: run {
-            fail("Câmera $requestedId indisponível")
-            return
-        }
-        if (camera.id == cameraId) return
-
-        val modeId = Status.modeId
-        val mode = camera.modes.firstOrNull { it.id == modeId }
-        if (mode == null) {
-            Status.lastError =
-                "Modo ${modeId.ifBlank { "?" }} indisponível em ${camera.label}. " +
-                    "Pare a transmissão para trocar."
-            return
-        }
-
-        Log.d("Camify", "set_camera $cameraId -> ${camera.id} mode=$modeId")
-        val current = source
-        if (current is CameraStreamer) {
-            // Mesmo encoder e mesmo socket; só a sessão Camera2 muda.
-            current.switchCamera(camera.id)
-        } else {
-            runCatching { current?.stop() }
-            source = null
-            try {
-                Thread.sleep(MODE_SWITCH_SETTLE_MS)
-            } catch (_: InterruptedException) {
-                return
-            }
-            if (destroyed) return
-            val fs = sender ?: return
-            val newSource = buildSource(camera, mode, fs, generation)
-            source = newSource
-            newSource.start()
-        }
-
-        cameraId = camera.id
-        Status.cameraId = camera.id
-        Status.cameraLabel = camera.label
-        sender?.sendText("camera=${camera.id} facing=${camera.facing.wire}")
-        updateNotification()
-        Log.d("Camify", "set_camera ok: ${camera.id}")
     }
 
     /** Cria sender + source para o modo pedido e inicia a transmissão. */
@@ -445,7 +310,6 @@ class StreamService : Service() {
         val currentSender = sender
         sender = null
         runCatching { currentSender?.stop() }
-        aoaTransport = false
 
         Status.clientConnected = false
         Status.fps = 0

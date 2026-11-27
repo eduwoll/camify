@@ -1,7 +1,7 @@
 //! `camify-gui` — gerenciador nativo do daemon Camify.
 //!
-//! Janela eframe/egui que lista dispositivos adb, inicia/para o `camifyd`,
-//! abre o viewer e mostra handshake, `[stats]` ao vivo e o log do daemon.
+//! Janela eframe/egui que lista dispositivos USB (AOA), inicia/para o
+//! `camifyd`, abre o viewer e mostra handshake, `[stats]` ao vivo e o log.
 
 mod app;
 mod parse;

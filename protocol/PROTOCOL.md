@@ -1,10 +1,10 @@
 # Protocolo Camify v1
 
-Transporte: TCP sobre `adb forward tcp:5000 tcp:5000` (padrão) ou bulk USB
-direto no modo Android Open Accessory (AOA). Nos dois casos o fluxo de bytes é
-idêntico: handshake texto, framing binário e comandos TEXT. No AOA o host é
-quem inicia o modo acessório e o app recebe o fd via `USB_ACCESSORY_ATTACHED`;
-o `camifyd` faz uma ponte local para reaproveitar a mesma sessão.
+Transporte: bulk USB direto no modo Android Open Accessory (AOA). O host
+inicia o modo acessório, o app recebe o fd via `USB_ACCESSORY_ATTACHED` e o
+`camifyd` faz uma ponte local para a sessão. O fluxo de bytes é o mesmo de
+sempre: handshake texto, framing binário e comandos TEXT. Não há adb no
+runtime.
 
 ## Handshake (texto)
 
@@ -45,13 +45,10 @@ modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:he
 ## Probe de capacidades (sem stream)
 
 Para a GUI popular câmeras e modos antes de iniciar a transmissão, o daemon
-roda `camifyd --probe`. Nesse modo o fluxo é invertido: o **host escuta** em
-`127.0.0.1:PORTA+1` e o aparelho conecta, usando `adb reverse tcp:PORTA+1
-tcp:PORTA+1`. A porta é derivada da porta do stream (5000 → 5001) para não
-colidir com o `ServerSocket` do app.
-
-O app recebe o extra `probePort` via `am start` e envia um handshake marcado
-com `probe=1`, sem abrir câmera ou encoder e sem entrar no `StreamService`:
+roda `camifyd --probe`. O host troca o USB para AOA com o serial
+`SERIAL|||probe`; o app lê o marcador no serial, envia um handshake com
+`probe=1` pelo próprio fd do acessório e fecha. Nenhuma câmera/encoder ou
+`StreamService` é aberto.
 
 ```
 CAMIFY 1
@@ -67,15 +64,15 @@ modes.0=1920x1080@30:8000000:h264#qcom-hw,640x480@30:110592000:raw
 modes.1=1280x720@30:4000000:h264#qcom-hw,640x480@30:110592000:raw
 ```
 
-- `probe=1` identifica o handshake; a conexão é fechada logo após a linha
+- `probe=1` identifica o handshake; o app fecha o fd logo após a linha
   vazia e nenhum frame é transmitido.
 - `camera`/`modes` descrevem a câmera padrão (a mesma que o app escolheria
   sem `camera` explícito); `facing` é `front`, `back` ou `external`.
 - `modes.<id>` traz a lista completa da câmera `<id>`, com o sufixo
   `#encoder` do app (o host normaliza antes de exibir).
 - O probe não exige a permissão de câmera; só enumera Camera2 + MediaCodec.
-- O host remove o `adb reverse` ao final e imprime as capacidades em linhas
-  ` chave : valor` que a GUI interpreta.
+- O host lê o handshake, reseta a porta (volta ao modo USB normal) e imprime
+  as capacidades em linhas ` chave : valor` que a GUI interpreta.
 
 ## Frame binário
 

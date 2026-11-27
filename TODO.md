@@ -71,7 +71,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 ## M3 — Produto no Linux
 
 - [x] Transporte AOA (usbfs direto) para o vídeo, sem depender de `adb`
-- [x] Seletor de transporte ADB/AOA na GUI e comparação de latência
+- [x] GUI descobre aparelho, faz probe e transmite só por AOA (sem adb)
+- [x] Comparação de latência AOA vs ADB legado (p50 equivalente; RTT menor)
 - [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
@@ -97,6 +98,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 ## Decisões registradas
 
 - Sem root; UVC nativo fica fora do escopo.
+- AOA é o transporte único em runtime; o adb fica restrito à instalação do APK em desenvolvimento.
 - H.264 é o caminho principal em USB 2.0; raw só em resoluções pequenas.
 - Teto do S20 FE no Camera2: **1080p30** (120/240 fps só em sessão high-speed restrita).
 - v4l2loopback exige root (`pkexec`); script e `modprobe.d`.

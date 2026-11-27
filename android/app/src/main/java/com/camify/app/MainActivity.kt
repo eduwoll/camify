@@ -13,7 +13,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.WindowManager
@@ -25,19 +24,15 @@ import java.util.Locale
 /**
  * Painel somente leitura: status, câmera/modo ativos e estatísticas.
  *
- * Quem controla a transmissão é a GUI desktop. Ela inicia o app com
- * `adb shell am start` usando os extras `autostart`, `mode` e, opcionalmente,
- * `camera`; o mesmo caminho é usado para trocar o modo em runtime
- * (ACTION_SET_MODE). Não existem botões de iniciar/parar aqui.
- *
- * O extra `probePort` pede só as capacidades (câmeras/modos): a Activity
- * envia o handshake de probe ao PC e fecha a conexão, sem abrir a câmera.
+ * Quem controla a transmissão é a GUI desktop pelo AOA: ao conectar o
+ * acessório, o Android abre esta Activity, que envia o fd do acessório ao
+ * `StreamService` com a câmera/modo escolhidos no serial. O marcador `probe`
+ * no serial pede apenas o handshake de capacidades, sem abrir a câmera.
  */
 class MainActivity : Activity() {
     companion object {
         private const val REQUEST_PERMISSIONS = 100
         private const val POLL_INTERVAL_MS = 500L
-        private const val START_TIMEOUT_MS = 5000L
     }
 
     private lateinit var statusView: TextView
@@ -47,10 +42,8 @@ class MainActivity : Activity() {
     private lateinit var infoView: TextView
 
     private var cameras: List<CameraInfo> = emptyList()
-    private var pendingAutostart = false
     private var pendingAccessory = false
     private var permissionRequested = false
-    private var startRequestedAt = 0L
     private var uiError: String? = null
 
     private val handler = Handler(Looper.getMainLooper())
@@ -64,13 +57,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        pendingAutostart = intent?.getBooleanExtra("autostart", false) == true
-        // Consome o extra para uma recriação da Activity não iniciar sozinha.
-        intent?.removeExtra("autostart")
-
         buildUi()
         loadCameras()
-        maybeSendProbe()
         maybeStartAccessory()
         requestNeededPermissions()
     }
@@ -94,15 +82,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        pendingAutostart = intent.getBooleanExtra("autostart", false)
-        Log.d("Camify", "onNewIntent autostart=$pendingAutostart mode=${intent.getStringExtra("mode")}")
-        intent.removeExtra("autostart")
-        maybeSendProbe()
         maybeStartAccessory()
-        if (pendingAutostart && hasPermission(Manifest.permission.CAMERA)) {
-            maybeAutostart()
-        }
-        maybeSwitchCamera()
     }
 
     // ------------------------------------------------------------------
@@ -121,7 +101,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "Celular como webcam via ADB"
+            text = "Celular como webcam via USB (AOA)"
             textSize = 14f
             alpha = 0.7f
         })
@@ -194,37 +174,17 @@ class MainActivity : Activity() {
             emptyList()
         }
         if (cameras.isEmpty()) {
-            startRequestedAt = 0L
             showError("Nenhuma câmera compatível encontrada.")
         }
     }
 
-    /** Câmera padrão: extra `camera`, depois a frontal (webcam), depois a primeira. */
-    private fun defaultCamera(): CameraInfo? {
-        val requested = intent?.getStringExtra("camera")
-        return cameras.firstOrNull { it.id == requested }
-            ?: cameras.firstOrNull { it.facing == Facing.FRONT }
-            ?: cameras.firstOrNull()
-    }
+    /** Câmera padrão: a frontal (webcam), senão a primeira. */
+    private fun defaultCamera(): CameraInfo? =
+        cameras.firstOrNull { it.facing == Facing.FRONT } ?: cameras.firstOrNull()
 
     /** Modo padrão: o primeiro H.264 (maior resolução), senão o primeiro disponível. */
     private fun defaultMode(camera: CameraInfo): Mode? =
         camera.modes.firstOrNull { it.codec == Codec.H264 } ?: camera.modes.firstOrNull()
-
-    /**
-     * Extra `probePort`: devolve as capacidades ao PC sem iniciar o stream.
-     *
-     * O `camifyd --probe` já deixou o `adb reverse` e o listener prontos
-     * antes do `am start`, então basta conectar e enviar o handshake.
-     */
-    private fun maybeSendProbe() {
-        val port = intent?.getIntExtra(Probe.EXTRA_PORT, 0) ?: 0
-        if (port <= 0) return
-        intent?.removeExtra(Probe.EXTRA_PORT)
-        if (cameras.isEmpty()) loadCameras()
-        Log.d("Camify", "probe solicitado (porta $port)")
-        Probe.sendAsync(this, port, cameras, defaultCamera())
-    }
 
     /**
      * Intent `USB_ACCESSORY_ATTACHED`: inicia o stream pelo fd do acessório.
@@ -270,6 +230,17 @@ class MainActivity : Activity() {
 
         // O host pode codificar a escolha no serial: "serial|camera|mode".
         val parts = (accessory.serial ?: "").split('|')
+        val isProbe = parts.getOrNull(3)?.trim()
+            ?.equals(Probe.MODE_PROBE, ignoreCase = true) == true
+        if (isProbe) {
+            Log.d("Camify", "AOA: probe de capacidades (sem câmera)")
+            // O fd passa a ser do Probe; ele fecha ao final. Encerra a
+            // Activity para o próximo attach (stream) começar do zero.
+            Probe.sendOverAccessory(this, pfd, cameras, defaultCamera())
+            handler.postDelayed({ finishAndRemoveTask() }, 1500)
+            return
+        }
+
         val requestedCamera = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
         val requestedMode = parts.getOrNull(2)?.takeIf { it.isNotBlank() }
         val resolved = resolveRequestedMode(requestedMode)
@@ -323,11 +294,6 @@ class MainActivity : Activity() {
             requestPermissions(needed.toTypedArray(), REQUEST_PERMISSIONS)
         }
 
-        // Notificação não bloqueia o autostart.
-        if (!needsCamera) {
-            maybeAutostart()
-            maybeSwitchCamera()
-        }
     }
 
     override fun onRequestPermissionsResult(
@@ -340,93 +306,12 @@ class MainActivity : Activity() {
         permissionRequested = false
 
         if (!hasPermission(Manifest.permission.CAMERA)) {
-            pendingAutostart = false
             showError("Permissão de câmera negada. O Camify não pode transmitir.")
             return
         }
 
         if (cameras.isEmpty()) loadCameras()
-        maybeAutostart()
-        maybeSwitchCamera()
         if (pendingAccessory) maybeStartAccessory()
-    }
-
-    /** Extra opcional `camera=<id>` para trocar de câmera em runtime. */
-    private fun maybeSwitchCamera() {
-        val id = intent?.getStringExtra("camera") ?: return
-        intent?.removeExtra("camera")
-        if (cameras.isEmpty()) return
-        val camera = cameras.firstOrNull { it.id == id } ?: return
-
-        if (!Status.running) return
-        if (camera.id == Status.cameraId) return
-        Log.d("Camify", "switch_camera (extra) -> ${camera.id}")
-        startService(
-            Intent(this, StreamService::class.java)
-                .setAction(StreamService.ACTION_SET_CAMERA)
-                .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
-        )
-    }
-
-    /**
-     * `autostart=true` é o único caminho para iniciar o stream, enviado pela
-     * GUI desktop. Se o serviço já estiver rodando e um `mode` for pedido,
-     * troca o modo em runtime (derruba o socket e o daemon reconecta).
-     */
-    private fun maybeAutostart() {
-        if (!pendingAutostart) return
-        if (!hasPermission(Manifest.permission.CAMERA)) return
-        pendingAutostart = false
-
-        val requested = intent?.getStringExtra("mode")
-        val resolved = resolveRequestedMode(requested)
-        Log.d(
-            "Camify",
-            "maybeAutostart requested=$requested resolved=${resolved?.second?.id} " +
-                "running=${Status.running} active=${Status.modeId}"
-        )
-
-        if (Status.running) {
-            if (requested.isNullOrBlank()) {
-                // Troca só de câmera, mantendo o modo atual.
-                val requestedCamera = intent?.getStringExtra("camera")
-                if (!requestedCamera.isNullOrBlank() &&
-                    requestedCamera != Status.cameraId
-                ) {
-                    startService(
-                        Intent(this@MainActivity, StreamService::class.java)
-                            .setAction(StreamService.ACTION_SET_CAMERA)
-                            .putExtra(StreamService.EXTRA_CAMERA_ID, requestedCamera)
-                    )
-                }
-                return
-            }
-            val targetId = resolved?.second?.id ?: requested
-            if (Status.modeId == targetId) {
-                Log.d("Camify", "autostart: modo já ativo $targetId")
-                return
-            }
-            Log.d("Camify", "autostart: trocando ${Status.modeId} -> $targetId")
-            val setModeIntent = Intent(this@MainActivity, StreamService::class.java)
-                .setAction(StreamService.ACTION_SET_MODE)
-                .putExtra(StreamService.EXTRA_MODE, targetId)
-            try {
-                startService(setModeIntent)
-            } catch (t: Throwable) {
-                showError(
-                    "Falha ao trocar de modo: ${t.message ?: t.javaClass.simpleName}"
-                )
-            }
-            return
-        }
-
-        val camera = resolved?.first ?: defaultCamera()
-        val mode = resolved?.second ?: camera?.let { defaultMode(it) }
-        if (camera == null || mode == null) {
-            showError("Nenhuma câmera/modo compatível para iniciar.")
-            return
-        }
-        startStream(camera, mode)
     }
 
     /** Resolve o extra `mode` em (câmera, modo): id novo ou label antigo. */
@@ -465,45 +350,15 @@ class MainActivity : Activity() {
     // Controle do serviço
     // ------------------------------------------------------------------
 
-    private fun startStream(camera: CameraInfo, mode: Mode) {
-        if (Status.running) return
-        if (!hasPermission(Manifest.permission.CAMERA)) {
-            requestNeededPermissions()
-            return
-        }
-
-        Status.clearError()
-        uiError = null
-        errorView.visibility = View.GONE
-        startRequestedAt = SystemClock.elapsedRealtime()
-
-        val intent = Intent(this@MainActivity, StreamService::class.java)
-            .putExtra(StreamService.EXTRA_CAMERA_ID, camera.id)
-            .putExtra(StreamService.EXTRA_MODE, mode.id)
-        try {
-            startForegroundService(intent)
-        } catch (t: Throwable) {
-            startRequestedAt = 0L
-            showError("Falha ao iniciar o serviço: ${t.message ?: t.javaClass.simpleName}")
-        }
-    }
-
     // ------------------------------------------------------------------
     // Polling de Status
     // ------------------------------------------------------------------
 
     private fun refreshUi() {
         val running = Status.running
-        if (running) startRequestedAt = 0L
-
-        val starting = !running &&
-            startRequestedAt > 0L &&
-            SystemClock.elapsedRealtime() - startRequestedAt < START_TIMEOUT_MS &&
-            Status.lastError == null
 
         statusView.text = when {
             running -> "Transmitindo"
-            starting -> "Iniciando…"
             else -> "Aguardando o PC"
         }
         statusView.setTextColor(

@@ -22,11 +22,11 @@ use camify_core::{
     LatencyStats, RateCounter, HEADER_SIZE,
 };
 
-use crate::args::{Args, Transport};
+use crate::args::Args;
 use crate::handshake::{self, Handshake, StreamCodec};
 use crate::sink::Sink;
 use crate::util::{lock, sleep_interruptible, unix_us};
-use crate::{adb, aoa, ffmpeg, procstat, signals};
+use crate::{aoa, ffmpeg, procstat, signals};
 
 /// Limite de sanidade para um payload de frame (proteção contra lixo no socket).
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -48,9 +48,9 @@ const FLOW_PAUSE_MS: u32 = 500;
 /// Limite de sanidade para o CSD (SPS/PPS).
 const MAX_CSD: usize = 4 * 1024 * 1024;
 /// Timeout para receber o handshake depois de conectar.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// No AOA a confirmação do acessório/permissão no celular pode demorar mais.
-const AOA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+///
+/// No AOA a confirmação do acessório/permissão no celular pode demorar.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Fatia de espera usada ao sondar o primeiro frame quando o handshake não
 /// declara codec. Mantém Ctrl+C responsivo mesmo sem tráfego.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -100,68 +100,27 @@ type Prepared = (
     TcpStream,
     BufReader<TcpStream>,
     Handshake,
-    Option<aoa::Bridge>,
+    aoa::Bridge,
 );
 
-/// Verifica o adb, cria o forward, opcionalmente inicia o app e lê o handshake.
+/// Sobe a ponte AOA (switch USB) e lê o handshake da sessão.
 ///
-/// No transporte AOA, quem cria o "encaminhamento" é a ponte USB local: o
-/// aparelho entra em modo acessório e a sessão conecta na mesma porta local.
+/// A ponte abre o listener local antes do switch; a sessão conecta nele e
+/// o vídeo segue pelos endpoints bulk do acessório.
 fn prepare(args: &Args) -> Result<Prepared, String> {
-    let bridge = match args.transport {
-        Transport::Aoa => {
-            let bridge = aoa::Bridge::start(args)?;
-            println!(
-                "[aoa] ponte local pronta em 127.0.0.1:{} (vídeo pelo USB, sem adb forward)",
-                args.port
-            );
-            Some(bridge)
-        }
-        Transport::Adb => {
-            let state = adb::state(&args.device)?;
-            match args.device.as_deref() {
-                Some(serial) => println!("[adb] estado: {state} (serial {serial})"),
-                None => println!("[adb] estado: {state}"),
-            }
-
-            adb::forward(&args.device, args.port)?;
-            println!(
-                "[adb] forward tcp:{} -> tcp:{}",
-                args.port, args.port
-            );
-
-            if args.launch || args.mode.is_some() || args.camera.is_some() {
-                adb::launch(
-                    &args.device,
-                    args.mode.as_deref(),
-                    args.camera.as_deref(),
-                )?;
-                let camera = args
-                    .camera
-                    .as_deref()
-                    .map(|value| format!(", camera={value}"))
-                    .unwrap_or_default();
-                match args.mode.as_deref() {
-                    Some(mode) => println!("[adb] app reiniciado no modo {mode}{camera}"),
-                    None => println!("[adb] app iniciado com autostart=true{camera}"),
-                }
-            }
-            None
-        }
-    };
+    let bridge = aoa::Bridge::start(args)?;
+    println!(
+        "[aoa] ponte local pronta em 127.0.0.1:{} (vídeo pelo USB)",
+        args.port
+    );
 
     let stream = connect_with_retry(args.port)?;
-    let handshake_timeout = if args.transport == Transport::Aoa {
-        AOA_HANDSHAKE_TIMEOUT
-    } else {
-        HANDSHAKE_TIMEOUT
-    };
 
     stream
         .set_nodelay(true)
         .map_err(|e| format!("não foi possível ativar TCP_NODELAY: {e}"))?;
     stream
-        .set_read_timeout(Some(handshake_timeout))
+        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .map_err(|e| format!("não foi possível configurar timeout de leitura: {e}"))?;
 
     let reader_stream = stream
@@ -176,7 +135,7 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
                     "tempo esgotado ({} s) aguardando o handshake. O app Camify \
                      está aberto e o streaming foi iniciado?",
-                    handshake_timeout.as_secs()
+                    HANDSHAKE_TIMEOUT.as_secs()
                 ),
                 _ => format!("falha no handshake: {err}"),
             };
@@ -691,10 +650,10 @@ fn print_session_header(
         "raw NV12 (escrita direta, sem ffmpeg)".to_string()
     };
     println!(" caminho     : {path}");
-    println!(" transporte  : {}", args.transport.label());
+    println!(" transporte  : AOA (USB bulk direto)");
     println!(
-        " adb         : {}",
-        args.device.as_deref().unwrap_or("(dispositivo único)")
+        " usb         : {}",
+        args.device.as_deref().unwrap_or("(primeiro aparelho AOA)")
     );
     println!(" socket      : 127.0.0.1:{}", args.port);
     println!(
@@ -1525,40 +1484,6 @@ fn read_header<R: Read>(reader: &mut R) -> std::io::Result<Option<[u8; HEADER_SI
     Ok(Some(header))
 }
 
-/// Melhor esforço de último recurso: conecta no app e envia o comando `stop`
-/// sem esperar o handshake.
-///
-/// O teardown normal só consegue avisar o app quando há uma sessão ativa. Este
-/// caminho cobre encerramentos durante a reconexão ou um handshake que falhou,
-/// para o celular não continuar transmitindo com a GUI parada.
-pub fn send_stop_best_effort(port: u16) {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
-        return;
-    };
-    let _ = stream.set_nodelay(true);
-
-    let payload = b"stop";
-    let header = FrameHeader {
-        type_: FrameType::Text,
-        format: FrameFormat::None,
-        flags: 0,
-        frame_id: 0,
-        pts_us: 0,
-        width: 0,
-        height: 0,
-        payload_size: payload.len() as u32,
-    };
-    let mut packet = Vec::with_capacity(HEADER_SIZE + payload.len());
-    packet.extend_from_slice(&header.write());
-    packet.extend_from_slice(payload);
-
-    let _ = stream.write_all(&packet);
-    let _ = stream.flush();
-    // Dá tempo para o app ler o comando antes do FIN.
-    thread::sleep(Duration::from_millis(150));
-}
-
 /// Envia um comando TEXT ao dispositivo pelo canal da thread escritora.
 fn send_text(tx: &Sender<Vec<u8>>, text: &str) {
     let bytes = text.as_bytes();
@@ -1979,9 +1904,8 @@ mod tests {
             port: 0,
             v4l2: "/dev/null".to_string(),
             dry_run: true,
-            launch: false,
             probe: false,
-            transport: Transport::Adb,
+            list_usb: false,
             camera: None,
             mode: None,
             device: None,
@@ -2011,25 +1935,6 @@ mod tests {
             ),
             SessionEnd::Shutdown => panic!("não deveria encerrar por sinal"),
         }
-    }
-
-    #[test]
-    fn stop_de_ultimo_recurso_envia_texto() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let addr = listener.local_addr().expect("endereço local");
-        let handle = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
-            let mut raw_header = [0u8; HEADER_SIZE];
-            socket.read_exact(&mut raw_header).expect("header");
-            let header = FrameHeader::parse(&raw_header).expect("header válido");
-            let mut payload = vec![0u8; header.payload_size as usize];
-            socket.read_exact(&mut payload).expect("payload");
-            assert_eq!(header.type_, FrameType::Text);
-            assert_eq!(payload, b"stop");
-        });
-
-        send_stop_best_effort(addr.port());
-        handle.join().expect("servidor terminou com pânico");
     }
 
     #[test]

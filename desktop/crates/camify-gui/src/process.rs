@@ -1,7 +1,8 @@
-//! Processos externos: `adb`, o daemon e o viewer.
+//! Processos externos: o `--list-usb`, o daemon e o viewer.
 //!
-//! Nada aqui bloqueia a UI: `adb` roda numa thread, e stdout/stderr do daemon
-//! e do viewer são drenados por threads que enviam linhas por um canal.
+//! Nada aqui bloqueia a UI: a descoberta USB roda numa thread, e
+//! stdout/stderr do daemon e do viewer são drenados por threads que enviam
+//! linhas por um canal.
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::parse::{parse_adb_devices, Device};
+use crate::parse::{parse_usb_devices, Device};
 
 /// Eventos entregues à UI pelo canal.
 pub enum Event {
@@ -21,7 +22,7 @@ pub enum Event {
     DaemonLine { text: String, stderr: bool },
     /// Uma linha do stdout/stderr do viewer.
     ViewerLine { text: String, stderr: bool },
-    /// Resultado de `adb devices -l`.
+    /// Resultado da descoberta USB (`camifyd --list-usb`).
     Devices(Result<Vec<Device>, String>),
     /// Capacidades consultadas sem iniciar o stream (`camifyd --probe`).
     ProbeFinished {
@@ -37,24 +38,6 @@ pub enum Event {
     },
 }
 
-/// Transporte do vídeo entre o daemon e o aparelho.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    /// TCP sobre `adb forward` (padrão).
-    Adb,
-    /// USB bulk direto no modo Android Open Accessory.
-    Aoa,
-}
-
-impl Transport {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Adb => "ADB (TCP)",
-            Self::Aoa => "AOA (USB direto)",
-        }
-    }
-}
-
 /// Parâmetros para iniciar o `camifyd`.
 #[derive(Clone, Debug)]
 pub struct DaemonConfig {
@@ -63,8 +46,6 @@ pub struct DaemonConfig {
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
-    pub transport: Transport,
-    pub launch: bool,
 }
 
 impl DaemonConfig {
@@ -77,10 +58,6 @@ impl DaemonConfig {
         }
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
-        if self.transport == Transport::Aoa {
-            parts.push("--transport".into());
-            parts.push("aoa".into());
-        }
         if let Some(camera) = self.camera.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--camera".into());
             parts.push(camera.into());
@@ -88,9 +65,6 @@ impl DaemonConfig {
         if let Some(mode) = self.mode.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--mode".into());
             parts.push(mode.into());
-        }
-        if self.launch {
-            parts.push("--launch".into());
         }
         parts
             .into_iter()
@@ -155,12 +129,16 @@ pub fn default_daemon_path() -> String {
     "camifyd".to_string()
 }
 
-/// Roda `adb devices -l` e devolve os aparelhos.
-pub fn list_devices() -> Result<Vec<Device>, String> {
-    let output = Command::new("adb")
-        .args(["devices", "-l"])
+/// Roda `camifyd --list-usb` e devolve os aparelhos que suportam AOA.
+pub fn list_devices(binary: &str) -> Result<Vec<Device>, String> {
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return Err("caminho do daemon vazio".to_string());
+    }
+    let output = Command::new(binary)
+        .arg("--list-usb")
         .output()
-        .map_err(|err| format!("não foi possível executar `adb devices -l`: {err}"))?;
+        .map_err(|err| format!("não foi possível executar `{binary} --list-usb`: {err}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -171,21 +149,21 @@ pub fn list_devices() -> Result<Vec<Device>, String> {
             stderr.trim()
         };
         return Err(format!(
-            "`adb devices -l` falhou ({}): {}",
+            "`--list-usb` falhou ({}): {}",
             output.status,
             if detail.is_empty() { "(sem saída)" } else { detail }
         ));
     }
 
-    Ok(parse_adb_devices(&String::from_utf8_lossy(
+    Ok(parse_usb_devices(&String::from_utf8_lossy(
         &output.stdout,
     )))
 }
 
-/// Dispara `adb devices -l` numa thread e entrega o resultado pelo canal.
-pub fn refresh_devices(tx: Sender<Event>, ctx: egui::Context) {
+/// Dispara `--list-usb` numa thread e entrega o resultado pelo canal.
+pub fn refresh_devices(binary: String, tx: Sender<Event>, ctx: egui::Context) {
     thread::spawn(move || {
-        let result = list_devices();
+        let result = list_devices(&binary);
         let _ = tx.send(Event::Devices(result));
         ctx.request_repaint();
     });
@@ -266,17 +244,11 @@ pub fn spawn_daemon(
         command.arg("--device").arg(serial);
     }
     command.arg("--v4l2").arg(&config.v4l2);
-    if config.transport == Transport::Aoa {
-        command.arg("--transport").arg("aoa");
-    }
     if let Some(camera) = config.camera.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--camera").arg(camera);
     }
     if let Some(mode) = config.mode.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--mode").arg(mode);
-    }
-    if config.launch {
-        command.arg("--launch");
     }
 
     command
@@ -578,7 +550,7 @@ fn reset_log(tx: &Sender<Event>, ctx: &egui::Context, text: impl Into<String>, s
 
 #[cfg(test)]
 mod tests {
-    use super::{v4l2_reset_script, DaemonConfig, Transport};
+    use super::{v4l2_reset_script, DaemonConfig};
 
     #[test]
     fn script_de_reset() {
@@ -591,19 +563,17 @@ mod tests {
     }
 
     #[test]
-    fn comando_aoa_nao_passa_launch() {
+    fn comando_nao_usa_adb_nem_launch() {
         let config = DaemonConfig {
             binary: "camifyd".to_string(),
             serial: Some("ABC".to_string()),
             v4l2: "/dev/video10".to_string(),
             camera: None,
             mode: Some("1920x1080@30:h264".to_string()),
-            transport: Transport::Aoa,
-            launch: false,
         };
         let line = config.command_line();
-        assert!(line.contains("--transport aoa"));
         assert!(line.contains("--mode 1920x1080@30:h264"));
         assert!(!line.contains("--launch"));
+        assert!(!line.contains("--transport"));
     }
 }

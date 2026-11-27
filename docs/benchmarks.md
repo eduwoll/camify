@@ -302,8 +302,9 @@ Sintoma no S20 FE: o raw parecia mais saturado/contrastado que o H.264.
 
 ## AOA vs ADB (2026-11-27)
 
-Transporte AOA implementado no `camifyd` (`--transport aoa`) usando usbfs do
-Linux direto (`USBDEVFS_*`, sem libusb/crates). O host envia as strings do
+Transporte AOA (hoje o único) implementado no `camifyd` usando usbfs do Linux
+direto (`USBDEVFS_*`, sem libusb/crates). A medição com ADB é histórica; o
+caminho ADB foi removido do runtime. O host envia as strings do
 acessório (`SEND_STRING`, 52), inicia com `ACCESSORY_START` (53) e bombeia os
 endpoints bulk 0x81/0x01 para a mesma sessão de `127.0.0.1:5000`.
 
@@ -324,8 +325,9 @@ Medição no S20 FE, USB 2.0, mesmo modo (1080p30 H.264 8 Mbps, câmera frontal)
 - Observações de campo:
   * O Samsung pede confirmação para abrir o app do acessório na primeira
     conexão; marcar "Sempre abrir" evita o diálogo nas seguintes.
-  * O PID `18d1:2d01` mantém o ADB disponível durante o AOA (controle/probe);
-    `2d00` é só acessório. O reset da porta no fim da sessão devolve o MTP/adb.
+  * O PID `18d1:2d01` mantém o adb disponível para depuração; o runtime não
+    depende dele. `2d00` é só acessório. O reset da porta no fim da sessão
+    devolve o MTP.
   * Câmera e modo vão no serial do descritor (`serial|camera|mode`), então o
     host escolhe o modo sem adb; trocar modo/câmera durante o AOA ainda não é
     suportado (pare e inicie de novo).

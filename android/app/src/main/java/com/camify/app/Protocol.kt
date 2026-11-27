@@ -117,10 +117,10 @@ object Protocol {
     /**
      * Monta o handshake de sondagem de capacidades (`probe`).
      *
-     * O app conecta no host (`adb reverse`) apenas para enviar câmeras e
-     * modos; nenhum frame é transmitido e a conexão é fechada logo após a
-     * linha vazia. Cada câmera tem sua lista em `modes.<id>`; `modes` e
-     * `camera` descrevem a câmera padrão.
+     * O app escreve no fd do acessório apenas para enviar câmeras e modos;
+     * nenhum frame é transmitido e o fd é fechado logo após o handshake.
+     * Cada câmera tem sua lista em `modes.<id>`; `modes` e `camera`
+     * descrevem a câmera padrão.
      */
     fun probeHandshake(
         device: String,

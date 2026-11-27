@@ -1,7 +1,8 @@
 //! Dashboard nativo do daemon `camifyd`.
 //!
-//! A UI nunca bloqueia: o `adb` roda em thread e as saídas do daemon/viewer
-//! chegam por um `mpsc`. O `update` só drena o canal e desenha o estado.
+//! A UI nunca bloqueia: a descoberta USB/daemon roda em thread e as saídas
+//! do daemon/viewer chegam por um `mpsc`. O `update` só drena o canal e
+//! desenha o estado.
 
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -13,7 +14,7 @@ use crate::parse::{
     parse_cameras_line, parse_modes_line, parse_probe_text, parse_stats, update_handshake,
     video_nr_from_path, Camera, Device, Handshake, Stats,
 };
-use crate::process::{self, DaemonConfig, Event, Transport};
+use crate::process::{self, DaemonConfig, Event};
 
 const LOG_LIMIT: usize = 500;
 
@@ -115,7 +116,6 @@ pub struct CamifyApp {
 
     // Configuração.
     v4l2: String,
-    transport: Transport,
     camera: String,
     mode: String,
     daemon_path: String,
@@ -180,7 +180,6 @@ impl CamifyApp {
             probe_modes: Vec::new(),
             probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
-            transport: Transport::Adb,
             camera: String::new(),
             mode: String::new(),
             daemon_path: process::default_daemon_path(),
@@ -223,8 +222,12 @@ impl CamifyApp {
         self.refreshing_devices = true;
         self.devices_error = None;
         self.probe_after_refresh = true;
-        self.push_log("[gui] consultando `adb devices -l`…", LogKind::Info);
-        process::refresh_devices(self.tx.clone(), self.ctx.clone());
+        self.push_log("[gui] consultando dispositivos USB (AOA)…", LogKind::Info);
+        process::refresh_devices(
+            self.daemon_path.trim().to_string(),
+            self.tx.clone(),
+            self.ctx.clone(),
+        );
     }
 
     /// Consulta periódica e silenciosa: detecta troca de aparelho sem exigir
@@ -234,7 +237,11 @@ impl CamifyApp {
             return;
         }
         self.refreshing_devices = true;
-        process::refresh_devices(self.tx.clone(), self.ctx.clone());
+        process::refresh_devices(
+            self.daemon_path.trim().to_string(),
+            self.tx.clone(),
+            self.ctx.clone(),
+        );
     }
 
     fn current_config(&self) -> DaemonConfig {
@@ -248,11 +255,8 @@ impl CamifyApp {
             binary: self.daemon_path.trim().to_string(),
             serial,
             v4l2: self.v4l2.trim().to_string(),
-            transport: self.transport,
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
-            // O AOA inicia o app pelo acessório USB; o adb só controla o TCP.
-            launch: self.transport == Transport::Adb,
         }
     }
 
@@ -273,7 +277,7 @@ impl CamifyApp {
     fn note_effective_device(&mut self) {
         let Some(current) = self.effective_serial() else {
             // Lista vazia: mantém o último serial conhecido para não tratar
-            // um sumiço momentâneo do adb como troca de aparelho.
+            // um sumiço momentâneo do USB como troca de aparelho.
             return;
         };
         let previous = self.known_serial.replace(current.clone());
@@ -421,7 +425,11 @@ impl CamifyApp {
         }
 
         let current = self.effective_serial();
-        if current.as_deref() != serial.as_deref() {
+        // Durante a troca para AOA a lista USB fica vazia; o resultado do
+        // probe ainda vale se o serial continua sendo o selecionado/conhecido.
+        let same_selection = self.selected_serial.as_deref() == serial.as_deref()
+            || self.known_serial.as_deref() == serial.as_deref();
+        if current.as_deref() != serial.as_deref() && !(current.is_none() && same_selection) {
             self.push_log(
                 format!(
                     "[gui] capacidades de {} ignoradas (aparelho atual: {}).",
@@ -506,7 +514,7 @@ impl CamifyApp {
 
         if config.serial.is_none() {
             self.push_log(
-                "[gui] nenhum dispositivo selecionado; o camifyd vai tentar o único aparelho do adb",
+                "[gui] nenhum dispositivo selecionado; o camifyd vai usar o primeiro aparelho USB",
                 LogKind::Warn,
             );
         }
@@ -770,11 +778,15 @@ impl CamifyApp {
                         Ok(devices) => {
                             let count = devices.len();
                             let changed = self.devices != devices;
-                            if self
-                                .selected_serial
-                                .as_ref()
-                                .map(|serial| !devices.iter().any(|d| &d.serial == serial))
-                                .unwrap_or(true)
+                            // Lista vazia = aparelho momentaneamente em AOA;
+                            // preserva o serial selecionado. Só troca se um
+                            // aparelho realmente sumiu da lista não vazia.
+                            if !devices.is_empty()
+                                && self
+                                    .selected_serial
+                                    .as_ref()
+                                    .map(|serial| !devices.iter().any(|d| &d.serial == serial))
+                                    .unwrap_or(true)
                             {
                                 self.selected_serial = devices
                                     .iter()
@@ -785,10 +797,14 @@ impl CamifyApp {
                             self.devices_error = None;
                             if changed {
                                 if count == 0 {
-                                    self.push_log(
-                                        "[gui] adb: nenhum dispositivo. Verifique o cabo, a depuração USB e `adb devices`.",
-                                        LogKind::Warn,
-                                    );
+                                    // Durante o AOA o aparelho sai do USB
+                                    // normal; não trate como erro.
+                                    if self.child.is_none() {
+                                        self.push_log(
+                                            "[gui] usb: nenhum aparelho AOA. Verifique o cabo e a permissão do /dev/bus/usb.",
+                                            LogKind::Warn,
+                                        );
+                                    }
                                 } else {
                                     let names = self
                                         .devices
@@ -797,7 +813,7 @@ impl CamifyApp {
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     self.push_log(
-                                        format!("[gui] adb: {count} dispositivo(s): {names}"),
+                                        format!("[gui] usb: {count} dispositivo(s): {names}"),
                                         LogKind::Info,
                                     );
                                 }
@@ -1043,7 +1059,7 @@ impl CamifyApp {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("webcam Android via ADB")
+                RichText::new("webcam Android via USB (AOA)")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -1075,7 +1091,7 @@ impl CamifyApp {
         ui.label(RichText::new("Configuração").size(17.0).strong());
         ui.add_space(4.0);
 
-        ui.label(RichText::new("Dispositivo ADB").size(12.0).color(MUTED));
+        ui.label(RichText::new("Dispositivo USB").size(12.0).color(MUTED));
         let selected_text = match self.selected_serial.as_ref() {
             Some(serial) => self
                 .devices
@@ -1118,7 +1134,7 @@ impl CamifyApp {
             }
             if self.refreshing_devices {
                 ui.spinner();
-                ui.label(RichText::new("consultando adb…").size(11.0).color(MUTED));
+                ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
             } else if self.devices.is_empty() {
                 ui.label(
                     RichText::new("nenhum dispositivo listado")
@@ -1132,40 +1148,6 @@ impl CamifyApp {
         }
         if refresh {
             self.refresh_devices();
-        }
-
-        ui.add_space(6.0);
-        ui.label(RichText::new("Transporte").size(12.0).color(MUTED));
-        let previous_transport = self.transport;
-        egui::ComboBox::from_id_salt("transport_combo")
-            .width(ui.available_width())
-            .selected_text(self.transport.label())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.transport, Transport::Adb, Transport::Adb.label());
-                ui.selectable_value(&mut self.transport, Transport::Aoa, Transport::Aoa.label());
-            });
-        if self.transport != previous_transport {
-            if self.transport == Transport::Aoa {
-                self.push_log(
-                    "[gui] transporte AOA: o app é iniciado pelo acessório USB \
-                     (confirme no celular na primeira conexão).",
-                    LogKind::Info,
-                );
-            } else {
-                self.push_log("[gui] transporte ADB (TCP).", LogKind::Info);
-            }
-            if self.child.is_some()
-                && self.stop_deadline.is_none()
-                && !self.resetting
-                && self.state != RunState::Stopping
-            {
-                let config = self.current_config();
-                self.push_log(
-                    "[gui] transporte alterado; reiniciando o streaming…",
-                    LogKind::Info,
-                );
-                self.restart_with_config(config);
-            }
         }
 
         ui.add_space(6.0);
@@ -1888,7 +1870,6 @@ mod tests {
             probe_modes: Vec::new(),
             probe_after_refresh: false,
             v4l2: "/dev/video10".to_string(),
-            transport: Transport::Adb,
             camera: String::new(),
             mode: String::new(),
             daemon_path: String::new(),
@@ -1955,7 +1936,7 @@ mod tests {
         app.note_effective_device();
         app.modes = vec!["m".to_string()];
 
-        // adb momentaneamente sem aparelho: não é troca de dispositivo.
+        // USB momentaneamente sem aparelho: não é troca de dispositivo.
         app.devices.clear();
         app.selected_serial = None;
         app.note_effective_device();

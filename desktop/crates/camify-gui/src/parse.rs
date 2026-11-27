@@ -1,4 +1,4 @@
-//! Parsing do texto do daemon e do `adb` — sem crates externas.
+//! Parsing do texto do daemon e do `--list-usb` — sem crates externas.
 //!
 //! O `camifyd` imprime um handshake legível e, a cada 2 s, uma linha
 //! `[stats]`. Aqui extraímos os campos que a GUI mostra, sempre de forma
@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-/// Um aparelho listado por `adb devices -l`.
+/// Um aparelho listado por `camifyd --list-usb`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub serial: String,
@@ -35,33 +35,30 @@ impl Device {
     }
 }
 
-/// Faz o parsing da saída de `adb devices -l`.
-pub fn parse_adb_devices(text: &str) -> Vec<Device> {
+/// Faz o parsing da saída de `camifyd --list-usb`.
+///
+/// Cada linha é `SERIAL\tMODELO\tVID:PID`; o estado é sempre "device" (o
+/// aparelho só aparece se respondeu ao AOA).
+pub fn parse_usb_devices(text: &str) -> Vec<Device> {
     let mut devices = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty()
-            || line.starts_with("List of devices")
-            || line.starts_with('*')
-            || line.starts_with("adb ")
-        {
+        if line.is_empty() || line.starts_with('[') {
             continue;
         }
-
-        let mut parts = line.split_whitespace();
-        let Some(serial) = parts.next() else {
+        let mut parts = line.split('\t');
+        let Some(serial) = parts.next().map(str::trim).filter(|value| !value.is_empty()) else {
             continue;
         };
-        let state = parts.next().unwrap_or("?").to_string();
-        let model = parts
-            .find_map(|token| token.strip_prefix("model:"))
-            .unwrap_or("")
-            .to_string();
-
+        let model = parts.next().map(str::trim).unwrap_or("");
         devices.push(Device {
             serial: serial.to_string(),
-            model,
-            state,
+            model: if model.is_empty() {
+                serial.to_string()
+            } else {
+                model.to_string()
+            },
+            state: "device".to_string(),
         });
     }
     devices
@@ -441,16 +438,16 @@ mod tests {
     }
 
     #[test]
-    fn adb_devices() {
-        let text = "List of devices attached\n\
-                    R58M123ABC            device usb:1-1 product:x model:SM_G986B device:y transport_id:1\n\
-                    emulator-5554         offline transport_id:2\n";
-        let devices = parse_adb_devices(text);
+    fn usb_devices() {
+        let text = "R58M123ABC\tSAMSUNG_Android\t04e8:6860\n\
+                    emulator-5554\tserial-2\t18d1:4ee7\n";
+        let devices = parse_usb_devices(text);
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[0].serial, "R58M123ABC");
-        assert_eq!(devices[0].model, "SM_G986B");
-        assert_eq!(devices[0].label(), "SM_G986B — R58M123ABC");
-        assert!(!devices[1].ready());
+        assert_eq!(devices[0].model, "SAMSUNG_Android");
+        assert_eq!(devices[0].label(), "SAMSUNG_Android — R58M123ABC");
+        assert!(devices[0].ready());
+        assert!(parse_usb_devices("").is_empty());
     }
 
     #[test]

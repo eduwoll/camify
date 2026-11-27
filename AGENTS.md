@@ -1,8 +1,9 @@
 # Camify — instruções para agentes
 
-Webcam USB via Android: app Kotlin (Camera2 → MediaCodec) envia frames por TCP
-sobre `adb forward`; o daemon Rust `camifyd` decodifica com `ffmpeg` (H.264,
-HEVC, MPEG-4) ou escreve NV12 raw direto no `v4l2loopback`. Docs, logs e
+Webcam USB via Android: app Kotlin (Camera2 → MediaCodec) envia frames por
+USB bulk no modo AOA; o daemon Rust `camifyd` decodifica com `ffmpeg` (H.264,
+HEVC, MPEG-4) ou escreve NV12 raw direto no `v4l2loopback`. O adb é usado
+apenas para instalar o APK em desenvolvimento, nunca em runtime. Docs, logs e
 mensagens do repo são em português — mantenha esse idioma.
 
 ## Comandos
@@ -12,20 +13,21 @@ mensagens do repo são em português — mantenha esse idioma.
 ./scripts/install-android.sh      # adb install -r do APK acima
 ./scripts/v4l2loopback.sh         # cria /dev/video10 (usa pkexec; nunca sudo)
 ./scripts/reset-v4l2loopback.sh   # recarrega o módulo quando o sink fica inconsistente
-./scripts/dev.sh                  # adb forward + daemon; cai em --dry-run sem /dev/video10
+./scripts/dev.sh                  # daemon AOA; cai em --dry-run sem /dev/video10
 ./scripts/view.sh                 # ffplay no formato atual do sink
 ./scripts/run-mode.sh 640x480@30:raw
-./scripts/init.sh                 # prepara v4l2loopback + adb + binários e abre a GUI
+./scripts/init.sh                 # prepara v4l2loopback + USB/AOA + binários e abre a GUI
 
 cd desktop
 cargo test --workspace                    # testes unitários (Rust)
 cargo test -p camify-core to_annexb       # um teste por filtro de nome
-cargo run --release -p camify-cli -- --v4l2 /dev/video10 --launch
+cargo run --release -p camify-cli -- --v4l2 /dev/video10
 cargo build --release -p camify-gui       # depois execute ./target/release/camify-gui
 ```
 
 - Não há CI, lint ou formatter configurados; a verificação é `cargo test --workspace` e compilar os dois binários.
-- `camifyd` sempre roda `adb get-state` e `adb forward`; não existe modo sem adb (o `--no-adb` citado em `tools/mock_device.py` não foi implementado). Sem o app transmitindo, o handshake expira em 15 s.
+- `camifyd` só fala AOA (usbfs): descobre com `--list-usb`, faz probe com `--probe` e transmite com a ponte USB local. O handshake AOA expira em 60 s (a confirmação do acessório no celular pode demorar).
+- `scripts/install-android.sh` é o único uso de adb no fluxo atual (instalação em desenvolvimento).
 
 ## Estrutura e limites
 
@@ -41,11 +43,11 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - O sink é **sempre 1920x1080 NV12**; modos menores são escalados/letterboxed pelo daemon. Não fixe `-video_size` do modo do celular ao abrir o `/dev/video10` (use `scripts/view.sh`).
 - Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, o loopback ficou inconsistente (normal após matar o daemon no meio da escrita): rode `./scripts/reset-v4l2loopback.sh`.
 - Raw usa slot único (latest-frame-wins) e flow control por idade/pausa; H.264/HEVC **não** podem descartar P-frames.
-- `--mode` e `--launch` usam `am start` com `FLAG_ACTIVITY_SINGLE_TOP` (`0x20000000`); reenviar o mesmo modo é idempotente.
+- `--camera`/`--mode` vão no serial do acessório (`serial|camera|mode`); o app resolve o modo ao receber o attach. `--launch`/`--transport` não existem mais.
 - Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
 - O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.
-- A GUI consulta câmeras/modos com `camifyd --probe`: o host escuta na porta+1 (`adb reverse`) e o app envia só o handshake (`probe=1`), sem iniciar o `StreamService` nem abrir o v4l2. Selecionar um aparelho dispara esse probe.
-- `--transport aoa` usa usbfs direto (sem libusb): strings via `SEND_STRING` (52, terminadas em NUL), `ACCESSORY_START` (53), e a interface 0 precisa de `USBDEVFS_CLAIMINTERFACE` antes do bulk. O serial do descritor carrega `serial|camera|mode`.
+- A GUI lista aparelhos com `camifyd --list-usb` e consulta capacidades com `camifyd --probe`: o host troca para AOA com o serial `...|||probe`, o app envia só o handshake e fecha, sem abrir câmera/`StreamService`. Nada de adb reverse.
+- AOA via usbfs direto (sem libusb): strings via `SEND_STRING` (52, terminadas em NUL), `ACCESSORY_START` (53), e a interface 0 precisa de `USBDEVFS_CLAIMINTERFACE` antes do bulk. O serial do descritor carrega `serial|camera|mode`.
 - No app, o fd do acessório vai para o `StreamService` como **int** (`detachFd`/`fromFd`): Android recusa `ParcelFileDescriptor` no Intent de um service. O Samsung pede confirmação do acessório na primeira conexão.
 - Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).
 

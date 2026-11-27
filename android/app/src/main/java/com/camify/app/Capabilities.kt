@@ -65,7 +65,7 @@ data class Mode(
             encoderTag?.let { append("#$it") }
         }
 
-    /** Label antigo, sem codec (compatibilidade com autostart). */
+    /** Label antigo, sem codec (compatibilidade com clis antigos). */
     val legacyLabel: String get() = "${w}x${h}@$fps"
 
     /** Ex.: "1920x1080@60 H.264 (16 Mbps)", "640x480@30 RAW (13.8 MB/s)". */

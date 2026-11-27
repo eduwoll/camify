@@ -9,7 +9,7 @@
 //! transmite direto nos endpoints do acessório (o ADB deixa de transportar
 //! vídeo; em `2d01` ele continua disponível para controle).
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::args::Args;
+use crate::handshake;
 use crate::usb::{self, DeviceInfo, UsbDevice};
 
 const GOOGLE_VID: u16 = 0x18D1;
@@ -34,6 +35,156 @@ const OUT_TIMEOUT_MS: u32 = 1_000;
 const POLL: Duration = Duration::from_millis(20);
 const IN_BUFFER: usize = 128 * 1024;
 const OUT_BUFFER: usize = 32 * 1024;
+
+/// Lista dispositivos USB que respondem ao AOA (descoberta sem adb).
+///
+/// Formato de saída (uma linha por aparelho):
+/// `SERIAL\tMODELO\tVID:PID`
+pub fn list_usb() -> Result<(), String> {
+    let mut found = 0usize;
+    for info in usb::devices() {
+        if info.vid == 0x1D6B {
+            continue;
+        }
+        if info.vid == GOOGLE_VID && ACCESSORY_PIDS.contains(&info.pid) {
+            // Já está em AOA: não é um candidato para iniciar uma sessão.
+            continue;
+        }
+        let Some(serial) = info.serial.as_deref() else {
+            continue;
+        };
+        let Ok(device) = UsbDevice::open(info.clone()) else {
+            continue;
+        };
+        let mut data = [0u8; 2];
+        if device
+            .control(0xC0, REQUEST_GET_PROTOCOL, 0, 0, &mut data, 500)
+            .is_err()
+        {
+            continue;
+        }
+        if u16::from_le_bytes(data) < 1 {
+            continue;
+        }
+        let model = info.product.as_deref().unwrap_or("Android");
+        println!("{serial}\t{model}\t{}", info.id());
+        found += 1;
+    }
+
+    if found == 0 {
+        eprintln!(
+            "[usb] nenhum dispositivo USB respondeu ao AOA. Confira o cabo e a \
+             permissão do /dev/bus/usb."
+        );
+    }
+    Ok(())
+}
+
+/// Probe de capacidades pelo acessório, sem câmera/stream e sem adb.
+pub fn probe(args: &Args) -> Result<(), String> {
+    let original = find_android(args.device.as_deref())?;
+    println!(
+        "[aoa] probe de {} ({}) serial={}",
+        original.name,
+        original.id(),
+        original.serial.as_deref().unwrap_or("?")
+    );
+
+    let protocol = switch_to_accessory(&original, args.device.as_deref(), None, None, true)?;
+    println!("[aoa] protocolo {protocol}; aguardando o handshake do probe…");
+
+    let accessory = wait_for_accessory(&original.name)?;
+    let result = (|| -> Result<(), String> {
+        let device = UsbDevice::open_with_retry(&accessory, Duration::from_secs(3))?;
+        device
+            .claim_interface(0)
+            .map_err(|e| format!("não foi possível reclamar a interface 0: {e}"))?;
+        let (ep_in, _) = device.bulk_endpoints(0)?;
+        println!("[aoa] probe bulk in=0x{ep_in:02x}");
+
+        let mut reader = BufReader::new(BulkReader {
+            device: &device,
+            ep: ep_in,
+            deadline: Instant::now() + Duration::from_secs(20),
+        });
+        let handshake = handshake::read(&mut reader)
+            .map_err(|e| format!("falha no handshake do probe AOA: {e}"))?;
+        if handshake.field("probe") != Some("1") {
+            return Err(
+                "handshake recebido não é de probe (o APK está atualizado?)".to_string(),
+            );
+        }
+        crate::probe::print_capabilities(&handshake);
+        let _ = device.release_interface(0);
+        Ok(())
+    })();
+
+    // O app fecha o fd ~800 ms depois do handshake. Espera o Android sair
+    // do AOA; se não sair, reseta a porta (até 3 tentativas).
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !is_accessory(&accessory) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    reset_to_normal(&accessory);
+    result
+}
+
+fn is_accessory(info: &DeviceInfo) -> bool {
+    usb::devices()
+        .into_iter()
+        .any(|d| d.name == info.name && d.vid == GOOGLE_VID && ACCESSORY_PIDS.contains(&d.pid))
+}
+
+/// Insiste no reset até o aparelho voltar ao modo USB normal.
+fn reset_to_normal(info: &DeviceInfo) {
+    for attempt in 0..3 {
+        if !is_accessory(info) {
+            return;
+        }
+        reset_port(info);
+        // O reset reenumera o USB e pode levar alguns segundos; a entrada
+        // antiga do sysfs continua como 18d1 durante a transição.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if !is_accessory(info) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if attempt == 2 {
+            eprintln!("[aoa] a porta continuou em AOA após 3 resets");
+        }
+    }
+}
+
+/// `Read` sobre o bulk IN do acessório, com prazo total para o handshake.
+struct BulkReader<'a> {
+    device: &'a UsbDevice,
+    ep: u8,
+    deadline: Instant,
+}
+
+impl Read for BulkReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tempo esgotado aguardando o probe AOA",
+                ));
+            }
+            match self.device.bulk(self.ep, buf, BULK_TIMEOUT_MS) {
+                Ok(0) => continue,
+                Ok(size) => return Ok(size),
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
 
 /// Ponte AOA ativa, associada a uma sessão do daemon.
 pub struct Bridge {
@@ -66,6 +217,7 @@ impl Bridge {
             args.device.as_deref(),
             args.camera.as_deref(),
             args.mode.as_deref(),
+            false,
         )?;
         println!("[aoa] protocolo {protocol}; aguardando reenumeração como acessório…");
 
@@ -220,6 +372,7 @@ fn switch_to_accessory(
     serial: Option<&str>,
     camera: Option<&str>,
     mode: Option<&str>,
+    probe: bool,
 ) -> Result<u16, String> {
     let device = UsbDevice::open(info.clone())?;
 
@@ -235,9 +388,14 @@ fn switch_to_accessory(
     }
 
     // O serial da string 5 carrega a escolha de câmera/modo para o app:
-    // "serial|camera|mode". O filtro do Android só usa manufacturer/model.
+    // "serial|camera|mode" ou "serial|||probe". O filtro do Android só usa
+    // manufacturer/model.
     let base = serial.or(info.serial.as_deref()).unwrap_or("camify");
-    let serial_field = format!("{base}|{}|{}", camera.unwrap_or(""), mode.unwrap_or(""));
+    let serial_field = if probe {
+        format!("{base}|||probe")
+    } else {
+        format!("{base}|{}|{}", camera.unwrap_or(""), mode.unwrap_or(""))
+    };
     let strings = [
         "Camify",
         "Camify Webcam",

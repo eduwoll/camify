@@ -2,44 +2,47 @@ package com.camify.app
 
 import android.content.Context
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.util.Log
-import java.net.InetSocketAddress
-import java.net.Socket
+import java.io.FileOutputStream
 import kotlin.concurrent.thread
 
 /**
- * Envia câmeras/modos ao host sem iniciar a captura.
+ * Probe de capacidades pelo próprio acessório AOA.
  *
- * O `camifyd --probe` escuta em `127.0.0.1:<porta>` no PC e expõe essa porta
- * ao aparelho com `adb reverse`. A Activity recebe o extra `probePort`, abre
- * um socket de cliente e manda o handshake de probe (terminado por uma linha
- * vazia); o socket é fechado em seguida. Nada é iniciado no [StreamService].
+ * O host (`camifyd --probe`) abre o acessório com o serial marcado como
+ * `probe`; o app escreve o handshake de câmeras/modos no fd e fecha, sem
+ * abrir câmera, encoder ou `StreamService`.
  */
 object Probe {
-    const val EXTRA_PORT = "probePort"
+    /** Marcador no serial do acessório: "serial|||probe" (sem abrir câmera). */
+    const val MODE_PROBE = "probe"
 
-    /** O `adb reverse` já existe antes do `am start`; a folga cobre atrasos. */
-    private const val CONNECT_ATTEMPTS = 20
-    private const val CONNECT_DELAY_MS = 250L
-
-    fun sendAsync(
+    fun sendOverAccessory(
         context: Context,
-        port: Int,
+        pfd: ParcelFileDescriptor,
         cameras: List<CameraInfo>,
         defaultCamera: CameraInfo?
     ) {
-        if (port <= 0) return
         val appContext = context.applicationContext
-        thread(name = "camify-probe", isDaemon = true) {
+        thread(name = "camify-probe-aoa", isDaemon = true) {
             try {
                 val all = cameras.ifEmpty { Capabilities.enumerate(appContext) }
                 val default = defaultCamera
                     ?: all.firstOrNull { it.facing == Facing.FRONT }
                     ?: all.firstOrNull()
-                connectAndSend(port, build(all, default))
-                Log.d("Camify", "probe enviado: ${all.size} câmera(s), porta $port")
+                val bytes = build(all, default)
+                val out = FileOutputStream(pfd.fileDescriptor)
+                out.write(bytes)
+                out.flush()
+                // Mantém o fd aberto por um instante para o host ler o
+                // handshake; o finally fecha o ParcelFileDescriptor.
+                Thread.sleep(800)
+                Log.d("Camify", "probe AOA enviado: ${all.size} câmera(s)")
             } catch (t: Throwable) {
-                Log.e("Camify", "probe falhou: ${t.message ?: t.javaClass.simpleName}")
+                Log.e("Camify", "probe AOA falhou: ${t.message ?: t.javaClass.simpleName}")
+            } finally {
+                runCatching { pfd.close() }
             }
         }
     }
@@ -57,35 +60,4 @@ object Probe {
                 camera.id to camera.modes.map { mode -> mode.token }.distinct()
             }
         )
-
-    private fun connectAndSend(port: Int, bytes: ByteArray) {
-        var last: Throwable? = null
-        for (attempt in 1..CONNECT_ATTEMPTS) {
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress("127.0.0.1", port), 500)
-                    socket.getOutputStream().apply {
-                        write(bytes)
-                        flush()
-                    }
-                    // Espera o host fechar depois de ler o handshake. Se o
-                    // socket fechar junto com o write, o `adb reverse` pode
-                    // descartar o buffer antes de encaminhá-lo.
-                    socket.soTimeout = 5000
-                    runCatching { socket.getInputStream().read() }
-                }
-                return
-            } catch (t: Throwable) {
-                last = t
-                if (attempt < CONNECT_ATTEMPTS) {
-                    try {
-                        Thread.sleep(CONNECT_DELAY_MS)
-                    } catch (_: InterruptedException) {
-                        return
-                    }
-                }
-            }
-        }
-        throw last ?: IllegalStateException("sem conexão com o host")
-    }
 }
