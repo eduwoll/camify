@@ -703,7 +703,7 @@ impl CamifyApp {
         let pid = child.id();
         let sent = process::send_sigterm(pid);
         self.state = RunState::Stopping;
-        self.stop_deadline = Some(Instant::now() + Duration::from_secs(2));
+        self.stop_deadline = Some(Instant::now() + Duration::from_secs(5));
         if sent {
             self.push_log(
                 format!("[gui] SIGTERM enviado ao camifyd (pid {pid})"),
@@ -961,7 +961,7 @@ impl CamifyApp {
                 self.state = RunState::Stopped;
                 self.push_log(
                     format!(
-                        "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 2 s"
+                        "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 5 s"
                     ),
                     LogKind::Warn,
                 );
@@ -990,6 +990,9 @@ impl CamifyApp {
                     "o camifyd encerrou (código {code}); veja o log"
                 ));
             }
+            // Depois do fim do daemon, libera um AOA residual e relista o
+            // aparelho (o Stop pode deixar o USB em modo acessório).
+            self.refresh_devices();
         }
 
         let mut viewer_done = None;
@@ -1024,7 +1027,7 @@ impl CamifyApp {
         };
         let pid = child.id();
         let _ = process::send_sigterm(pid);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => return,

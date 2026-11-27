@@ -524,7 +524,9 @@ fn accept_loop(
 /// Libera a interface e reseta a porta (volta ao modo USB normal).
 fn teardown(device: &UsbDevice) {
     let _ = device.release_interface(0);
-    reset_port(&device.info);
+    // O app fecha o fd do acessório ao receber `stop`; espera/insiste no
+    // reset para o USB voltar ao modo normal antes de o daemon sair.
+    reset_to_normal(&device.info);
 }
 
 /// Bombeia bytes entre o socket local e os endpoints bulk do acessório.
