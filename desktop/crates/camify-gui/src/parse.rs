@@ -351,7 +351,7 @@ pub fn parse_camera_modes_line(line: &str) -> Option<(String, Vec<String>)> {
 
 /// Faz o parsing de `câmera : <id>[:rótulo]` (probe). Não confunde com a
 /// linha `câmeras : ...`.
-fn parse_default_camera_line(line: &str) -> Option<String> {
+pub fn parse_default_camera_line(line: &str) -> Option<String> {
     let text = line.trim();
     let rest = text.strip_prefix("câmera")?;
     if !rest.starts_with(char::is_whitespace) {
@@ -364,52 +364,6 @@ fn parse_default_camera_line(line: &str) -> Option<String> {
     } else {
         Some(id.to_string())
     }
-}
-
-/// Capacidades devolvidas pelo `camifyd --probe` (sem stream).
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct ProbeData {
-    pub cameras: Vec<Camera>,
-    /// Câmera padrão usada quando o seletor está em "Automático".
-    pub default_camera: Option<String>,
-    /// Modos da câmera padrão.
-    pub modes: Vec<String>,
-    /// Modos por id de câmera.
-    pub modes_by_camera: Vec<(String, Vec<String>)>,
-}
-
-/// Interpreta o bloco texto impresso por `camifyd --probe`.
-pub fn parse_probe_text(text: &str) -> ProbeData {
-    let mut data = ProbeData::default();
-
-    for line in text.lines() {
-        if let Some(cameras) = parse_cameras_line(line) {
-            data.cameras = cameras;
-            continue;
-        }
-        if let Some((id, modes)) = parse_camera_modes_line(line) {
-            if !data.modes_by_camera.iter().any(|(known, _)| known == &id) {
-                data.modes_by_camera.push((id, modes));
-            }
-            continue;
-        }
-        if let Some(modes) = parse_modes_line(line) {
-            data.modes = modes;
-            continue;
-        }
-        if let Some(id) = parse_default_camera_line(line) {
-            data.default_camera = Some(id);
-        }
-    }
-
-    if data.default_camera.is_none() {
-        data.default_camera = data
-            .modes_by_camera
-            .first()
-            .map(|(id, _)| id.clone());
-    }
-
-    data
 }
 
 /// Extrai o número de `/dev/videoN` (default 10).
@@ -561,50 +515,5 @@ mod tests {
         assert!(parse_camera_modes_line(" modos : 640x480@30:2000:raw").is_none());
         assert!(parse_camera_modes_line(" modos 0:  ").is_none());
         assert!(parse_camera_modes_line(" modos 0 : lixo").is_none());
-    }
-
-    #[test]
-    fn bloco_do_probe() {
-        let text = "\
- Camify — capacidades do aparelho (probe, sem stream)
- dispositivo : SM_G986B (Android 13, sdk 33)
- câmeras     : 0:Traseira (0),1:Frontal (1)
- câmera      : 1:Frontal (1) (front)
- modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
- modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))
- modos 1     : 1280x720@30:4000:h264#qcom-hw (1 válido(s))
-";
-        let data = parse_probe_text(text);
-        assert_eq!(data.cameras.len(), 2);
-        assert_eq!(data.cameras[0].label, "Traseira (0)");
-        assert_eq!(data.default_camera.as_deref(), Some("1"));
-        assert_eq!(
-            data.modes,
-            vec!["1280x720@30:h264", "640x480@30:raw"]
-        );
-        assert_eq!(
-            data.modes_by_camera,
-            vec![
-                (
-                    "0".to_string(),
-                    vec!["1920x1080@30:h264".to_string()]
-                ),
-                (
-                    "1".to_string(),
-                    vec!["1280x720@30:h264".to_string()]
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn probe_sem_camera_explicita_usa_a_primeira() {
-        let text = "\
- câmeras     : 0:Traseira (0)
- modos 0     : 640x480@30:2000:raw
-";
-        let data = parse_probe_text(text);
-        assert_eq!(data.default_camera.as_deref(), Some("0"));
-        assert!(data.modes.is_empty());
     }
 }

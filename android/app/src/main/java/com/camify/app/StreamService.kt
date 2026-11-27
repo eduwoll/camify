@@ -15,7 +15,12 @@ import android.hardware.usb.UsbManager
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.io.BufferedReader
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 /**
  * Foreground service tipo "camera": mantém a captura e o socket ativos.
@@ -26,7 +31,7 @@ class StreamService : Service() {
         const val ACTION_START = "com.camify.app.action.START"
         const val ACTION_STOP = "com.camify.app.action.STOP"
         /** Probe de capacidades: abre o acessório, envia e encerra o serviço. */
-        const val ACTION_PROBE = "com.camify.app.action.PROBE"
+        const val ACTION_CONTROL = "com.camify.app.action.CONTROL"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
@@ -43,10 +48,14 @@ class StreamService : Service() {
     private var stopping = false
     /** Câmeras enumeradas no início; o handshake anuncia todas à GUI. */
     private var cameras: List<CameraInfo> = emptyList()
-    /** fd do probe em andamento (fechado se um stream/probe novo chegar). */
-    private var probePfd: ParcelFileDescriptor? = null
-    /** Invalida o callback de um probe antigo. */
-    private var probeToken = 0
+    /** Link AOA persistente: fd original do acessório (não fechado no stop). */
+    private var accessoryPfd: ParcelFileDescriptor? = null
+    /** Dup usado só pela leitura de comandos enquanto o stream está parado. */
+    private var controlReaderPfd: ParcelFileDescriptor? = null
+    private var controlThread: Thread? = null
+    @Volatile private var controlReading = false
+    /** true quando o host mantém o acessório aberto e manda start/stop. */
+    @Volatile private var persistent = false
 
     /** Serializa start/stop/troca de modo numa única thread de controle. */
     private val transitionLock = Any()
@@ -69,7 +78,7 @@ class StreamService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> submit { stopEverything() }
-            ACTION_PROBE -> submit { probeAccessory(intent) }
+            ACTION_CONTROL -> submit { startControl(intent) }
             else -> submit { startStreaming(intent) }
         }
         return START_NOT_STICKY
@@ -84,7 +93,10 @@ class StreamService : Service() {
             // ficar tentando reconectar um stream que não existe mais.
             if (!stopping) sender?.sendTextNow(Protocol.CMD_STOPPED)
             releaseStream()
-            cancelProbe()
+            stopControlReader()
+            runCatching { accessoryPfd?.close() }
+            accessoryPfd = null
+            persistent = false
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             Status.running = false
             Status.modeId = ""
@@ -112,6 +124,12 @@ class StreamService : Service() {
     // ------------------------------------------------------------------
 
     private fun startStreaming(intent: Intent?) {
+        if (persistent) {
+            // Com o controle persistente, o stream é iniciado por comando
+            // `start` no próprio acessório, não por um novo attach.
+            Log.d("Camify", "AOA: attach de stream ignorado (controle ativo)")
+            return
+        }
         val accessory = accessoryFrom(intent) ?: return
         if (sender != null) {
             // Um novo anexo AOA substitui o stream atual. Precisa fechar o
@@ -121,7 +139,9 @@ class StreamService : Service() {
             Status.running = false
             Status.clearError()
         }
-        cancelProbe()
+        stopControlReader()
+        runCatching { accessoryPfd?.close() }
+        accessoryPfd = null
 
         val pfd = openAccessoryWithRetry(accessory) ?: run {
             fail("Não foi possível abrir o acessório USB.")
@@ -134,9 +154,17 @@ class StreamService : Service() {
         )
     }
 
-    /** Sondagem curta: abre o acessório, envia o handshake e encerra o serviço. */
-    private fun probeAccessory(intent: Intent?) {
-        if (!enterForeground("Sondando capacidades…")) return
+    /**
+     * Controle persistente: abre o acessório, envia o handshake de
+     * capacidades e mantém o fd aberto lendo comandos `start ...`/`stop` do
+     * host. O USB não volta ao MTP entre Iniciar e Parar.
+     */
+    private fun startControl(intent: Intent?) {
+        if (persistent && accessoryPfd != null) {
+            Log.d("Camify", "AOA: controle já ativo; attach ignorado")
+            return
+        }
+        if (!enterForeground("Camify pronto")) return
         val accessory = accessoryFrom(intent) ?: run {
             stopSelf()
             return
@@ -144,25 +172,151 @@ class StreamService : Service() {
         if (sender != null) {
             generation++
             releaseStream()
-            Status.running = false
         }
-        cancelProbe()
+        stopControlReader()
+        persistent = true
 
         val pfd = openAccessoryWithRetry(accessory) ?: run {
-            Log.e("Camify", "AOA: não foi possível abrir o acessório para o probe")
-            stopSelf()
+            Log.e("Camify", "AOA: não foi possível abrir o acessório para o controle")
+            failControl("Não foi possível abrir o acessório USB.")
             return
         }
-        probePfd = pfd
-        val token = ++probeToken
+        accessoryPfd = pfd
         refreshCameras()
+        writeProbeHandshake(pfd)
+        startControlReader()
+        updateIdleNotification()
+        Log.d("Camify", "AOA: controle ativo (${cameras.size} câmera(s))")
+    }
+
+    private fun writeProbeHandshake(pfd: ParcelFileDescriptor) {
         val default = cameras.firstOrNull { it.facing == Facing.FRONT } ?: cameras.firstOrNull()
-        Log.d("Camify", "AOA: probe no serviço (${cameras.size} câmera(s))")
-        Probe.sendOverAccessory(this, pfd, cameras, default) {
-            probePfd = null
-            submit {
-                if (token == probeToken && sender == null) stopSelf()
+        val bytes = Probe.handshake(cameras, default)
+        try {
+            val out = FileOutputStream(pfd.fileDescriptor)
+            out.write(bytes)
+            out.flush()
+        } catch (t: Throwable) {
+            Log.e("Camify", "AOA: falha ao enviar o probe: ${t.message}")
+        }
+    }
+
+    private fun startControlReader() {
+        stopControlReader()
+        if (!persistent) return
+        val original = accessoryPfd ?: return
+        val dup = try {
+            original.dup()
+        } catch (t: Throwable) {
+            Log.e("Camify", "AOA: dup do controle falhou: ${t.message}")
+            return
+        }
+        controlReaderPfd = dup
+        controlReading = true
+        controlThread = thread(name = "camify-control-reader", isDaemon = true) {
+            readControlLoop(dup)
+        }
+    }
+
+    private fun readControlLoop(dup: ParcelFileDescriptor) {
+        try {
+            val reader = BufferedReader(InputStreamReader(FileInputStream(dup.fileDescriptor)))
+            while (controlReading) {
+                val line = reader.readLine() ?: break
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("start")) {
+                    val camera = controlField(trimmed, "camera")
+                    val mode = controlField(trimmed, "mode")
+                    controlReading = false
+                    submit { startStreamFromControl(camera, mode) }
+                    return
+                }
             }
+        } catch (_: Throwable) {
+            // close/stop ou link caiu
+        }
+        if (controlReading && persistent) {
+            submit { failControl("controle USB encerrado") }
+        }
+    }
+
+    private fun controlField(line: String, key: String): String? =
+        line.split(' ', '\t')
+            .firstOrNull { it.startsWith("$key=") }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    private fun stopControlReader() {
+        controlReading = false
+        val reader = controlReaderPfd
+        controlReaderPfd = null
+        runCatching { reader?.close() }
+        val thread = controlThread
+        controlThread = null
+        if (thread != null && thread !== Thread.currentThread()) {
+            runCatching { thread.join(200) }
+        }
+    }
+
+    private fun startStreamFromControl(camera: String?, mode: String?) {
+        if (!persistent) return
+        stopControlReader()
+        val pfd = try {
+            accessoryPfd?.dup()
+        } catch (_: Throwable) {
+            null
+        }
+        if (pfd == null) {
+            failControl("Acessório USB indisponível")
+            return
+        }
+        val target = camera
+            ?: cameras.firstOrNull { it.facing == Facing.FRONT }?.id
+            ?: cameras.firstOrNull()?.id
+            ?: cameraId
+        startStreaming(target, mode, pfd)
+    }
+
+    /** Stream terminou (stop do host/erro) mas o acessório fica aberto. */
+    private fun stopStreamAndResumeControl() {
+        generation++
+        releaseStream()
+        Status.running = false
+        if (persistent && accessoryPfd != null) {
+            updateIdleNotification()
+            startControlReader()
+        } else {
+            stopEverything(notifyHost = false)
+        }
+    }
+
+    private fun handleStreamError(streamGeneration: Int, message: String) {
+        if (streamGeneration != generation) return
+        if (persistent) {
+            Status.lastError = message
+            stopStreamAndResumeControl()
+        } else {
+            fail(message)
+        }
+    }
+
+    private fun failControl(message: String) {
+        Status.lastError = message
+        persistent = false
+        stopControlReader()
+        runCatching { accessoryPfd?.close() }
+        accessoryPfd = null
+        stopEverything(notifyHost = false)
+    }
+
+    private fun updateIdleNotification() {
+        try {
+            val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            manager.notify(NOTIFICATION_ID, buildNotification("Pronto — aguardando o PC"))
+        } catch (_: Exception) {
+            // Notificação é acessória.
         }
     }
 
@@ -170,13 +324,6 @@ class StreamService : Service() {
         if (intent == null) return null
         @Suppress("DEPRECATION")
         return intent.getParcelableExtra<UsbAccessory>(EXTRA_ACCESSORY)
-    }
-
-    private fun cancelProbe() {
-        probeToken++
-        val pfd = probePfd
-        probePfd = null
-        runCatching { pfd?.close() }
     }
 
     /** O fd do acessório é exclusivo; tenta até o fd antigo fechar. */
@@ -248,14 +395,15 @@ class StreamService : Service() {
             cameras = cameras.map { it.id to it.label },
             onKeyframeRequest = { source?.requestKeyframe() },
             onStopRequest = {
-                // A GUI desktop pediu para parar: não devolve `stopped`.
-                submit { stopEverything(notifyHost = false) }
+                // O host pediu para parar; no modo persistente o acessório
+                // continua aberto e o serviço volta a ler comandos.
+                submit {
+                    if (persistent) stopStreamAndResumeControl()
+                    else stopEverything(notifyHost = false)
+                }
             },
             onError = { message ->
-                // Serializa a falha com stop/troca; erros antigos são ignorados.
-                submit {
-                    if (streamGeneration == generation) fail(message)
-                }
+                submit { handleStreamError(streamGeneration, message) }
             },
             accessory = accessory
         )
@@ -288,9 +436,7 @@ class StreamService : Service() {
             mode = mode,
             sender = frameSender,
             onError = { message ->
-                submit {
-                    if (streamGeneration == generation) fail(message)
-                }
+                submit { handleStreamError(streamGeneration, message) }
             }
         )
     } else {
@@ -300,9 +446,7 @@ class StreamService : Service() {
             mode = mode,
             sender = frameSender,
             onError = { message ->
-                submit {
-                    if (streamGeneration == generation) fail(message)
-                }
+                submit { handleStreamError(streamGeneration, message) }
             }
         )
     }
@@ -393,6 +537,10 @@ class StreamService : Service() {
         if (notifyHost) sender?.sendTextNow(Protocol.CMD_STOPPED)
 
         releaseStream()
+        persistent = false
+        stopControlReader()
+        runCatching { accessoryPfd?.close() }
+        accessoryPfd = null
 
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)

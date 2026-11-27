@@ -77,7 +77,9 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
 - [x] Seletor de câmera na GUI; trocar reinicia o streaming na câmera escolhida
-- [x] GUI consulta câmeras/modos ao selecionar o aparelho (`camifyd --probe`, sem iniciar o stream)
+- [x] GUI consulta câmeras/modos ao conectar (`camifyd --control`, sem iniciar o stream)
+- [x] Controle AOA persistente: Iniciar/Parar usam `--attach` sem reenumerar o USB nem abrir o popup de MTP
+- [x] Desconectar/fechar a GUI encerra o controle, reseta o USB e relista o aparelho
 - [x] Reset automático/manual do v4l2 via pkexec na GUI
 - [x] Troca de aparelho ADB limpa os modos e reinicia o daemon na GUI
 - [ ] Tray/autostart

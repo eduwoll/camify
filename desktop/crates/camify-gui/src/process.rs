@@ -18,17 +18,14 @@ use crate::parse::{parse_usb_devices, Device};
 
 /// Eventos entregues à UI pelo canal.
 pub enum Event {
-    /// Uma linha do stdout/stderr do daemon.
+    /// Uma linha do stdout/stderr do daemon (sessão).
     DaemonLine { text: String, stderr: bool },
+    /// Uma linha do processo de controle AOA persistente.
+    ControlLine { text: String, stderr: bool },
     /// Uma linha do stdout/stderr do viewer.
     ViewerLine { text: String, stderr: bool },
     /// Resultado da descoberta USB (`camifyd --list-usb`).
     Devices(Result<Vec<Device>, String>),
-    /// Capacidades consultadas sem iniciar o stream (`camifyd --probe`).
-    ProbeFinished {
-        serial: Option<String>,
-        result: Result<String, String>,
-    },
     /// Saída do processo de reset (pkexec/mensagens de parada).
     ResetLine { text: String, stderr: bool },
     /// Fim do reset do v4l2.
@@ -46,6 +43,8 @@ pub struct DaemonConfig {
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
+    /// Sessão conectada a um `camifyd --control` já ativo.
+    pub attach: bool,
 }
 
 impl DaemonConfig {
@@ -58,6 +57,9 @@ impl DaemonConfig {
         }
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
+        if self.attach {
+            parts.push("--attach".into());
+        }
         if let Some(camera) = self.camera.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--camera".into());
             parts.push(camera.into());
@@ -195,62 +197,6 @@ pub fn refresh_devices(
     });
 }
 
-/// Consulta câmeras/modos do aparelho via `camifyd --probe`, sem stream.
-///
-/// Roda numa thread (o processo pode levar alguns segundos até o app
-/// responder) e entrega o texto impresso pelo daemon para a UI interpretar.
-pub fn probe_capabilities(
-    binary: &str,
-    serial: Option<String>,
-    cwd: &Path,
-    tx: Sender<Event>,
-    ctx: egui::Context,
-) {
-    let binary = binary.trim().to_string();
-    let cwd = cwd.to_path_buf();
-    thread::spawn(move || {
-        let result = run_probe(&binary, serial.as_deref(), &cwd);
-        let _ = tx.send(Event::ProbeFinished { serial, result });
-        ctx.request_repaint();
-    });
-}
-
-fn run_probe(binary: &str, serial: Option<&str>, cwd: &Path) -> Result<String, String> {
-    if binary.is_empty() {
-        return Err("caminho do daemon vazio".to_string());
-    }
-
-    let mut command = Command::new(binary);
-    if let Some(serial) = serial.filter(|value| !value.is_empty()) {
-        command.arg("--device").arg(serial);
-    }
-    command
-        .arg("--probe")
-        .current_dir(cwd)
-        .stdin(Stdio::null());
-
-    let output = command
-        .output()
-        .map_err(|err| format!("não foi possível executar o probe ({binary}): {err}"))?;
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = if stderr.trim().is_empty() {
-        stdout.trim()
-    } else {
-        stderr.trim()
-    };
-    Err(if detail.is_empty() {
-        format!("o probe saiu com {}", output.status)
-    } else {
-        detail.to_string()
-    })
-}
-
 /// Inicia o daemon com stdout/stderr conectados ao canal de eventos.
 pub fn spawn_daemon(
     config: &DaemonConfig,
@@ -270,6 +216,9 @@ pub fn spawn_daemon(
         command.arg("--device").arg(serial);
     }
     command.arg("--v4l2").arg(&config.v4l2);
+    if config.attach {
+        command.arg("--attach");
+    }
     if let Some(camera) = config.camera.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--camera").arg(camera);
     }
@@ -293,6 +242,72 @@ pub fn spawn_daemon(
     }
 
     Ok(child)
+}
+
+/// Sobe o processo de controle AOA persistente (`camifyd --control`).
+pub fn spawn_control(
+    binary: &str,
+    serial: Option<&str>,
+    cwd: &Path,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> std::io::Result<Child> {
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho do daemon vazio",
+        ));
+    }
+
+    let mut command = Command::new(binary);
+    if let Some(serial) = serial.filter(|value| !value.is_empty()) {
+        command.arg("--device").arg(serial);
+    }
+    command
+        .arg("--control")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        pump_control(stdout, false, tx.clone(), ctx.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pump_control(stderr, true, tx, ctx);
+    }
+    Ok(child)
+}
+
+fn pump_control<R: Read + Send + 'static>(
+    stream: R,
+    stderr: bool,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            match line {
+                Ok(text) => {
+                    if tx.send(Event::ControlLine { text, stderr }).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    let _ = tx.send(Event::ControlLine {
+                        text: format!("[gui] erro lendo o controle: {err}"),
+                        stderr: true,
+                    });
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Executa o viewer configurado, com cwd na pasta `desktop`.
@@ -596,6 +611,7 @@ mod tests {
             v4l2: "/dev/video10".to_string(),
             camera: None,
             mode: Some("1920x1080@30:h264".to_string()),
+            attach: true,
         };
         let line = config.command_line();
         assert!(line.contains("--mode 1920x1080@30:h264"));

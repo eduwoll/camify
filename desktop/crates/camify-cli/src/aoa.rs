@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::args::Args;
 use crate::handshake;
+use crate::signals;
 use crate::usb::{self, DeviceInfo, UsbDevice};
 
 const GOOGLE_VID: u16 = 0x18D1;
@@ -101,6 +102,148 @@ pub fn reset_usb(serial: Option<&str>) -> Result<(), String> {
         println!("[aoa] nenhum aparelho em AOA para resetar");
     }
     Ok(())
+}
+
+/// Controle AOA persistente: faz o probe e mantém o acessório aberto,
+/// aceitando sessões (o `camifyd --attach` conecta na porta local).
+pub fn control(args: &Args) -> Result<(), String> {
+    let original = find_android(args.device.as_deref())?;
+    println!(
+        "[aoa] controle de {} ({}) serial={}",
+        original.name,
+        original.id(),
+        original.serial.as_deref().unwrap_or("?")
+    );
+
+    let protocol = switch_to_accessory(&original, args.device.as_deref(), None, None, true)?;
+    println!("[aoa] protocolo {protocol}; aguardando o probe do app…");
+
+    let accessory = wait_for_accessory(&original.name)?;
+    let device = UsbDevice::open_with_retry(&accessory, Duration::from_secs(3))?;
+    device
+        .claim_interface(0)
+        .map_err(|e| format!("não foi possível reclamar a interface 0: {e}"))?;
+    let (ep_in, ep_out) = device.bulk_endpoints(0)?;
+    println!("[aoa] controle bulk in=0x{ep_in:02x} out=0x{ep_out:02x}");
+
+    {
+        let mut reader = BufReader::new(BulkReader {
+            device: &device,
+            ep: ep_in,
+            deadline: Instant::now() + Duration::from_secs(20),
+        });
+        let handshake = handshake::read(&mut reader)
+            .map_err(|e| format!("falha no handshake do controle AOA: {e}"))?;
+        if handshake.field("probe") != Some("1") {
+            return Err("handshake recebido não é de probe/controle".to_string());
+        }
+        crate::probe::print_capabilities(&handshake);
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", args.port))
+        .map_err(|e| format!("não foi possível escutar em 127.0.0.1:{}: {e}", args.port))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("não foi possível configurar o listener do controle: {e}"))?;
+    println!(
+        "[aoa] controle pronto; sessões em 127.0.0.1:{}",
+        args.port
+    );
+
+    let device = Arc::new(device);
+    let result = control_loop(&listener, &device, ep_in, ep_out);
+    let _ = device.release_interface(0);
+    // O reset só acontece quando o controle termina; durante Sondar/Iniciar/
+    // Parar o acessório fica aberto e o USB não volta ao MTP.
+    reset_to_normal(&accessory);
+    result
+}
+
+fn control_loop(
+    listener: &TcpListener,
+    device: &Arc<UsbDevice>,
+    ep_in: u8,
+    ep_out: u8,
+) -> Result<(), String> {
+    loop {
+        if signals::requested() {
+            return Ok(());
+        }
+        match listener.accept() {
+            Ok((socket, _)) => {
+                println!("[aoa] sessão conectada na ponte do controle");
+                let _ = socket.set_nodelay(true);
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
+                pump_session(socket, device, ep_in, ep_out);
+                // Não reseta: o app volta ao modo de controle e o próximo
+                // Start manda outro `start` pelo mesmo acessório.
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(POLL);
+            }
+            Err(err) => return Err(format!("falha no listener do controle: {err}")),
+        }
+    }
+}
+
+fn pump_session(mut socket: TcpStream, device: &Arc<UsbDevice>, ep_in: u8, ep_out: u8) {
+    let Ok(mut socket_out) = socket.try_clone() else {
+        return;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let device_out = Arc::clone(device);
+    let stop_out = stop.clone();
+    let out_thread = thread::Builder::new()
+        .name("aoa-control-out".to_string())
+        .spawn(move || {
+            let mut buffer = vec![0u8; OUT_BUFFER];
+            while !stop_out.load(Ordering::SeqCst) {
+                match socket_out.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        if let Err(err) =
+                            device_out.bulk(ep_out, &mut buffer[..size], OUT_TIMEOUT_MS)
+                        {
+                            eprintln!("[aoa] controle out falhou: {err}");
+                            break;
+                        }
+                    }
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock
+                            || err.kind() == io::ErrorKind::TimedOut =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            stop_out.store(true, Ordering::SeqCst);
+        })
+        .ok();
+
+    let mut buffer = vec![0u8; IN_BUFFER];
+    while !stop.load(Ordering::SeqCst) {
+        match device.bulk(ep_in, &mut buffer, BULK_TIMEOUT_MS) {
+            Ok(0) => continue,
+            Ok(size) => {
+                if socket.write_all(&buffer[..size]).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => continue,
+            Err(err) => {
+                eprintln!("[aoa] controle in falhou: {err}");
+                break;
+            }
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let _ = socket.shutdown(Shutdown::Both);
+    if let Some(thread) = out_thread {
+        let _ = thread.join();
+    }
+    println!("[aoa] sessão encerrada; controle continua");
 }
 
 /// Probe de capacidades pelo acessório, sem câmera/stream e sem adb.

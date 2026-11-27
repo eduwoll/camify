@@ -25,6 +25,8 @@ OPÇÕES:
     --list-usb         Lista aparelhos USB que suportam AOA
     --reset-usb        Reseta um aparelho preso em AOA (volta ao USB normal)
     --probe            Consulta câmeras e modos sem iniciar o stream
+    --control          Mantém o AOA aberto e serve sessões locais (GUI)
+    --attach           Sessão num --control ativo (envia start e transmite)
     --dry-run          Processa e descarta os frames (não abre o v4l2)
     --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
     --mode <ID>        Inicia no modo específico (ex.:
@@ -52,6 +54,8 @@ pub struct Args {
     pub probe: bool,
     pub list_usb: bool,
     pub reset_usb: bool,
+    pub control: bool,
+    pub attach: bool,
     pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
@@ -73,6 +77,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         probe: false,
         list_usb: false,
         reset_usb: false,
+        control: false,
+        attach: false,
         camera: None,
         mode: None,
         device: None,
@@ -87,6 +93,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "--probe" => args.probe = true,
             "--list-usb" => args.list_usb = true,
             "--reset-usb" => args.reset_usb = true,
+            "--control" => args.control = true,
+            "--attach" => args.attach = true,
             "--camera" => {
                 i += 1;
                 let value = raw
@@ -202,6 +210,8 @@ mod tests {
         assert!(!args.probe);
         assert!(!args.list_usb);
         assert!(!args.reset_usb);
+        assert!(!args.control);
+        assert!(!args.attach);
         assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
@@ -227,6 +237,8 @@ mod tests {
             "--probe",
             "--list-usb",
             "--reset-usb",
+            "--control",
+            "--attach",
         ]);
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
@@ -236,6 +248,8 @@ mod tests {
         assert!(args.probe);
         assert!(args.list_usb);
         assert!(args.reset_usb);
+        assert!(args.control);
+        assert!(args.attach);
     }
 
     #[test]

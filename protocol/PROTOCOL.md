@@ -42,13 +42,31 @@ modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:he
 - HEVC/MPEG-4 usam o mesmo framing de vídeo do H.264 (Annex B ou AVCC/ES);
   o host normaliza e prefixa o CSD em cada keyframe.
 
-## Probe de capacidades (sem stream)
+## Controle persistente (probe + sessões)
 
-Para a GUI popular câmeras e modos antes de iniciar a transmissão, o daemon
-roda `camifyd --probe`. O host troca o USB para AOA com o serial
-`SERIAL|||probe`; o app lê o marcador no serial, envia um handshake com
-`probe=1` pelo próprio fd do acessório e fecha. Nenhuma câmera/encoder ou
-`StreamService` é aberto.
+A GUI mantém um `camifyd --control` aberto. O host troca o USB para AOA com o
+serial `SERIAL|||probe`; o app lê o marcador, envia o handshake de
+capacidades com `probe=1` e **não fecha o fd**: ele fica lendo comandos em
+texto puro (uma linha UTF-8 por comando) no mesmo acessório.
+
+```
+start camera=1 mode=1920x1080@30:h264
+stop
+```
+
+- `start …`: sai do modo ocioso e inicia Camera2/MediaCodec na câmera/modo
+  pedidos (campo vazio = padrão do app), reutilizando o fd do acessório.
+- `stop`: encerra o stream e volta a ler comandos; o acessório e o USB
+  continuam em AOA (o app não volta ao MTP).
+- Cada sessão começa com um handshake normal (`CAMIFY 1 …`) enviado pelo app
+  pelo mesmo fd; a partir daí vale o framing binário deste documento.
+- `camifyd --attach` conecta em `127.0.0.1:5000`, envia o `start` e lê o
+  handshake/frames pela ponte local do controle. Ele nunca reseta o USB.
+- O controle reseta a porta e volta ao MTP só quando ele próprio termina
+  (Desconectar ou fim da GUI).
+
+Handshake de capacidades enviado no início do controle (mesmo formato do
+probe avulso):
 
 ```
 CAMIFY 1
@@ -64,15 +82,15 @@ modes.0=1920x1080@30:8000000:h264#qcom-hw,640x480@30:110592000:raw
 modes.1=1280x720@30:4000000:h264#qcom-hw,640x480@30:110592000:raw
 ```
 
-- `probe=1` identifica o handshake; o app fecha o fd logo após a linha
-  vazia e nenhum frame é transmitido.
+- `probe=1` identifica o handshake de capacidades; nenhum frame é transmitido
+  antes do primeiro `start`.
 - `camera`/`modes` descrevem a câmera padrão (a mesma que o app escolheria
   sem `camera` explícito); `facing` é `front`, `back` ou `external`.
 - `modes.<id>` traz a lista completa da câmera `<id>`, com o sufixo
   `#encoder` do app (o host normaliza antes de exibir).
 - O probe não exige a permissão de câmera; só enumera Camera2 + MediaCodec.
-- O host lê o handshake, reseta a porta (volta ao modo USB normal) e imprime
-  as capacidades em linhas ` chave : valor` que a GUI interpreta.
+- O `--probe` avulso usa o mesmo handshake e o mesmo serial `...|||probe`,
+  mas fecha o fd e reseta a porta ao terminar; serve para diagnóstico.
 
 ## Frame binário
 
@@ -118,6 +136,7 @@ Frames `TEXT` transportam linhas UTF-8 nos dois sentidos:
 | host→device | `pause=N` | descarta vídeo por N ms para drenar o link |
 | host→device | `link=BYTES` | informa a banda estimada do link |
 | host→device | `stop` | encerra a transmissão no app (GUI parou) |
+| host→device | `start camera=… mode=…` | comando cru do controle (fora do framing `TEXT`) |
 | device→host | `stopped` | o app encerrou a transmissão; o daemon deve parar |
 
 O `stop` é enviado quando o daemon encerra de forma deliberada (botão Parar,

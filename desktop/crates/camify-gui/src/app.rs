@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use crate::parse::{
-    parse_cameras_line, parse_modes_line, parse_probe_text, parse_stats, update_handshake,
-    video_nr_from_path, Camera, Device, Handshake, Stats,
+    parse_camera_modes_line, parse_cameras_line, parse_default_camera_line, parse_modes_line,
+    parse_stats, update_handshake, video_nr_from_path, Camera, Device, Handshake, Stats,
 };
 use crate::process::{self, DaemonConfig, Event};
 
@@ -33,6 +33,7 @@ const RED: Color32 = Color32::from_rgb(245, 120, 120);
 enum RunState {
     Stopped,
     Starting,
+    Ready,
     Connected,
     Reconnecting,
     Stopping,
@@ -43,7 +44,8 @@ impl RunState {
     fn label(self) -> &'static str {
         match self {
             Self::Stopped => "Parado",
-            Self::Starting => "Iniciando",
+            Self::Starting => "Conectando",
+            Self::Ready => "Pronto",
             Self::Connected => "Conectado",
             Self::Reconnecting => "Reconectando",
             Self::Stopping => "Parando",
@@ -55,6 +57,7 @@ impl RunState {
         match self {
             Self::Stopped => MUTED,
             Self::Starting | Self::Stopping => YELLOW,
+            Self::Ready => GREEN,
             Self::Connected => GREEN,
             Self::Reconnecting => ORANGE,
             Self::Resetting => ORANGE,
@@ -106,9 +109,10 @@ pub struct CamifyApp {
     devices_error: Option<String>,
     refreshing_devices: bool,
 
-    // Capacidades consultadas sem iniciar o stream.
-    probing: bool,
-    probed_serial: Option<String>,
+    // Controle AOA persistente (probe + link aberto).
+    control: Option<Child>,
+    control_ready: bool,
+    control_serial: Option<String>,
     probe_default_camera: Option<String>,
     probe_modes: Vec<(String, Vec<String>)>,
 
@@ -171,8 +175,9 @@ impl CamifyApp {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            probing: false,
-            probed_serial: None,
+            control: None,
+            control_ready: false,
+            control_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
             v4l2: "/dev/video10".to_string(),
@@ -242,6 +247,7 @@ impl CamifyApp {
             v4l2: self.v4l2.trim().to_string(),
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
+            attach: true,
         }
     }
 
@@ -287,7 +293,14 @@ impl CamifyApp {
             return;
         }
 
-        self.probed_serial = None;
+        if self.control.is_some() || self.child.is_some() {
+            self.push_log(
+                "[gui] dispositivo mudou com controle/stream ativo; clique em Desconectar.",
+                LogKind::Warn,
+            );
+            return;
+        }
+
         self.probe_default_camera = None;
         self.probe_modes.clear();
 
@@ -343,6 +356,7 @@ impl CamifyApp {
             }
         }
 
+        self.ensure_control();
     }
 
     /// Modos da câmera selecionada segundo o último probe. Com o seletor em
@@ -362,117 +376,174 @@ impl CamifyApp {
         .unwrap_or_default()
     }
 
-    /// Consulta câmeras/modos do aparelho via `camifyd --probe`, sem stream.
-    ///
-    /// Com o daemon rodando, o handshake da sessão já traz as capacidades,
-    /// então não vale a pena abrir a Activity de novo.
-    fn request_probe(&mut self, serial: Option<String>, force: bool) {
-        if self.resetting || self.child.is_some() || self.daemon_path.trim().is_empty() {
+    /// Sobe o controle AOA persistente do aparelho efetivo.
+    fn ensure_control(&mut self) {
+        if self.control.is_some() || self.child.is_some() || self.resetting {
             return;
         }
+        if self.daemon_path.trim().is_empty() {
+            return;
+        }
+        let serial = self
+            .effective_serial()
+            .or_else(|| self.selected_serial.clone());
         let Some(serial) = serial else {
+            self.push_log(
+                "[gui] nenhum aparelho USB para conectar (use Atualizar).",
+                LogKind::Warn,
+            );
             return;
         };
-        if self.probing {
-            return;
-        }
-        if !force && self.probed_serial.as_deref() == Some(serial.as_str()) {
-            return;
-        }
 
-        self.probing = true;
+        self.cameras.clear();
+        self.modes.clear();
+        self.probe_modes.clear();
+        self.probe_default_camera = None;
+        self.control_ready = false;
+        self.control_serial = Some(serial.clone());
+        self.state = RunState::Starting;
+        self.last_error = None;
         self.push_log(
-            format!("[gui] consultando capacidades de {serial} (sem iniciar o stream)…"),
+            format!("[gui] conectando ao {serial} (controle AOA persistente)…"),
             LogKind::Info,
         );
-        process::probe_capabilities(
-            &self.daemon_path,
-            Some(serial),
+
+        match process::spawn_control(
+            self.daemon_path.trim(),
+            Some(&serial),
             &self.desktop_dir,
             self.tx.clone(),
             self.ctx.clone(),
-        );
-    }
-
-    /// Aplica o texto do `camifyd --probe` ou registra o motivo da falha.
-    fn apply_probe_result(&mut self, serial: Option<String>, result: Result<String, String>) {
-        self.probing = false;
-
-        if self.child.is_some() {
-            // O Start pode ter acontecido com o probe em andamento; o
-            // handshake da sessão é a fonte de verdade nesse caso.
-            self.push_log(
-                "[gui] probe concluído após o início do stream; capacidades da sessão mantidas.",
-                LogKind::Info,
-            );
-            return;
-        }
-
-        let current = self.effective_serial();
-        // Durante a troca para AOA a lista USB fica vazia; o resultado do
-        // probe ainda vale se o serial continua sendo o selecionado/conhecido.
-        let same_selection = self.selected_serial.as_deref() == serial.as_deref()
-            || self.known_serial.as_deref() == serial.as_deref();
-        if current.as_deref() != serial.as_deref() && !(current.is_none() && same_selection) {
-            self.push_log(
-                format!(
-                    "[gui] capacidades de {} ignoradas (aparelho atual: {}).",
-                    serial.as_deref().unwrap_or("?"),
-                    current.as_deref().unwrap_or("nenhum")
-                ),
-                LogKind::Warn,
-            );
-            self.request_probe(current, false);
-            return;
-        }
-
-        match result {
-            Ok(text) => {
-                let data = parse_probe_text(&text);
-                let mode_count = data
-                    .modes_by_camera
-                    .iter()
-                    .map(|(_, modes)| modes.len())
-                    .sum::<usize>();
-                if data.cameras.is_empty() && data.modes.is_empty() {
-                    self.push_log(
-                        "[gui] o probe não retornou câmeras/modos; rode o app uma vez \
-                         para verificar as permissões.",
-                        LogKind::Warn,
-                    );
-                } else {
-                    self.push_log(
-                        format!(
-                            "[gui] capacidades: {} câmera(s), {} modo(s); câmera padrão {}.",
-                            data.cameras.len(),
-                            mode_count,
-                            data.default_camera.as_deref().unwrap_or("?")
-                        ),
-                        LogKind::Info,
-                    );
-                }
-
-                self.probed_serial = serial;
-                self.cameras = data.cameras;
-                self.probe_default_camera = data.default_camera;
-                self.probe_modes = data.modes_by_camera;
-                let selected = self.modes_for_selection();
-                self.modes = if selected.is_empty() && self.camera.trim().is_empty() {
-                    // Cobre um probe antigo sem `modes.<id>` para a padrão.
-                    data.modes
-                } else {
-                    selected
-                };
+        ) {
+            Ok(child) => {
+                let pid = child.id();
+                self.control = Some(child);
+                self.push_log(
+                    format!("[gui] controle iniciado (pid {pid}); aguardando o probe…"),
+                    LogKind::Info,
+                );
             }
             Err(err) => {
-                self.probed_serial = None;
-                self.push_log(format!("[gui] probe falhou: {err}"), LogKind::Error);
+                self.state = RunState::Stopped;
+                self.control_serial = None;
+                self.last_error = Some(format!("falha ao iniciar o controle: {err}"));
+                self.push_log(format!("[gui] falha ao iniciar o controle: {err}"), LogKind::Error);
             }
+        }
+    }
+
+    /// Encerra a sessão (se houver) e o controle; o controle reseta o USB.
+    fn disconnect_control(&mut self) {
+        if self.resetting {
+            return;
+        }
+        if let Some(mut session) = self.child.take() {
+            let pid = session.id();
+            let _ = process::send_sigterm(pid);
+            self.push_log(
+                format!("[gui] Desconectar: parando sessão (pid {pid})"),
+                LogKind::Info,
+            );
+            shutdown_child(&mut session, 6);
+        }
+        self.child = None;
+        self.stop_deadline = None;
+        self.pending_start = None;
+
+        if let Some(mut control) = self.control.take() {
+            let pid = control.id();
+            let _ = process::send_sigterm(pid);
+            self.push_log(
+                format!("[gui] Desconectar: encerrando controle (pid {pid})"),
+                LogKind::Info,
+            );
+            shutdown_child(&mut control, 10);
+        }
+        self.control_ready = false;
+        self.control_serial = None;
+        self.state = RunState::Stopped;
+        self.cameras.clear();
+        self.modes.clear();
+        self.probe_modes.clear();
+        self.probe_default_camera = None;
+        self.handshake.clear();
+        self.stats = Stats::default();
+        self.stats_at = None;
+        self.refresh_devices();
+    }
+
+    /// Linha do `camifyd --control`: capacidades e estado do link AOA.
+    fn on_control_line(&mut self, text: &str, stderr: bool) {
+        if let Some(cameras) = parse_cameras_line(text) {
+            if self.cameras != cameras {
+                let names = cameras
+                    .iter()
+                    .map(|camera| format!("{} (id {})", camera.label, camera.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.push_log(
+                    format!("[gui] controle: câmeras do aparelho: {names}"),
+                    LogKind::Info,
+                );
+            }
+            self.cameras = cameras;
+        }
+        if let Some((id, modes)) = parse_camera_modes_line(text) {
+            if let Some(entry) = self.probe_modes.iter_mut().find(|(camera, _)| camera == &id) {
+                entry.1 = modes;
+            } else {
+                self.probe_modes.push((id, modes));
+            }
+        }
+        if let Some(modes) = parse_modes_line(text) {
+            self.modes = modes;
+        }
+        if let Some(id) = parse_default_camera_line(text) {
+            self.probe_default_camera = Some(id);
+        }
+
+        let trimmed = text.trim();
+        if trimmed.contains("controle pronto") {
+            self.control_ready = true;
+            if self.state == RunState::Starting {
+                self.state = RunState::Ready;
+            }
+            let selected = self.modes_for_selection();
+            if !selected.is_empty() {
+                self.modes = selected;
+            }
+            let mode_count = self
+                .probe_modes
+                .iter()
+                .map(|(_, modes)| modes.len())
+                .sum::<usize>();
+            self.push_log(
+                format!(
+                    "[gui] controle AOA pronto: {} câmera(s), {} modo(s); câmera padrão {}.",
+                    self.cameras.len(),
+                    mode_count,
+                    self.probe_default_camera.as_deref().unwrap_or("?")
+                ),
+                LogKind::Info,
+            );
+        } else if trimmed.starts_with('[')
+            || stderr
+            || trimmed.contains("falha")
+            || trimmed.contains("erro")
+        {
+            self.push_log(text, classify_line(text, stderr));
         }
     }
 
     fn start_daemon(&mut self) {
         if self.child.is_some() || self.resetting {
+            return;
+        }
+        if !self.control_ready {
+            self.push_log(
+                "[gui] controle AOA ainda não está pronto; aguarde ou clique em Conectar.",
+                LogKind::Warn,
+            );
             return;
         }
         // Um novo Start do usuário rearma o reset automático do v4l2.
@@ -496,9 +567,16 @@ impl CamifyApp {
             return;
         }
 
+        if config.attach && !self.control_ready {
+            self.push_log(
+                "[gui] sessão sem controle AOA pronto; aguarde o controle.",
+                LogKind::Warn,
+            );
+            return;
+        }
         if config.serial.is_none() {
             self.push_log(
-                "[gui] nenhum dispositivo selecionado; o camifyd vai usar o primeiro aparelho USB",
+                "[gui] nenhum dispositivo selecionado; o controle vai usar o primeiro aparelho USB",
                 LogKind::Warn,
             );
         }
@@ -814,8 +892,8 @@ impl CamifyApp {
                         }
                     }
                 }
-                Event::ProbeFinished { serial, result } => {
-                    self.apply_probe_result(serial, result);
+                Event::ControlLine { text, stderr } => {
+                    self.on_control_line(&text, stderr);
                 }
                 Event::ResetLine { text, stderr } => {
                     let kind = classify_line(&text, stderr);
@@ -833,11 +911,19 @@ impl CamifyApp {
                             self.state = RunState::Stopped;
                             self.start_with_config(config);
                         } else {
-                            self.state = RunState::Stopped;
+                            self.state = if self.control.is_some() {
+                                RunState::Ready
+                            } else {
+                                RunState::Stopped
+                            };
                         }
                     } else {
                         self.pending_restart = None;
-                        self.state = RunState::Stopped;
+                        self.state = if self.control.is_some() {
+                            RunState::Ready
+                        } else {
+                            RunState::Stopped
+                        };
                         let detail = match exit_code {
                             Some(126) => {
                                 "autorização negada/cancelada (126)".to_string()
@@ -892,18 +978,24 @@ impl CamifyApp {
 
         update_handshake(text, &mut self.handshake);
 
+        // Só a sessão viva muda o estado; linhas atrasadas de uma sessão
+        // já encerrada não podem reverter a GUI para "reconectando".
+        let live = self.child.is_some();
         if trimmed.starts_with("[reconexão]")
+            && live
             && self.state != RunState::Stopping
             && !self.resetting
         {
             self.state = RunState::Reconnecting;
         } else if trimmed.contains("sessão iniciada")
+            && live
             && self.state != RunState::Stopping
             && !self.resetting
         {
             self.state = RunState::Connected;
         } else if trimmed.starts_with("[sessão]")
             && trimmed.contains("encerrada")
+            && live
             && self.state != RunState::Stopping
             && !self.resetting
         {
@@ -941,7 +1033,11 @@ impl CamifyApp {
                 let _ = child.kill();
                 let _ = child.wait();
                 self.stop_deadline = None;
-                self.state = RunState::Stopped;
+                self.state = if self.control.is_some() {
+                    RunState::Ready
+                } else {
+                    RunState::Stopped
+                };
                 self.push_log(
                     format!(
                         "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 5 s"
@@ -950,12 +1046,20 @@ impl CamifyApp {
                 );
             } else {
                 self.stop_deadline = None;
-                self.state = RunState::Stopped;
+                self.state = if self.control.is_some() {
+                    RunState::Ready
+                } else {
+                    RunState::Stopped
+                };
             }
         } else if let Some((pid, code, success)) = finished {
             self.child.take();
             self.stop_deadline = None;
-            self.state = RunState::Stopped;
+            self.state = if self.control.is_some() {
+                RunState::Ready
+            } else {
+                RunState::Stopped
+            };
             let code = code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "sinal".to_string());
@@ -973,8 +1077,36 @@ impl CamifyApp {
                     "o camifyd encerrou (código {code}); veja o log"
                 ));
             }
-            // Depois do fim do daemon, libera um AOA residual e relista o
-            // aparelho (o Stop pode deixar o USB em modo acessório).
+            // Com o controle persistente, o USB continua em AOA; sem ele,
+            // libera um AOA residual e relista o aparelho.
+            if self.control.is_none() {
+                self.refresh_devices();
+            }
+        }
+
+        let mut control_done: Option<(u32, Option<i32>, bool)> = None;
+        if let Some(control) = self.control.as_mut() {
+            if let Ok(Some(status)) = control.try_wait() {
+                control_done = Some((control.id(), status.code(), status.success()));
+            }
+        }
+        if let Some((pid, code, success)) = control_done {
+            self.control.take();
+            self.control_ready = false;
+            self.control_serial = None;
+            if let Some(mut session) = self.child.take() {
+                let _ = process::send_sigterm(session.id());
+                shutdown_child(&mut session, 3);
+            }
+            self.state = RunState::Stopped;
+            self.stop_deadline = None;
+            let code = code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "sinal".to_string());
+            self.push_log(
+                format!("[gui] controle AOA (pid {pid}) encerrado (código {code})"),
+                if success { LogKind::Info } else { LogKind::Error },
+            );
             self.refresh_devices();
         }
 
@@ -1028,6 +1160,18 @@ impl CamifyApp {
                 }
             }
         }
+    }
+
+    /// Encerra a sessão e o controle AOA (o controle reseta o USB ao sair).
+    fn shutdown_all(&mut self) {
+        self.shutdown_daemon_blocking();
+        if let Some(mut control) = self.control.take() {
+            let pid = control.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut control, 10);
+        }
+        self.control_ready = false;
+        self.control_serial = None;
     }
 
     fn header_ui(&self, ui: &mut egui::Ui) {
@@ -1091,8 +1235,10 @@ impl CamifyApp {
             .collect::<Vec<_>>();
 
         let mut refresh = false;
-        let mut probe_now = false;
-        let device_locked = self.probing || self.child.is_some() || self.resetting;
+        let mut connect_now = false;
+        let mut disconnect_now = false;
+        let device_locked = self.control.is_some() || self.child.is_some() || self.resetting;
+        let control_connecting = self.control.is_some() && !self.control_ready;
 
         ui.add_enabled_ui(!device_locked, |ui| {
             egui::ComboBox::from_id_salt("device_combo")
@@ -1110,7 +1256,7 @@ impl CamifyApp {
         });
         if device_locked {
             ui.label(
-                RichText::new("dispositivo bloqueado durante sondagem/streaming")
+                RichText::new("dispositivo bloqueado durante a sessão AOA; use Desconectar")
                     .size(10.5)
                     .color(MUTED),
             );
@@ -1125,18 +1271,30 @@ impl CamifyApp {
             {
                 refresh = true;
             }
-            let probe_button = ui.add_enabled(
-                !device_locked,
-                egui::Button::new("Sondar"),
-            );
-            let probe_button = probe_button.on_hover_text(
-                "Consulta câmeras/modos pelo AOA. O app abre no celular, mas a \
-                 câmera não é iniciada.",
-            );
-            if probe_button.clicked() {
-                probe_now = true;
+            if self.control.is_some() {
+                let button = ui.add_enabled(
+                    !self.resetting,
+                    egui::Button::new("Desconectar"),
+                );
+                let button = button.on_hover_text(
+                    "Encerra a sessão e o controle AOA; o USB volta ao modo normal.",
+                );
+                if button.clicked() {
+                    disconnect_now = true;
+                }
+            } else {
+                let button = ui.add_enabled(!device_locked, egui::Button::new("Conectar"));
+                let button = button.on_hover_text(
+                    "Abre o controle AOA (probe) e mantém o USB em acessório.",
+                );
+                if button.clicked() {
+                    connect_now = true;
+                }
             }
-            if self.refreshing_devices {
+            if control_connecting {
+                ui.spinner();
+                ui.label(RichText::new("conectando AOA…").size(11.0).color(MUTED));
+            } else if self.refreshing_devices {
                 ui.spinner();
                 ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
             } else if self.devices.is_empty() && !device_locked {
@@ -1153,11 +1311,11 @@ impl CamifyApp {
         if refresh {
             self.refresh_devices();
         }
-        if probe_now {
-            let serial = self
-                .effective_serial()
-                .or_else(|| self.selected_serial.clone());
-            self.request_probe(serial, true);
+        if connect_now {
+            self.ensure_control();
+        }
+        if disconnect_now {
+            self.disconnect_control();
         }
 
         ui.add_space(6.0);
@@ -1210,23 +1368,20 @@ impl CamifyApp {
                     }
                 }
             });
-        if self.probing {
+        if control_connecting {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new("consultando câmeras/modos do aparelho…")
+                    RichText::new("conectando ao controle AOA e lendo capacidades…")
                         .size(11.0)
                         .color(MUTED),
                 );
             });
-        } else if cameras.is_empty() {
+        } else if cameras.is_empty() && self.control.is_none() {
             ui.label(
-                RichText::new(
-                    "Clique em Sondar para consultar câmeras/modos (o app abre, \
-                     mas a câmera não é iniciada).",
-                )
-                .size(11.0)
-                .color(MUTED),
+                RichText::new("Clique em Conectar para abrir o controle AOA.")
+                    .size(11.0)
+                    .color(MUTED),
             );
         }
 
@@ -1281,8 +1436,8 @@ impl CamifyApp {
         if modes.is_empty() {
             ui.label(
                 RichText::new(
-                    "Clique em Sondar para consultar os modos; ou inicie o \
-                     stream para carregar do handshake.",
+                    "Clique em Conectar para carregar os modos do aparelho; \
+                     eles vêm junto com o controle AOA.",
                 )
                 .size(11.0)
                 .color(MUTED),
@@ -1373,7 +1528,7 @@ impl CamifyApp {
         );
 
         ui.add_space(10.0);
-        let can_start = self.child.is_none() && !self.resetting;
+        let can_start = self.child.is_none() && self.control_ready && !self.resetting;
         let can_stop =
             self.child.is_some() && self.stop_deadline.is_none() && !self.resetting;
         let can_reset = !self.resetting;
@@ -1460,6 +1615,7 @@ impl CamifyApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (text, color) = match self.state {
+                    RunState::Ready => ("• pronto (AOA)", GREEN),
                     RunState::Connected => ("• conectado", GREEN),
                     RunState::Reconnecting => ("• reconectando", ORANGE),
                     RunState::Starting => ("• iniciando", YELLOW),
@@ -1769,13 +1925,34 @@ impl eframe::App for CamifyApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.shutdown_daemon_blocking();
+        self.shutdown_all();
     }
 }
 
 impl Drop for CamifyApp {
     fn drop(&mut self) {
-        self.shutdown_daemon_blocking();
+        self.shutdown_all();
+    }
+}
+
+fn shutdown_child(child: &mut Child, timeout_secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return;
+            }
+        }
     }
 }
 
@@ -1864,8 +2041,9 @@ mod tests {
             known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            probing: false,
-            probed_serial: None,
+            control: None,
+            control_ready: false,
+            control_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
             v4l2: "/dev/video10".to_string(),
@@ -1986,30 +2164,33 @@ mod tests {
     }
 
     #[test]
-    fn probe_popula_dropdowns_sem_stream() {
+    fn controle_popula_dropdowns() {
         let mut app = app_for_test();
         app.devices = vec![device("A")];
         app.selected_serial = Some("A".to_string());
         app.known_serial = Some("A".to_string());
 
-        let text = "\
- câmeras     : 0:Traseira (0),1:Frontal (1)
- câmera      : 1:Frontal (1) (front)
- modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
- modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))
- modos 1     : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))
-";
-        app.apply_probe_result(Some("A".to_string()), Ok(text.to_string()));
+        app.on_control_line(" câmeras     : 0:Traseira (0),1:Frontal (1)", false);
+        app.on_control_line(" câmera      : 1:Frontal (1) (front)", false);
+        app.on_control_line(
+            " modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))",
+            false,
+        );
+        app.on_control_line(" modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))", false);
+        app.on_control_line(
+            " modos 1     : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))",
+            false,
+        );
+        app.on_control_line("[aoa] controle pronto; sessões em 127.0.0.1:5000", false);
 
-        assert!(app.child.is_none());
+        assert!(app.control_ready);
         assert_eq!(app.cameras.len(), 2);
         assert_eq!(
             app.modes,
             vec!["1280x720@30:h264", "640x480@30:raw"]
         );
-        assert_eq!(app.probed_serial.as_deref(), Some("A"));
 
-        // Trocar de câmera só troca a lista; não inicia o daemon.
+        // Trocar de câmera só troca a lista; não inicia a sessão.
         app.camera = "0".to_string();
         assert_eq!(app.modes_for_selection(), vec!["1920x1080@30:h264"]);
         assert!(app.child.is_none());

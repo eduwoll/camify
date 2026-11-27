@@ -100,25 +100,42 @@ type Prepared = (
     TcpStream,
     BufReader<TcpStream>,
     Handshake,
-    aoa::Bridge,
+    Option<aoa::Bridge>,
 );
 
-/// Sobe a ponte AOA (switch USB) e lê o handshake da sessão.
-///
-/// A ponte abre o listener local antes do switch; a sessão conecta nele e
-/// o vídeo segue pelos endpoints bulk do acessório.
+/// Sobe a ponte AOA (switch USB) ou conecta num `--control` já ativo e lê o
+/// handshake da sessão.
 fn prepare(args: &Args) -> Result<Prepared, String> {
-    let bridge = aoa::Bridge::start(args)?;
-    println!(
-        "[aoa] ponte local pronta em 127.0.0.1:{} (vídeo pelo USB)",
-        args.port
-    );
+    let bridge = if args.attach {
+        None
+    } else {
+        let bridge = aoa::Bridge::start(args)?;
+        println!(
+            "[aoa] ponte local pronta em 127.0.0.1:{} (vídeo pelo USB)",
+            args.port
+        );
+        Some(bridge)
+    };
 
-    let stream = connect_with_retry(args.port)?;
+    let mut stream = connect_with_retry(args.port)?;
 
     stream
         .set_nodelay(true)
         .map_err(|e| format!("não foi possível ativar TCP_NODELAY: {e}"))?;
+
+    if args.attach {
+        // O controle persistente está com o acessório aberto; este comando
+        // manda o app iniciar a captura no mesmo fd.
+        let camera = args.camera.as_deref().unwrap_or("");
+        let mode = args.mode.as_deref().unwrap_or("");
+        let start = format!("start camera={camera} mode={mode}\n");
+        stream
+            .write_all(start.as_bytes())
+            .map_err(|e| format!("não foi possível enviar o comando start: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("não foi possível enviar o comando start: {e}"))?;
+    }
     stream
         .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
         .map_err(|e| format!("não foi possível configurar timeout de leitura: {e}"))?;
@@ -1907,6 +1924,8 @@ mod tests {
             probe: false,
             list_usb: false,
             reset_usb: false,
+            control: false,
+            attach: false,
             camera: None,
             mode: None,
             device: None,

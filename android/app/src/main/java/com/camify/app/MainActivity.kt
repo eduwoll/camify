@@ -24,9 +24,9 @@ import java.util.Locale
  * Painel somente leitura: status, câmera/modo ativos e estatísticas.
  *
  * Quem controla a transmissão é a GUI desktop pelo AOA: ao conectar o
- * acessório, o Android abre esta Activity, que envia o fd do acessório ao
- * `StreamService` com a câmera/modo escolhidos no serial. O marcador `probe`
- * no serial pede apenas o handshake de capacidades, sem abrir a câmera.
+ * acessório, o Android abre esta Activity, que repassa o `UsbAccessory` ao
+ * `StreamService`. O marcador `probe` no serial abre o controle persistente
+ * (handshake de capacidades; a câmera só abre no primeiro `start`).
  */
 class MainActivity : Activity() {
     companion object {
@@ -190,7 +190,7 @@ class MainActivity : Activity() {
      *
      * O serviço é quem abre o fd (o acessório é exclusivo e pode haver um
      * stream antigo para fechar antes). O serial do descritor carrega
-     * `serial|camera|mode` ou `...|||probe`.
+     * `serial|camera|mode` ou, para o controle persistente, `...|||probe`.
      */
     private fun maybeStartAccessory() {
         val usb = getSystemService(USB_SERVICE) as? UsbManager ?: return
@@ -213,13 +213,13 @@ class MainActivity : Activity() {
 
         // O host pode codificar a escolha no serial: "serial|camera|mode".
         val parts = (accessory.serial ?: "").split('|')
-        val isProbe = parts.getOrNull(3)?.trim()
+        val isControl = parts.getOrNull(3)?.trim()
             ?.equals(Probe.MODE_PROBE, ignoreCase = true) == true
-        if (isProbe) {
-            Log.d("Camify", "AOA: probe de capacidades (sem câmera)")
-            if (startAccessoryService(accessory, probe = true)) {
-                // O serviço faz o probe e se encerra; a Activity não é mais
-                // necessária e o próximo attach começa do zero.
+        if (isControl) {
+            Log.d("Camify", "AOA: controle persistente (handshake de capacidades)")
+            if (startAccessoryService(accessory, control = true)) {
+                // O serviço mantém o acessório aberto; a Activity não é mais
+                // necessária nesta conexão.
                 finishAndRemoveTask()
             }
             return
@@ -245,7 +245,7 @@ class MainActivity : Activity() {
         }
 
         Log.d("Camify", "AOA: camera=${camera.id} mode=${mode.id} serial=${accessory.serial}")
-        startAccessoryService(accessory, probe = false, camera = camera, mode = mode)
+        startAccessoryService(accessory, control = false, camera = camera, mode = mode)
     }
 
     /**
@@ -254,18 +254,18 @@ class MainActivity : Activity() {
      */
     private fun startAccessoryService(
         accessory: UsbAccessory,
-        probe: Boolean,
+        control: Boolean,
         camera: CameraInfo? = null,
         mode: Mode? = null
     ): Boolean {
         val service = Intent(this, StreamService::class.java)
             .putExtra(StreamService.EXTRA_ACCESSORY, accessory)
-        if (probe) service.action = StreamService.ACTION_PROBE
+        if (control) service.action = StreamService.ACTION_CONTROL
         camera?.let { service.putExtra(StreamService.EXTRA_CAMERA_ID, it.id) }
         mode?.let { service.putExtra(StreamService.EXTRA_MODE, it.id) }
         return try {
-            // Probe e stream entram em foreground: o attach pode chegar com
-            // o app em background e startService seria recusado.
+            // Controle e stream entram em foreground: o attach pode chegar
+            // com o app em background e startService seria recusado.
             startForegroundService(service)
             true
         } catch (t: Throwable) {

@@ -68,6 +68,16 @@ fn main() -> ExitCode {
         };
     }
 
+    if parsed.control {
+        return match aoa::control(&parsed) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("[control] {message}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     println!(
         "Camify daemon {} — Ctrl+C para encerrar",
         env!("CARGO_PKG_VERSION")

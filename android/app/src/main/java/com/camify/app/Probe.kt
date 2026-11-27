@@ -1,55 +1,21 @@
 package com.camify.app
 
-import android.content.Context
 import android.os.Build
-import android.os.ParcelFileDescriptor
-import android.util.Log
-import java.io.FileOutputStream
-import kotlin.concurrent.thread
 
 /**
- * Probe de capacidades pelo próprio acessório AOA.
+ * Handshake de capacidades enviado pelo próprio acessório AOA.
  *
- * O host (`camifyd --probe`) abre o acessório com o serial marcado como
- * `probe`; o app escreve o handshake de câmeras/modos no fd e fecha, sem
- * abrir câmera, encoder ou `StreamService`.
+ * O host abre o acessório com o serial marcado como `probe`. No controle
+ * persistente o `StreamService` escreve este handshake uma única vez e fica
+ * lendo comandos `start …`/`stop` no mesmo fd; no probe avulso o host fecha o
+ * acessório logo depois. Nenhum dos dois abre câmera só para enumerar.
  */
 object Probe {
     /** Marcador no serial do acessório: "serial|||probe" (sem abrir câmera). */
     const val MODE_PROBE = "probe"
 
-    fun sendOverAccessory(
-        context: Context,
-        pfd: ParcelFileDescriptor,
-        cameras: List<CameraInfo>,
-        defaultCamera: CameraInfo?,
-        onDone: () -> Unit = {}
-    ) {
-        val appContext = context.applicationContext
-        thread(name = "camify-probe-aoa", isDaemon = true) {
-            try {
-                val all = cameras.ifEmpty { Capabilities.enumerate(appContext) }
-                val default = defaultCamera
-                    ?: all.firstOrNull { it.facing == Facing.FRONT }
-                    ?: all.firstOrNull()
-                val bytes = build(all, default)
-                val out = FileOutputStream(pfd.fileDescriptor)
-                out.write(bytes)
-                out.flush()
-                // Mantém o fd aberto por um instante para o host ler o
-                // handshake; o finally fecha o ParcelFileDescriptor.
-                Thread.sleep(800)
-                Log.d("Camify", "probe AOA enviado: ${all.size} câmera(s)")
-            } catch (t: Throwable) {
-                Log.e("Camify", "probe AOA falhou: ${t.message ?: t.javaClass.simpleName}")
-            } finally {
-                runCatching { pfd.close() }
-                runCatching { onDone() }
-            }
-        }
-    }
-
-    private fun build(cameras: List<CameraInfo>, default: CameraInfo?): ByteArray =
+    /** Handshake de capacidades usado pelo probe/controle persistente. */
+    fun handshake(cameras: List<CameraInfo>, default: CameraInfo?): ByteArray =
         Protocol.probeHandshake(
             device = Build.MODEL ?: "android",
             androidVersion = Build.VERSION.RELEASE ?: "?",

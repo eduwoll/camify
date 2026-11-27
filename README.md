@@ -68,25 +68,34 @@ A janela mostra os aparelhos USB que suportam AOA, caminho v4l2, modo,
 botões Iniciar/Parar, Abrir viewer, cards de fps/bitrate/latência/drops e o
 log do daemon.
 
-Câmera e modo são apenas selecionáveis. Clique em **Sondar** para consultar
-as câmeras e os formatos com `camifyd --probe` (pelo acessório, sem iniciar o
-stream); o app abre no celular durante a sondagem, mas a câmera não é ligada.
-Sem sondar, o primeiro **Iniciar** usa o modo padrão e a dropdown é preenchida
-pelo handshake da sessão. Trocar a câmera ou o modo com a
-transmissão ativa reinicia o streaming automaticamente: a câmera abre no modo
-padrão dela e o modo escolhido é aplicado em seguida. Iniciar e Parar
-controlam também o app no celular: parar na GUI encerra a transmissão lá, e se
-o app encerrar sozinho (erro ou ação na notificação) o daemon também para.
+Ao abrir, a GUI conecta sozinha ao aparelho listado e sobe um
+`camifyd --control` **persistente**: o probe de capacidades roda uma única vez
+e o USB fica em modo acessório (`18d1`) enquanto o controle estiver aberto.
+Câmeras e modos vêm desse controle; não existe mais o botão **Sondar**.
 
-Para depurar a sondagem sem abrir a GUI:
+**Iniciar** abre uma sessão `camifyd --attach` sobre o mesmo link AOA e
+**Parar** encerra só a sessão — o controle continua, então não há
+reenumeração USB nem popup de MTP entre iniciar/parar. Trocar a câmera ou o
+modo com a transmissão ativa reinicia apenas a sessão no novo modo.
+**Desconectar** (ou fechar a GUI) encerra sessão e controle, reseta a porta
+USB e devolve o aparelho ao MTP.
+
+Iniciar e Parar controlam também o app no celular. Se o app encerrar a
+transmissão sozinho (erro ou ação na notificação), a sessão termina e a GUI
+volta a **Pronto**, com o controle vivo.
+
+Para depurar o controle/probe sem abrir a GUI:
 
 ```bash
 cd desktop
-cargo run --release -p camify-cli -- --probe --device R58M123ABC
+cargo run --release -p camify-cli -- --control --device R58M123ABC
+# em outro terminal, com o controle ativo:
+cargo run --release -p camify-cli -- --attach --device R58M123ABC --dry-run
 ```
 
-O probe abre o app no celular só para enumerar Camera2 + MediaCodec; nenhum
-serviço de câmera é iniciado.
+O `--control` mantém o acessório aberto e aceita sessões `--attach` em
+`127.0.0.1:5000`; `--probe` continua disponível para um diagnóstico avulso
+(enumera Camera2 + MediaCodec e reseta o USB ao sair).
 
 ### Transporte AOA (único)
 
@@ -105,12 +114,16 @@ cargo run --release -p camify-cli -- --device R58M123ABC --dry-run
 
 - Na primeira conexão o Samsung pede para abrir o app do acessório; marque
   **Sempre abrir o app Camify** para as próximas.
-- Câmera e modo escolhidos na GUI vão no serial do acessório
-  (`serial|camera|mode`), então funcionam sem adb.
-- Trocar câmera/modo **durante** o AOA não é suportado; pare e inicie de novo.
+- Com o controle ativo, câmera e modo vão no comando `start camera=… mode=…`
+  enviado pelo mesmo acessório; não é preciso reanexar nem reiniciar o USB.
+  A sessão `--attach` usa o mesmo link para o vídeo.
+- Trocar câmera/modo **durante** a sessão reinicia só ela; o link AOA fica
+  aberto.
 - Em USB 2.0 a latência ficou igual à do ADB legado (p50 ~85 ms no S20 FE);
   veja `docs/benchmarks.md`. O RTT do PING/PONG fica em ~0,9 ms.
-- Ao parar, a porta USB é resetada e o aparelho volta ao modo MTP normal.
+- Parar a sessão não reseta a porta: o aparelho continua em AOA (`18d1`).
+  Só **Desconectar**/fechar a GUI encerra o controle, reseta o USB e devolve
+  o aparelho ao MTP.
 - O `adb` só aparece em `scripts/install-android.sh` (instalação do APK em
   desenvolvimento).
 
@@ -119,8 +132,9 @@ v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
 daemon. O botão **Reset v4l2** faz o mesmo manualmente.
 
 A GUI não faz polling do USB. Ao trocar o aparelho, clique em **Atualizar**
-(com o daemon parado) para relistar; depois de um Stop ela relista sozinha. O
-seletor de dispositivo fica bloqueado durante a sondagem e o streaming.
+(com o controle desconectado) para relistar. O seletor de dispositivo fica
+bloqueado enquanto o controle estiver aberto; use **Desconectar** antes de
+trocar de aparelho.
 
 Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
 sair na orientação correta, monte o celular na horizontal (a rotação automática
@@ -164,17 +178,14 @@ docs/      medições e decisões
   reais do aparelho (resolução, fps, codec e encoder). HEVC funciona em 1080p;
   MPEG-4 é experimental e limitado pelo aparelho: 640x480 no S20 FE e apenas
   176x144 no A57 (encoders de software).
-- **Probe de capacidades falha com `Address already in use`**: a porta do
-  probe é `--port + 1` (5001 por padrão). Feche outra instância do probe ou
-  algo que esteja usando essa porta no PC.
 - **Trocar de câmera**: a dropdown de Câmera lista as câmeras do aparelho
-  (consultadas no probe, sem stream). Ao selecionar outra com a transmissão
-  ativa, o streaming reinicia nela (com o modo padrão) e a lista de modos é
-  recarregada, pois cada câmera tem modos próprios. Parado, a troca só
-  atualiza a lista de modos, sem abrir a câmera.
-- **Trocar o modo**: selecionar outro item na dropdown reinicia o streaming
-  automaticamente. O `camifyd` é reiniciado com `--mode` e reabre o app no
-  modo pedido; a GUI mostra o estado até reconectar.
+  (vindas do controle AOA). Ao selecionar outra com a transmissão ativa, a
+  sessão reinicia nela (com o modo padrão) e a lista de modos é recarregada,
+  pois cada câmera tem modos próprios. Parado, a troca só atualiza a lista de
+  modos, sem abrir a câmera.
+- **Trocar o modo**: selecionar outro item na dropdown reinicia a sessão
+  automaticamente. O `camifyd --attach` envia o novo `start` pelo controle e
+  reabre o app no modo pedido; o link AOA não é derrubado.
 - **Controle pelo celular**: a interface do app exibe apenas status,
   câmera/modo ativos e estatísticas. Iniciar, parar e trocar de modo são feitos
   pela GUI (a notificação do app ainda permite parar a transmissão).
