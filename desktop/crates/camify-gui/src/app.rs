@@ -457,17 +457,6 @@ impl CamifyApp {
             self.save_status = Some((format!("{label} salva"), Instant::now()));
             self.last_error = None;
             self.push_log(format!("[gui] {label} salva."), LogKind::Info);
-            if self.screen == Screen::Config
-                && self.child.is_none()
-                && self.control.is_none()
-                && !self.resetting
-            {
-                match self.transport {
-                    Transport::Usb => self.ensure_control(),
-                    Transport::Wifi if !self.control_ready => self.connect_wifi(),
-                    _ => {}
-                }
-            }
         }
         true
     }
@@ -489,6 +478,8 @@ impl CamifyApp {
         }
         self.active_id = None;
         self.state = RunState::Stopped;
+        self.control_ready = false;
+        self.control_serial = None;
         self.stop_deadline = None;
         self.pending_start = None;
         self.pending_restart = None;
@@ -549,12 +540,16 @@ impl CamifyApp {
                         );
                     }
                 }
-                // A lista de USB decide o controle; o refresh também relista
-                // um aparelho que tenha ficado em AOA. O `ensure_control` roda
-                // quando o resultado chega, sem disputar o `--reset-usb`.
+                // Relista os aparelhos para preencher o seletor; não abre o
+                // controle AOA. A conexão é sempre explícita (Conectar).
                 self.refresh_devices();
             }
-            Transport::Wifi => self.connect_wifi(),
+            Transport::Wifi => {
+                self.push_log(
+                    "[gui] confira o IP e clique em Conectar para consultar o app (Wi-Fi).",
+                    LogKind::Info,
+                );
+            }
         }
     }
 
@@ -619,9 +614,6 @@ impl CamifyApp {
 
         if self.transport == Transport::Usb {
             self.known_serial = self.effective_serial();
-            if self.known_serial.is_some() {
-                self.ensure_control();
-            }
         }
     }
 
@@ -759,10 +751,8 @@ impl CamifyApp {
             return;
         }
         if previous.is_none() {
-            // Primeira observação desta tela/fonte: não confunde a abertura
-            // de uma fonte salva com uma troca de aparelho. As configurações
-            // carregadas do disco continuam valendo.
-            self.ensure_control();
+            // Primeira observação desta tela/fonte: só registra o aparelho.
+            // A conexão AOA é sempre explícita (botão Conectar).
             return;
         }
         self.on_device_changed(previous, current);
@@ -770,8 +760,8 @@ impl CamifyApp {
 
     /// Chamado quando o aparelho efetivo muda (troca física ou seleção
     /// manual). Modos, handshake e o modo escolhido são específicos do
-    /// aparelho: descarta tudo e consulta as capacidades do novo aparelho
-    /// sem iniciar o stream (ou reinicia o daemon, se já estiver rodando).
+    /// aparelho: descarta tudo. Não abre o controle AOA sozinho; a nova
+    /// consulta acontece ao clicar em Conectar.
     fn on_device_changed(&mut self, previous: Option<String>, current: String) {
         if self.transport != Transport::Usb {
             return;
@@ -848,8 +838,6 @@ impl CamifyApp {
                 self.restart_with_config(config);
             }
         }
-
-        self.ensure_control();
     }
 
     /// Modos da câmera selecionada segundo o último probe. Com o seletor em
@@ -1240,8 +1228,8 @@ impl CamifyApp {
             self.push_log(
                 match self.transport {
                     Transport::Usb => {
-                        "[gui] controle AOA ainda não está pronto; aguarde a conexão \
-                         (ou clique em Conectar)."
+                        "[gui] clique em Conectar para abrir o controle AOA \
+                         antes de iniciar."
                     }
                     Transport::Wifi => {
                         "[gui] Wi-Fi ainda não consultado; confira o IP e clique em Conectar."

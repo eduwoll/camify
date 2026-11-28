@@ -88,10 +88,11 @@ salva). A primeira transmissão de uma fonte nova pode pedir autorização; o
 botão **Recriar fontes** faz o mesmo manualmente. Nomes com vírgula são
 recusados porque ela separa os rótulos do módulo.
 
-No USB, ao abrir uma fonte, a GUI conecta sozinha ao aparelho listado e sobe
-um `camifyd --control` **persistente**: o probe de capacidades roda uma única
-vez e o USB fica em modo acessório (`18d1`) enquanto o controle estiver
-aberto. Câmeras e modos vêm desse controle; não existe mais o botão **Sondar**.
+No USB, ao abrir uma fonte a GUI apenas relista os aparelhos. Clique em
+**Conectar** para subir um `camifyd --control` **persistente**: o probe de
+capacidades roda uma única vez e o USB fica em modo acessório (`18d1`)
+enquanto o controle estiver aberto. Câmeras e modos vêm desse controle; não
+existe mais o botão **Sondar**. Nada conecta sozinho ao abrir a tela.
 
 No Wi-Fi, escolha o transporte, informe o IP mostrado no app (ou use um
 aparelho já lembrado) e clique em **Conectar**: a GUI roda
