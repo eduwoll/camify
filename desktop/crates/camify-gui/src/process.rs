@@ -652,7 +652,7 @@ pub fn send_sigterm(_pid: u32) -> bool {
 pub fn reset_v4l2_async(
     script: String,
     daemons: Vec<Child>,
-    viewer: Option<Child>,
+    viewers: Vec<Child>,
     tx: Sender<Event>,
     ctx: egui::Context,
 ) {
@@ -660,7 +660,7 @@ pub fn reset_v4l2_async(
         for child in daemons {
             stop_child_for_reset(child, "camifyd", &tx, &ctx);
         }
-        if let Some(child) = viewer {
+        for child in viewers {
             stop_child_for_reset(child, "viewer", &tx, &ctx);
         }
 

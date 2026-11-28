@@ -89,6 +89,10 @@ fonte que está transmitindo** (as demais mostram “sem transmissão” ou a ú
 imagem). Cada preview é um `ffmpeg` separado lendo o seu `/dev/videoN`; fica
 desligado por padrão para não gastar CPU.
 
+Cada fonte também tem o seu próprio **viewer** (`ffplay`) no `/dev/videoN`
+dela: abrir o viewer de outra fonte não fecha o primeiro. O botão fica na
+janela de edição da fonte.
+
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
 quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte
 salva). A primeira transmissão de uma fonte nova pode pedir autorização; o

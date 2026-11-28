@@ -131,6 +131,9 @@ struct SourceRuntime {
     preview: Option<Child>,
     preview_retry_at: Option<Instant>,
 
+    /// Viewer (ffplay) aberto para esta fonte.
+    viewer: Option<Child>,
+
     /// Invalida linhas atrasadas de processos antigos desta fonte.
     generation: u64,
 }
@@ -201,8 +204,6 @@ pub struct CamifyApp {
     daemon_path: String,
     viewer_path: String,
 
-    // Viewer (um por vez).
-    viewer: Option<Child>,
     last_error: Option<String>,
 
     // Reset do v4l2loopback via pkexec (global: recria todos os /dev/videoN).
@@ -260,7 +261,6 @@ impl CamifyApp {
             decoder: "cpu".to_string(),
             daemon_path: process::default_daemon_path(),
             viewer_path: "../scripts/view.sh".to_string(),
-            viewer: None,
             last_error: None,
             resetting: false,
             auto_reset_used: false,
@@ -756,6 +756,11 @@ impl CamifyApp {
             let pid = control.id();
             let _ = process::send_sigterm(pid);
             shutdown_child(&mut control, 10);
+        }
+        if let Some(mut viewer) = runtime.viewer {
+            let pid = viewer.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut viewer, 3);
         }
     }
 
@@ -1616,7 +1621,12 @@ impl CamifyApp {
         self.resetting = true;
         self.last_error = None;
 
-        let viewer = self.viewer.take();
+        let mut viewers: Vec<Child> = Vec::new();
+        for runtime in self.runtimes.values_mut() {
+            if let Some(viewer) = runtime.viewer.take() {
+                viewers.push(viewer);
+            }
+        }
 
         for child in &children {
             let pid = child.id();
@@ -1629,7 +1639,7 @@ impl CamifyApp {
                 if sent { LogKind::Info } else { LogKind::Warn },
             );
         }
-        if let Some(child) = viewer.as_ref() {
+        for child in &viewers {
             let pid = child.id();
             let sent = process::send_sigterm(pid);
             self.push_log(
@@ -1640,7 +1650,7 @@ impl CamifyApp {
                 if sent { LogKind::Info } else { LogKind::Warn },
             );
         }
-        if children.is_empty() && viewer.is_none() {
+        if children.is_empty() && viewers.is_empty() {
             self.push_log(
                 "[gui] reset v4l2 sem daemon/viewer ativos; liberando o dispositivo.",
                 LogKind::Info,
@@ -1667,7 +1677,7 @@ impl CamifyApp {
         );
 
         let script = sources::v4l2_module_script(&self.store.sources);
-        process::reset_v4l2_async(script, children, viewer, self.tx.clone(), self.ctx.clone());
+        process::reset_v4l2_async(script, children, viewers, self.tx.clone(), self.ctx.clone());
     }
 
     fn maybe_auto_reset(&mut self, source: u64, text: &str) {
@@ -1732,37 +1742,59 @@ impl CamifyApp {
         if self.resetting {
             return;
         }
-        if self.viewer.is_some() {
+        let Some(id) = self.selected_id else {
             self.push_log(
-                "[gui] o viewer já está aberto; feche-o antes de abrir outro.",
+                "[gui] salve a fonte antes de abrir o viewer.",
+                LogKind::Warn,
+            );
+            return;
+        };
+        if self
+            .runtime(id)
+            .and_then(|runtime| runtime.viewer.as_ref())
+            .is_some()
+        {
+            self.push_log(
+                "[gui] o viewer desta fonte já está aberto; feche-o antes de abrir outro.",
                 LogKind::Warn,
             );
             return;
         }
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
+        let device = source.v4l2_path();
         self.push_log(
             format!(
-                "[gui] abrindo viewer: {} {}",
-                self.viewer_path.trim(),
-                self.active_v4l2_path()
+                "[gui] {}: abrindo viewer em {device}: {}",
+                source.label(),
+                self.viewer_path.trim()
             ),
             LogKind::Info,
         );
         match process::spawn_viewer(
             &self.viewer_path,
-            &self.active_v4l2_path(),
+            &device,
             &self.desktop_dir,
             self.tx.clone(),
             self.ctx.clone(),
         ) {
             Ok(child) => {
+                let pid = child.id();
+                self.ensure_runtime(id).viewer = Some(child);
                 self.push_log(
-                    format!("[gui] viewer iniciado (pid {})", child.id()),
+                    format!(
+                        "[gui] {}: viewer iniciado (pid {pid}, {device})",
+                        source.label()
+                    ),
                     LogKind::Info,
                 );
-                self.viewer = Some(child);
             }
             Err(err) => {
-                self.push_log(format!("[gui] {err}"), LogKind::Error);
+                self.push_log(
+                    format!("[gui] {}: {err}", source.label()),
+                    LogKind::Error,
+                );
             }
         }
     }
@@ -2031,22 +2063,6 @@ impl CamifyApp {
             self.poll_runtime(id);
         }
 
-        let mut viewer_done = None;
-        if let Some(viewer) = self.viewer.as_mut() {
-            if let Ok(Some(status)) = viewer.try_wait() {
-                viewer_done = Some(status);
-            }
-        }
-        if let Some(status) = viewer_done {
-            self.viewer = None;
-            let kind = if status.success() {
-                LogKind::Info
-            } else {
-                LogKind::Warn
-            };
-            self.push_log(format!("[gui] viewer encerrado ({status})"), kind);
-        }
-
         // Reinícios pendentes (troca de aparelho/modo) só começam depois que
         // o processo anterior de cada fonte saiu de fato.
         if !self.resetting {
@@ -2085,6 +2101,7 @@ impl CamifyApp {
         let mut force = false;
         let mut control_done: Option<(u32, Option<i32>, bool)> = None;
         let mut preview_done = false;
+        let mut viewer_done: Option<std::process::ExitStatus> = None;
         let stopping;
         {
             let Some(runtime) = self.runtimes.get_mut(&id) else {
@@ -2114,6 +2131,11 @@ impl CamifyApp {
             if let Some(preview) = runtime.preview.as_mut() {
                 if let Ok(Some(_)) = preview.try_wait() {
                     preview_done = true;
+                }
+            }
+            if let Some(viewer) = runtime.viewer.as_mut() {
+                if let Ok(Some(status)) = viewer.try_wait() {
+                    viewer_done = Some(status);
                 }
             }
         }
@@ -2265,12 +2287,28 @@ impl CamifyApp {
                 runtime.preview_retry_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
+
+        if let Some(status) = viewer_done {
+            if let Some(runtime) = self.runtime_mut(id) {
+                runtime.viewer = None;
+            }
+            let kind = if status.success() {
+                LogKind::Info
+            } else {
+                LogKind::Warn
+            };
+            self.push_log(format!("[gui] {label}: viewer encerrado ({status})"), kind);
+        }
     }
 
     /// Encerramento ordenado de uma fonte: SIGTERM, espera até 5 s, SIGKILL.
     fn shutdown_runtime_blocking(&mut self, id: u64) {
-        let (child, control) = match self.runtimes.get_mut(&id) {
-            Some(runtime) => (runtime.child.take(), runtime.control.take()),
+        let (child, control, viewer) = match self.runtimes.get_mut(&id) {
+            Some(runtime) => (
+                runtime.child.take(),
+                runtime.control.take(),
+                runtime.viewer.take(),
+            ),
             None => return,
         };
         if let Some(mut child) = child {
@@ -2282,6 +2320,11 @@ impl CamifyApp {
             let pid = control.id();
             let _ = process::send_sigterm(pid);
             shutdown_child(&mut control, 10);
+        }
+        if let Some(mut viewer) = viewer {
+            let pid = viewer.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut viewer, 3);
         }
     }
 
@@ -4019,7 +4062,6 @@ mod tests {
             decoder: "cpu".to_string(),
             daemon_path: String::new(),
             viewer_path: "view.sh".to_string(),
-            viewer: None,
             last_error: None,
             resetting: false,
             auto_reset_used: false,
@@ -4240,6 +4282,47 @@ mod tests {
         assert!(runtime.cameras.is_empty());
         assert!(runtime.modes.is_empty());
         assert_eq!(runtime.state, RunState::Stopped);
+    }
+
+    #[test]
+    fn viewer_por_fonte() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut app = app_for_test();
+        let a = add_source(&mut app, "A", Some("A"), "", 10);
+        let b = add_source(&mut app, "B", Some("B"), "", 11);
+
+        let script = std::env::temp_dir().join(format!(
+            "camify-viewer-{}-{}.sh",
+            std::process::id(),
+            a
+        ));
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        app.viewer_path = script.display().to_string();
+
+        app.selected_id = Some(a);
+        app.open_viewer();
+        assert!(app.runtime(a).unwrap().viewer.is_some());
+
+        // Abrir o viewer de outra fonte não é bloqueado pelo primeiro.
+        app.selected_id = Some(b);
+        app.open_viewer();
+        assert!(app.runtime(b).unwrap().viewer.is_some());
+
+        // A mesma fonte não abre dois viewers.
+        app.selected_id = Some(a);
+        app.open_viewer();
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.text.contains("viewer desta fonte já está aberto")));
+        assert!(app.runtime(a).unwrap().viewer.is_some());
+        assert!(app.runtime(b).unwrap().viewer.is_some());
+
+        app.stop_source_runtime(a);
+        app.stop_source_runtime(b);
+        let _ = std::fs::remove_file(script);
     }
 
     #[test]
