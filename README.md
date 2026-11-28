@@ -79,13 +79,15 @@ OBS/Chrome/Zoom a fonte aparece como **`Camify (nome)`** e recebe um
 **+ Adicionar aparelho** abre a configuração em uma **janela separada**, em
 modo de criação: nome, conexão (USB ou IP Wi-Fi), câmera, modo e
 decodificador. **Salvar fonte** lembra a conexão e essas configurações;
-**Abrir** reabre a mesma janela para a fonte. O stream continua rodando se
-você fechar a janela de edição; abrir outra fonte encerra a anterior.
+**Abrir** reabre a mesma janela para a fonte. Cada fonte tem o seu próprio
+runtime: fechar a janela não para o stream e **várias fontes podem transmitir
+ao mesmo tempo**, cada uma no seu `/dev/videoN`. O cabeçalho da janela
+principal mostra quantas estão em transmissão.
 
-Na lista, **Mostrar previews** liga thumbnails de 160×90 a 5 fps da fonte que
-está transmitindo (as demais mostram “sem transmissão” ou a última imagem).
-O preview é um `ffmpeg` separado lendo o mesmo `/dev/videoN`; fica desligado
-por padrão para não gastar CPU.
+Na lista, **Mostrar previews** liga thumbnails de 160×90 a 5 fps de **cada
+fonte que está transmitindo** (as demais mostram “sem transmissão” ou a última
+imagem). Cada preview é um `ffmpeg` separado lendo o seu `/dev/videoN`; fica
+desligado por padrão para não gastar CPU.
 
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
 quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte
@@ -96,8 +98,10 @@ recusados porque ela separa os rótulos do módulo.
 No USB, ao abrir uma fonte a GUI apenas relista os aparelhos. Clique em
 **Conectar** para subir um `camifyd --control` **persistente**: o probe de
 capacidades roda uma única vez e o USB fica em modo acessório (`18d1`)
-enquanto o controle estiver aberto. Câmeras e modos vêm desse controle; não
-existe mais o botão **Sondar**. Nada conecta sozinho ao abrir a tela.
+enquanto o controle estiver aberto. Cada fonte AOA usa a sua própria porta
+local de ponte (5000, 5001, … conforme o `video_nr`), então vários controles
+podem coexistir. Câmeras e modos vêm desse controle; não existe mais o botão
+**Sondar**. Nada conecta sozinho ao abrir a tela.
 
 No Wi-Fi, escolha o transporte, informe o IP mostrado no app (ou use um
 aparelho já lembrado) e clique em **Conectar**: a GUI roda
@@ -110,9 +114,9 @@ No USB, **Iniciar** abre uma sessão `camifyd --attach` sobre o mesmo link AOA
 e **Parar** encerra só a sessão — o controle continua, então não há
 reenumeração USB nem popup de MTP entre iniciar/parar. Trocar a câmera, o
 modo ou o **Decodificador** (CPU ou NVDEC/Nvidia) com a transmissão ativa
-reinicia apenas a sessão.
-**Desconectar** (ou fechar a GUI) encerra sessão e controle, reseta a porta
-USB e devolve o aparelho ao MTP.
+reinicia apenas a sessão **daquela fonte**.
+**Desconectar** (ou fechar a GUI) encerra as sessões e controles da fonte,
+reseta a porta USB e devolve o aparelho ao MTP; as outras fontes continuam.
 
 Iniciar e Parar controlam também o app no celular. Se o app encerrar a
 transmissão sozinho (erro ou ação na notificação), a sessão termina e a GUI

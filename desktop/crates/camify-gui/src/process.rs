@@ -31,9 +31,19 @@ pub struct PreviewFrame {
 /// Eventos entregues à UI pelo canal.
 pub enum Event {
     /// Uma linha do stdout/stderr do daemon (sessão).
-    DaemonLine { text: String, stderr: bool },
+    DaemonLine {
+        source: u64,
+        generation: u64,
+        text: String,
+        stderr: bool,
+    },
     /// Uma linha do processo de controle AOA persistente.
-    ControlLine { text: String, stderr: bool },
+    ControlLine {
+        source: u64,
+        generation: u64,
+        text: String,
+        stderr: bool,
+    },
     /// Uma linha do stdout/stderr do viewer.
     ViewerLine { text: String, stderr: bool },
     /// Resultado da descoberta USB (`camifyd --list-usb`).
@@ -56,6 +66,8 @@ pub struct DaemonConfig {
     pub serial: Option<String>,
     /// IP/nome do aparelho no modo Wi-Fi (TCP direto).
     pub host: Option<String>,
+    /// Porta TCP: ponte AOA local ou porta do app no Wi-Fi.
+    pub port: u16,
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
@@ -77,6 +89,8 @@ impl DaemonConfig {
             parts.push("--host".into());
             parts.push(host.into());
         }
+        parts.push("--port".into());
+        parts.push(self.port.to_string());
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
         if self.attach {
@@ -226,6 +240,8 @@ pub fn refresh_devices(
 /// Inicia o daemon com stdout/stderr conectados ao canal de eventos.
 pub fn spawn_daemon(
     config: &DaemonConfig,
+    source: u64,
+    generation: u64,
     cwd: &Path,
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -244,6 +260,7 @@ pub fn spawn_daemon(
     if let Some(host) = config.host.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--host").arg(host);
     }
+    command.arg("--port").arg(config.port.to_string());
     command.arg("--v4l2").arg(&config.v4l2);
     if config.attach {
         command.arg("--attach");
@@ -265,10 +282,10 @@ pub fn spawn_daemon(
     let mut child = command.spawn()?;
 
     if let Some(stdout) = child.stdout.take() {
-        pump(stdout, false, true, tx.clone(), ctx.clone());
+        pump(stdout, false, true, source, generation, tx.clone(), ctx.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        pump(stderr, true, true, tx, ctx);
+        pump(stderr, true, true, source, generation, tx, ctx);
     }
 
     Ok(child)
@@ -278,6 +295,9 @@ pub fn spawn_daemon(
 pub fn spawn_control(
     binary: &str,
     serial: Option<&str>,
+    port: u16,
+    source: u64,
+    generation: u64,
     cwd: &Path,
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -295,6 +315,8 @@ pub fn spawn_control(
         command.arg("--device").arg(serial);
     }
     command
+        .arg("--port")
+        .arg(port.to_string())
         .arg("--control")
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -303,10 +325,10 @@ pub fn spawn_control(
 
     let mut child = command.spawn()?;
     if let Some(stdout) = child.stdout.take() {
-        pump_control(stdout, false, tx.clone(), ctx.clone());
+        pump_control(stdout, false, source, generation, tx.clone(), ctx.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        pump_control(stderr, true, tx, ctx);
+        pump_control(stderr, true, source, generation, tx, ctx);
     }
     Ok(child)
 }
@@ -319,6 +341,8 @@ pub fn spawn_wifi_probe(
     binary: &str,
     host: &str,
     port: u16,
+    source: u64,
+    generation: u64,
     cwd: &Path,
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -352,10 +376,10 @@ pub fn spawn_wifi_probe(
 
     let mut child = command.spawn()?;
     if let Some(stdout) = child.stdout.take() {
-        pump_control(stdout, false, tx.clone(), ctx.clone());
+        pump_control(stdout, false, source, generation, tx.clone(), ctx.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        pump_control(stderr, true, tx, ctx);
+        pump_control(stderr, true, source, generation, tx, ctx);
     }
     Ok(child)
 }
@@ -363,6 +387,8 @@ pub fn spawn_wifi_probe(
 fn pump_control<R: Read + Send + 'static>(
     stream: R,
     stderr: bool,
+    source: u64,
+    generation: u64,
     tx: Sender<Event>,
     ctx: egui::Context,
 ) {
@@ -371,13 +397,23 @@ fn pump_control<R: Read + Send + 'static>(
         for line in reader.lines() {
             match line {
                 Ok(text) => {
-                    if tx.send(Event::ControlLine { text, stderr }).is_err() {
+                    if tx
+                        .send(Event::ControlLine {
+                            source,
+                            generation,
+                            text,
+                            stderr,
+                        })
+                        .is_err()
+                    {
                         return;
                     }
                     ctx.request_repaint();
                 }
                 Err(err) => {
                     let _ = tx.send(Event::ControlLine {
+                        source,
+                        generation,
                         text: format!("[gui] erro lendo o controle: {err}"),
                         stderr: true,
                     });
@@ -443,10 +479,10 @@ pub fn spawn_viewer(
     })?;
 
     if let Some(stdout) = child.stdout.take() {
-        pump(stdout, false, false, tx.clone(), ctx.clone());
+        pump(stdout, false, false, 0, 0, tx.clone(), ctx.clone());
     }
     if let Some(stderr) = child.stderr.take() {
-        pump(stderr, true, false, tx, ctx);
+        pump(stderr, true, false, 0, 0, tx, ctx);
     }
 
     Ok(child)
@@ -457,6 +493,8 @@ fn pump<R: Read + Send + 'static>(
     stream: R,
     stderr: bool,
     from_daemon: bool,
+    source: u64,
+    generation: u64,
     tx: Sender<Event>,
     ctx: egui::Context,
 ) {
@@ -466,7 +504,12 @@ fn pump<R: Read + Send + 'static>(
             match line {
                 Ok(text) => {
                     let event = if from_daemon {
-                        Event::DaemonLine { text, stderr }
+                        Event::DaemonLine {
+                            source,
+                            generation,
+                            text,
+                            stderr,
+                        }
                     } else {
                         Event::ViewerLine { text, stderr }
                     };
@@ -476,10 +519,15 @@ fn pump<R: Read + Send + 'static>(
                     ctx.request_repaint();
                 }
                 Err(err) => {
-                    let source = if from_daemon { "daemon" } else { "viewer" };
-                    let text = format!("[gui] erro lendo a saída do {source}: {err}");
+                    let source_name = if from_daemon { "daemon" } else { "viewer" };
+                    let text = format!("[gui] erro lendo a saída do {source_name}: {err}");
                     let event = if from_daemon {
-                        Event::DaemonLine { text, stderr: true }
+                        Event::DaemonLine {
+                            source,
+                            generation,
+                            text,
+                            stderr: true,
+                        }
                     } else {
                         Event::ViewerLine { text, stderr: true }
                     };
@@ -603,13 +651,13 @@ pub fn send_sigterm(_pid: u32) -> bool {
 /// Nada aqui bloqueia a UI.
 pub fn reset_v4l2_async(
     script: String,
-    daemon: Option<Child>,
+    daemons: Vec<Child>,
     viewer: Option<Child>,
     tx: Sender<Event>,
     ctx: egui::Context,
 ) {
     thread::spawn(move || {
-        if let Some(child) = daemon {
+        for child in daemons {
             stop_child_for_reset(child, "camifyd", &tx, &ctx);
         }
         if let Some(child) = viewer {
@@ -760,6 +808,7 @@ mod tests {
             binary: "camifyd".to_string(),
             serial: Some("ABC".to_string()),
             host: None,
+            port: 5000,
             v4l2: "/dev/video10".to_string(),
             camera: None,
             mode: Some("1920x1080@30:h264".to_string()),
@@ -769,6 +818,7 @@ mod tests {
         let line = config.command_line();
         assert!(line.contains("--mode 1920x1080@30:h264"));
         assert!(line.contains("--decoder cpu"));
+        assert!(line.contains("--port 5000"));
         assert!(!line.contains("--launch"));
         assert!(!line.contains("--transport"));
 
@@ -783,6 +833,7 @@ mod tests {
             binary: "camifyd".to_string(),
             serial: None,
             host: Some("192.168.0.42".to_string()),
+            port: 5000,
             v4l2: "/dev/video10".to_string(),
             camera: Some("1".to_string()),
             mode: Some("1280x720@30:h264".to_string()),

@@ -34,8 +34,9 @@ const YELLOW: Color32 = Color32::from_rgb(235, 193, 92);
 const ORANGE: Color32 = Color32::from_rgb(240, 155, 84);
 const RED: Color32 = Color32::from_rgb(245, 120, 120);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum RunState {
+    #[default]
     Stopped,
     Starting,
     Ready,
@@ -101,6 +102,66 @@ struct CardData {
     accent: Color32,
 }
 
+/// Estado de execução de uma fonte (controle AOA/probe + sessão + preview).
+///
+/// Cada fonte salva tem o seu runtime independente, então duas fontes podem
+/// transmitir ao mesmo tempo para `/dev/videoN` diferentes.
+#[derive(Default)]
+struct SourceRuntime {
+    control: Option<Child>,
+    control_ready: bool,
+    control_serial: Option<String>,
+    control_port: u16,
+    probed_host: String,
+    probe_default_camera: Option<String>,
+    probe_modes: Vec<(String, Vec<String>)>,
+
+    child: Option<Child>,
+    state: RunState,
+    stop_deadline: Option<Instant>,
+    pending_start: Option<DaemonConfig>,
+    last_config: Option<DaemonConfig>,
+
+    stats: Stats,
+    stats_at: Option<Instant>,
+    handshake: Handshake,
+    cameras: Vec<Camera>,
+    modes: Vec<String>,
+
+    preview: Option<Child>,
+    preview_retry_at: Option<Instant>,
+
+    /// Invalida linhas atrasadas de processos antigos desta fonte.
+    generation: u64,
+}
+
+impl SourceRuntime {
+    fn new(port: u16) -> Self {
+        Self {
+            control_port: port,
+            ..Default::default()
+        }
+    }
+
+    fn clear_probe(&mut self) {
+        self.cameras.clear();
+        self.modes.clear();
+        self.probe_modes.clear();
+        self.probe_default_camera = None;
+        self.handshake.clear();
+        self.stats = Stats::default();
+        self.stats_at = None;
+    }
+
+    fn idle_state(&self, transport: Transport) -> RunState {
+        match transport {
+            Transport::Usb if self.control.is_some() => RunState::Ready,
+            Transport::Wifi if self.control_ready => RunState::Ready,
+            _ => RunState::Stopped,
+        }
+    }
+}
+
 pub struct CamifyApp {
     ctx: egui::Context,
     desktop_dir: std::path::PathBuf,
@@ -112,36 +173,26 @@ pub struct CamifyApp {
     store_path: std::path::PathBuf,
     draft: Option<Source>,
     selected_id: Option<u64>,
-    active_id: Option<u64>,
     source_name: String,
     delete_confirm: Option<u64>,
     save_status: Option<(String, Instant)>,
 
+    // Runtime independente de cada fonte que já foi conectada/iniciada.
+    runtimes: HashMap<u64, SourceRuntime>,
+
     // Preview da listagem de fontes (ffmpeg lê o /dev/videoN ativo).
     preview_enabled: bool,
-    preview_child: Option<Child>,
-    preview_source: Option<u64>,
-    preview_retry_at: Option<Instant>,
     preview_textures: HashMap<u64, egui::TextureHandle>,
 
     // Transporte.
     transport: Transport,
     wifi_host: String,
-    wifi_probed_host: Option<String>,
 
     // Dispositivos.
     devices: Vec<Device>,
     selected_serial: Option<String>,
-    known_serial: Option<String>,
     devices_error: Option<String>,
     refreshing_devices: bool,
-
-    // Controle AOA persistente (probe + link aberto).
-    control: Option<Child>,
-    control_ready: bool,
-    control_serial: Option<String>,
-    probe_default_camera: Option<String>,
-    probe_modes: Vec<(String, Vec<String>)>,
 
     // Configuração de trabalho da fonte aberta.
     camera: String,
@@ -150,26 +201,14 @@ pub struct CamifyApp {
     daemon_path: String,
     viewer_path: String,
 
-    // Daemon.
-    child: Option<Child>,
-    state: RunState,
-    stop_deadline: Option<Instant>,
-    pending_start: Option<DaemonConfig>,
+    // Viewer (um por vez).
     viewer: Option<Child>,
     last_error: Option<String>,
-    last_config: Option<DaemonConfig>,
 
-    // Reset do v4l2loopback via pkexec.
+    // Reset do v4l2loopback via pkexec (global: recria todos os /dev/videoN).
     resetting: bool,
     auto_reset_used: bool,
-    pending_restart: Option<DaemonConfig>,
-
-    // Status.
-    stats: Stats,
-    stats_at: Option<Instant>,
-    handshake: Handshake,
-    cameras: Vec<Camera>,
-    modes: Vec<String>,
+    pending_restarts: Vec<(u64, DaemonConfig)>,
 
     // Log.
     log: Vec<LogLine>,
@@ -204,48 +243,28 @@ impl CamifyApp {
             store_path,
             draft: None,
             selected_id: None,
-            active_id: None,
             source_name: String::new(),
             delete_confirm: None,
             save_status: None,
+            runtimes: HashMap::new(),
             preview_enabled: false,
-            preview_child: None,
-            preview_source: None,
-            preview_retry_at: None,
             preview_textures: HashMap::new(),
             transport: Transport::Usb,
             wifi_host: String::new(),
-            wifi_probed_host: None,
             devices: Vec::new(),
             selected_serial: None,
-            known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            control: None,
-            control_ready: false,
-            control_serial: None,
-            probe_default_camera: None,
-            probe_modes: Vec::new(),
             camera: String::new(),
             mode: String::new(),
             decoder: "cpu".to_string(),
             daemon_path: process::default_daemon_path(),
             viewer_path: "../scripts/view.sh".to_string(),
-            child: None,
-            state: RunState::Stopped,
-            stop_deadline: None,
-            pending_start: None,
             viewer: None,
             last_error: None,
-            last_config: None,
             resetting: false,
             auto_reset_used: false,
-            pending_restart: None,
-            stats: Stats::default(),
-            stats_at: None,
-            handshake: Handshake::default(),
-            cameras: Vec::new(),
-            modes: Vec::new(),
+            pending_restarts: Vec::new(),
             log: Vec::new(),
             auto_scroll: true,
         };
@@ -282,6 +301,47 @@ impl CamifyApp {
         self.selected_id.is_some() || self.draft.is_some()
     }
 
+    fn runtime(&self, id: u64) -> Option<&SourceRuntime> {
+        self.runtimes.get(&id)
+    }
+
+    fn runtime_mut(&mut self, id: u64) -> Option<&mut SourceRuntime> {
+        self.runtimes.get_mut(&id)
+    }
+
+    fn selected_runtime(&self) -> Option<&SourceRuntime> {
+        self.selected_id.and_then(|id| self.runtimes.get(&id))
+    }
+
+    fn selected_runtime_mut(&mut self) -> Option<&mut SourceRuntime> {
+        self.selected_id.and_then(|id| self.runtimes.get_mut(&id))
+    }
+
+    /// Runtime da fonte, criando um vazio com a porta AOA correta.
+    fn ensure_runtime(&mut self, id: u64) -> &mut SourceRuntime {
+        let port = self
+            .store
+            .source(id)
+            .map(Source::bridge_port)
+            .unwrap_or(5000);
+        self.runtimes
+            .entry(id)
+            .or_insert_with(|| SourceRuntime::new(port))
+    }
+
+    fn selected_state(&self) -> RunState {
+        self.selected_runtime()
+            .map(|runtime| runtime.state)
+            .unwrap_or(RunState::Stopped)
+    }
+
+    /// Fonte ativa = tem controle AOA/probe aberto ou sessão rodando.
+    fn source_active(&self, id: u64) -> bool {
+        self.runtime(id)
+            .map(|runtime| runtime.control.is_some() || runtime.child.is_some())
+            .unwrap_or(false)
+    }
+
     fn active_label(&self) -> String {
         self.active_source()
             .map(Source::label)
@@ -306,7 +366,6 @@ impl CamifyApp {
         self.camera = source.camera.clone();
         self.mode = source.mode.clone();
         self.decoder = source.decoder.clone();
-        self.wifi_probed_host = None;
         self.delete_confirm = None;
         self.save_status = None;
         self.last_error = None;
@@ -450,9 +509,11 @@ impl CamifyApp {
 
         self.persist_store();
         let label = self.active_label();
-        if label != previous_label
-            && (self.child.is_some() || self.control.is_some())
-        {
+        let active = self
+            .selected_runtime()
+            .map(|runtime| runtime.child.is_some() || runtime.control.is_some())
+            .unwrap_or(false);
+        if label != previous_label && active {
             self.push_log(
                 format!(
                     "[gui] a fonte agora se chama {label}; o rótulo do v4l2 é \
@@ -475,103 +536,95 @@ impl CamifyApp {
         self.push_log(format!("[gui] {message}"), LogKind::Warn);
     }
 
-    /// Encerra a sessão/controle da fonte anterior (troca de fonte).
-    fn stop_runtime(&mut self) {
-        self.stop_preview();
-        if self.child.is_some() || self.control.is_some() {
-            self.push_log(
-                "[gui] encerrando a fonte anterior antes de abrir outra…",
-                LogKind::Info,
-            );
-            self.shutdown_all();
-        }
-        self.active_id = None;
-        self.state = RunState::Stopped;
-        self.control_ready = false;
-        self.control_serial = None;
-        self.stop_deadline = None;
-        self.pending_start = None;
-        self.pending_restart = None;
-        self.wifi_probed_host = None;
-        self.clear_capabilities();
-    }
-
     /// Liga/desliga o preview da listagem (um ffmpeg por sessão ativa).
     fn toggle_preview(&mut self) {
         self.preview_enabled = !self.preview_enabled;
         if self.preview_enabled {
-            self.preview_retry_at = None;
+            for runtime in self.runtimes.values_mut() {
+                runtime.preview_retry_at = None;
+            }
             self.push_log("[gui] preview da listagem ativado.", LogKind::Info);
         } else {
-            self.stop_preview();
-            self.preview_retry_at = None;
+            self.stop_all_previews();
             self.push_log("[gui] preview da listagem desativado.", LogKind::Info);
         }
     }
 
-    fn stop_preview(&mut self) {
-        if let Some(mut child) = self.preview_child.take() {
-            let pid = child.id();
-            let _ = process::send_sigterm(pid);
-            shutdown_child(&mut child, 2);
+    fn stop_preview(&mut self, id: u64) {
+        if let Some(runtime) = self.runtimes.get_mut(&id) {
+            if let Some(mut child) = runtime.preview.take() {
+                let pid = child.id();
+                let _ = process::send_sigterm(pid);
+                shutdown_child(&mut child, 2);
+            }
         }
-        self.preview_source = None;
     }
 
-    /// Garante o ffmpeg do preview quando há uma sessão conectada e o
-    /// usuário ligou os previews. Não mexe em nada quando o daemon está
-    /// parado/reconectando.
-    fn ensure_preview(&mut self) {
-        let want = if self.preview_enabled
-            && self.child.is_some()
-            && self.state == RunState::Connected
-        {
-            self.active_id
-        } else {
-            None
-        };
-
-        let Some(id) = want else {
-            if self.preview_child.is_some() {
-                self.stop_preview();
-            }
-            return;
-        };
-
-        if self.preview_child.is_some() {
-            if self.preview_source == Some(id) {
-                return;
-            }
-            self.stop_preview();
+    fn stop_all_previews(&mut self) {
+        let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            self.stop_preview(id);
         }
-        if self
-            .preview_retry_at
-            .map(|at| Instant::now() < at)
-            .unwrap_or(false)
-        {
-            return;
-        }
+    }
 
-        let Some(source) = self.store.source(id).cloned() else {
-            return;
-        };
-        let device = source.v4l2_path();
-        match process::spawn_preview(&device, id, self.tx.clone(), self.ctx.clone()) {
-            Ok(child) => {
-                self.preview_child = Some(child);
-                self.preview_source = Some(id);
-                self.preview_retry_at = None;
-                self.push_log(
-                    format!("[gui] preview: {} ({device})", source.label()),
-                    LogKind::Info,
-                );
+    /// Garante o ffmpeg do preview de cada fonte conectada. Cada fonte tem o
+    /// seu processo; parar/trocar uma não afeta as outras.
+    fn ensure_previews(&mut self) {
+        let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            let (has_child, connected, has_preview, retry) = {
+                let Some(runtime) = self.runtimes.get(&id) else {
+                    continue;
+                };
+                (
+                    runtime.child.is_some(),
+                    runtime.state == RunState::Connected,
+                    runtime.preview.is_some(),
+                    runtime
+                        .preview_retry_at
+                        .map(|at| Instant::now() < at)
+                        .unwrap_or(false),
+                )
+            };
+            let want = self.preview_enabled && has_child && connected;
+
+            if !want {
+                if has_preview {
+                    self.stop_preview(id);
+                }
+                continue;
             }
-            Err(err) => {
-                self.preview_retry_at = Some(Instant::now() + Duration::from_secs(3));
-                self.push_log(
-                    format!("[gui] falha ao abrir o preview de {}: {err}", source.label()),
-                    LogKind::Warn,
-                );
+            if has_preview || retry {
+                continue;
+            }
+            let Some(source) = self.store.source(id).cloned() else {
+                continue;
+            };
+            let device = source.v4l2_path();
+            match process::spawn_preview(&device, id, self.tx.clone(), self.ctx.clone()) {
+                Ok(child) => {
+                    if let Some(runtime) = self.runtimes.get_mut(&id) {
+                        runtime.preview = Some(child);
+                        runtime.preview_retry_at = None;
+                    }
+                    self.push_log(
+                        format!("[gui] preview: {} ({device})", source.label()),
+                        LogKind::Info,
+                    );
+                }
+                Err(err) => {
+                    if let Some(runtime) = self.runtimes.get_mut(&id) {
+                        runtime.preview_retry_at =
+                            Some(Instant::now() + Duration::from_secs(3));
+                    }
+                    self.push_log(
+                        format!(
+                            "[gui] falha ao abrir o preview de {}: {err}",
+                            source.label()
+                        ),
+                        LogKind::Warn,
+                    );
+                }
             }
         }
     }
@@ -588,18 +641,9 @@ impl CamifyApp {
         let Some(source) = self.store.source(id).cloned() else {
             return;
         };
-        let runtime_live = self.active_id == Some(id)
-            && (self.control.is_some() || self.child.is_some());
-        if !runtime_live {
-            self.stop_runtime();
-        }
         self.selected_id = Some(id);
         self.draft = None;
         self.load_working_fields(&source);
-        // Deixa o primeiro resultado da listagem definir o aparelho efetivo:
-        // evita confundir a abertura da fonte com uma troca física e descartar
-        // a câmera/modo salvos.
-        self.known_serial = None;
         self.push_log(
             format!(
                 "[gui] fonte aberta: {} — {} — {}",
@@ -610,9 +654,6 @@ impl CamifyApp {
             LogKind::Info,
         );
 
-        if runtime_live {
-            return;
-        }
         match self.transport {
             Transport::Usb => {
                 if let Some(serial) = self.selected_serial.as_ref() {
@@ -650,8 +691,8 @@ impl CamifyApp {
             );
             return;
         }
-        self.stop_runtime();
         self.selected_id = None;
+        self.draft = None;
 
         let selected_ready = self.selected_serial.as_ref().filter(|serial| {
             self.devices
@@ -698,16 +739,30 @@ impl CamifyApp {
             "[gui] nova fonte: defina o nome e a conexão; o caminho v4l2 é automático.",
             LogKind::Info,
         );
+    }
 
-        if self.transport == Transport::Usb {
-            self.known_serial = self.effective_serial();
+    /// Encerra processos de uma fonte e descarta o runtime.
+    fn stop_source_runtime(&mut self, id: u64) {
+        self.stop_preview(id);
+        let Some(runtime) = self.runtimes.remove(&id) else {
+            return;
+        };
+        if let Some(mut child) = runtime.child {
+            let pid = child.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut child, 3);
+        }
+        if let Some(mut control) = runtime.control {
+            let pid = control.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut control, 10);
         }
     }
 
     /// Volta para a lista de fontes.
     ///
-    /// O stream continua rodando em segundo plano; um controle AOA aberto sem
-    /// transmissão é encerrado para devolver o aparelho ao MTP.
+    /// Os streams continuam rodando em segundo plano; um controle AOA aberto
+    /// sem transmissão é encerrado para devolver o aparelho ao MTP.
     fn back_to_sources(&mut self) {
         if self.draft.is_some() {
             self.push_log("[gui] rascunho de fonte descartado.", LogKind::Info);
@@ -715,13 +770,21 @@ impl CamifyApp {
         }
         self.delete_confirm = None;
         self.save_status = None;
-        if self.child.is_none() && self.control.is_some() {
+        let has_child = self
+            .selected_runtime()
+            .map(|runtime| runtime.child.is_some())
+            .unwrap_or(false);
+        let has_control = self
+            .selected_runtime()
+            .map(|runtime| runtime.control.is_some())
+            .unwrap_or(false);
+        if !has_child && has_control {
             self.disconnect_control();
         }
         self.selected_id = None;
     }
 
-    /// Remove uma fonte (encerrando a sessão, se for a ativa).
+    /// Remove uma fonte (encerrando os processos dela).
     fn delete_source(&mut self, id: u64) {
         if self.resetting {
             return;
@@ -729,14 +792,9 @@ impl CamifyApp {
         let Some(source) = self.store.source(id).cloned() else {
             return;
         };
-        if self.active_id == Some(id) {
-            self.stop_runtime();
-        }
+        self.stop_source_runtime(id);
         self.store.sources.retain(|entry| entry.id != id);
         self.preview_textures.remove(&id);
-        if self.preview_source == Some(id) {
-            self.stop_preview();
-        }
         self.persist_store();
         if self.selected_id == Some(id) {
             self.selected_id = None;
@@ -761,10 +819,12 @@ impl CamifyApp {
         self.refreshing_devices = true;
         self.devices_error = None;
         self.push_log("[gui] consultando dispositivos USB (AOA)…", LogKind::Info);
-        // Sem daemon/controle ativo, libera um aparelho que possa ter ficado
-        // em AOA após um probe interrompido. Nunca mexe no USB com stream ou
-        // controle vivo.
-        let reset_aoa = self.child.is_none() && self.control.is_none();
+        // Nenhum controle/sessão AOA ativo? Só então libera um aparelho que
+        // possa ter ficado em AOA após um probe interrompido.
+        let reset_aoa = !self
+            .runtimes
+            .values()
+            .any(|runtime| runtime.control.is_some() || runtime.child.is_some());
         process::refresh_devices(
             self.daemon_path.trim().to_string(),
             reset_aoa,
@@ -788,11 +848,20 @@ impl CamifyApp {
         } else {
             Some(self.wifi_host.trim().to_string()).filter(|value| !value.is_empty())
         };
+        let port = if usb {
+            self.selected_id
+                .and_then(|id| self.store.source(id))
+                .map(Source::bridge_port)
+                .unwrap_or(5000)
+        } else {
+            WIFI_PORT
+        };
 
         DaemonConfig {
             binary: self.daemon_path.trim().to_string(),
             serial,
             host,
+            port,
             // O caminho v4l2 é sempre automático: vem da fonte aberta.
             v4l2: self.active_v4l2_path(),
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
@@ -803,142 +872,19 @@ impl CamifyApp {
         }
     }
 
-    /// Serial que o daemon usaria agora.
-    ///
-    /// Uma fonte salva aponta para um serial específico: se ele não estiver
-    /// pronto (desconectado), não troca sozinho para outro aparelho — isso
-    /// quebraria a conexão lembrada. Só o modo "Automático" (serial `None`)
-    /// cai no primeiro aparelho pronto.
-    fn effective_serial(&self) -> Option<String> {
-        let ready = self.devices.iter().filter(|device| device.ready());
-        if let Some(serial) = self.selected_serial.as_ref() {
-            let found = ready
-                .filter(|device| &device.serial == serial)
-                .map(|device| device.serial.clone())
-                .next();
-            return found;
-        }
-        self.devices
-            .iter()
-            .find(|device| device.ready())
-            .map(|device| device.serial.clone())
-    }
-
-    /// Registra o aparelho efetivo atual e, se mudou, invalida o estado
-    /// específico do aparelho anterior (modos/handshake/modo escolhido).
-    fn note_effective_device(&mut self) {
-        if self.transport != Transport::Usb {
-            return;
-        }
-        let Some(current) = self.effective_serial() else {
-            // Lista vazia: mantém o último serial conhecido para não tratar
-            // um sumiço momentâneo do USB como troca de aparelho.
-            return;
-        };
-        let previous = self.known_serial.replace(current.clone());
-        if previous.as_deref() == Some(current.as_str()) {
-            return;
-        }
-        if previous.is_none() {
-            // Primeira observação desta tela/fonte: só registra o aparelho.
-            // A conexão AOA é sempre explícita (botão Conectar).
-            return;
-        }
-        self.on_device_changed(previous, current);
-    }
-
-    /// Chamado quando o aparelho efetivo muda (troca física ou seleção
-    /// manual). Modos, handshake e o modo escolhido são específicos do
-    /// aparelho: descarta tudo. Não abre o controle AOA sozinho; a nova
-    /// consulta acontece ao clicar em Conectar.
-    fn on_device_changed(&mut self, previous: Option<String>, current: String) {
-        if self.transport != Transport::Usb {
-            return;
-        }
-        if self.resetting {
-            // O reset vai reiniciar o daemon: aponta o reinício para o
-            // aparelho atual em vez do antigo.
-            if let Some(config) = self.pending_restart.as_mut() {
-                config.serial = Some(current);
-                config.mode = None;
-            }
-            return;
-        }
-
-        if self.control.is_some() || self.child.is_some() {
-            self.push_log(
-                "[gui] dispositivo mudou com controle/stream ativo; clique em Desconectar.",
-                LogKind::Warn,
-            );
-            return;
-        }
-
-        self.probe_default_camera = None;
-        self.probe_modes.clear();
-
-        let had_session = !self.modes.is_empty()
-            || !self.cameras.is_empty()
-            || !self.handshake.mode.is_empty()
-            || self.child.is_some()
-            || !self.camera.trim().is_empty()
-            || !self.mode.trim().is_empty();
-        if had_session {
-            let name = previous
-                .as_deref()
-                .unwrap_or("nenhum aparelho")
-                .to_string();
-            self.push_log(
-                format!(
-                    "[gui] dispositivo efetivo mudou: {name} → {current}; descartando modos do aparelho anterior."
-                ),
-                LogKind::Warn,
-            );
-
-            self.modes.clear();
-            self.cameras.clear();
-            self.handshake.clear();
-            self.stats = Stats::default();
-            self.stats_at = None;
-            self.last_error = None;
-            if !self.camera.trim().is_empty() {
-                self.push_log(
-                    "[gui] câmera selecionada limpa (o id é específico do aparelho).",
-                    LogKind::Info,
-                );
-                self.camera.clear();
-            }
-            if !self.mode.trim().is_empty() {
-                self.push_log(
-                    "[gui] modo selecionado limpo (o token é específico do aparelho).",
-                    LogKind::Info,
-                );
-                self.mode.clear();
-            }
-
-            if self.child.is_some()
-                && self.stop_deadline.is_none()
-                && self.state != RunState::Stopping
-            {
-                let config = self.current_config();
-                self.push_log(
-                    "[gui] reiniciando o camifyd para carregar os modos do novo aparelho…",
-                    LogKind::Info,
-                );
-                self.restart_with_config(config);
-            }
-        }
-    }
-
-    /// Modos da câmera selecionada segundo o último probe. Com o seletor em
-    /// "Automático", usa a câmera padrão informada pelo app.
+    /// Modos da câmera selecionada segundo o último probe da fonte aberta.
     fn modes_for_selection(&self) -> Vec<String> {
+        let Some(runtime) = self.selected_runtime() else {
+            return Vec::new();
+        };
         let id = if self.camera.trim().is_empty() {
-            self.probe_default_camera.clone()
+            runtime.probe_default_camera.clone()
         } else {
             Some(self.camera.trim().to_string())
         };
         id.and_then(|id| {
-            self.probe_modes
+            runtime
+                .probe_modes
                 .iter()
                 .find(|(camera, _)| camera == &id)
                 .map(|(_, modes)| modes.clone())
@@ -946,80 +892,142 @@ impl CamifyApp {
         .unwrap_or_default()
     }
 
-    /// Sobe o controle AOA persistente do aparelho efetivo.
+    /// Modos de uma fonte específica (para reinícios em segundo plano).
+    fn modes_for_source(&self, id: u64, camera: &str) -> Vec<String> {
+        let Some(runtime) = self.runtime(id) else {
+            return Vec::new();
+        };
+        let camera = if camera.trim().is_empty() {
+            runtime.probe_default_camera.clone()
+        } else {
+            Some(camera.trim().to_string())
+        };
+        camera
+            .and_then(|camera| {
+                runtime
+                    .probe_modes
+                    .iter()
+                    .find(|(entry, _)| entry == &camera)
+                    .map(|(_, modes)| modes.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Sobe o controle AOA persistente da fonte aberta.
     fn ensure_control(&mut self) {
-        if !self.editor_open()
-            || self.transport != Transport::Usb
-            || self.control.is_some()
-            || self.child.is_some()
-            || self.resetting
-        {
+        let Some(id) = self.selected_id else {
+            self.push_log(
+                "[gui] salve a fonte antes de conectar ao controle AOA.",
+                LogKind::Warn,
+            );
+            return;
+        };
+        if self.transport != Transport::Usb || self.resetting {
             return;
         }
         if self.daemon_path.trim().is_empty() {
             return;
         }
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.control.is_some() || runtime.child.is_some())
+            .unwrap_or(false)
+        {
+            return;
+        }
         let serial = self
-            .effective_serial()
-            .or_else(|| self.selected_serial.clone());
+            .selected_serial
+            .as_ref()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let Some(serial) = serial else {
             self.push_log(
-                "[gui] aparelho USB da fonte não encontrado; conecte o cabo e clique em Atualizar.",
+                "[gui] selecione um aparelho USB antes de conectar.",
                 LogKind::Warn,
             );
             return;
         };
 
-        self.cameras.clear();
-        self.modes.clear();
-        self.probe_modes.clear();
-        self.probe_default_camera = None;
-        self.control_ready = false;
-        self.control_serial = Some(serial.clone());
-        self.active_id = self.selected_id;
-        self.state = RunState::Starting;
+        let port = self.store.source(id).map(Source::bridge_port).unwrap_or(5000);
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let binary = self.daemon_path.trim().to_string();
+        let cwd = self.desktop_dir.clone();
+
+        let runtime = self.ensure_runtime(id);
+        runtime.clear_probe();
+        runtime.control_ready = false;
+        runtime.control_serial = Some(serial.clone());
+        runtime.control_port = port;
+        runtime.state = RunState::Starting;
+        runtime.generation = runtime.generation.wrapping_add(1);
+        let generation = runtime.generation;
+
         self.last_error = None;
         self.push_log(
-            format!("[gui] conectando ao {serial} (controle AOA persistente)…"),
+            format!("[gui] conectando ao {serial} (controle AOA na porta {port})…"),
             LogKind::Info,
         );
 
         match process::spawn_control(
-            self.daemon_path.trim(),
+            &binary,
             Some(&serial),
-            &self.desktop_dir,
-            self.tx.clone(),
-            self.ctx.clone(),
+            port,
+            id,
+            generation,
+            &cwd,
+            tx,
+            ctx,
         ) {
             Ok(child) => {
                 let pid = child.id();
-                self.control = Some(child);
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.control = Some(child);
+                }
                 self.push_log(
                     format!("[gui] controle iniciado (pid {pid}); aguardando o probe…"),
                     LogKind::Info,
                 );
             }
             Err(err) => {
-                self.state = RunState::Stopped;
-                self.control_serial = None;
-                self.active_id = None;
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.state = RunState::Stopped;
+                    runtime.control_serial = None;
+                }
                 self.last_error = Some(format!("falha ao iniciar o controle: {err}"));
                 self.push_log(format!("[gui] falha ao iniciar o controle: {err}"), LogKind::Error);
             }
         }
     }
 
-    /// Encerra a sessão (se houver) e o controle; o controle reseta o USB.
+    /// Encerra a sessão e o controle da fonte aberta.
     fn disconnect_control(&mut self) {
         if self.resetting {
             return;
         }
-        self.stop_preview();
+        let Some(id) = self.selected_id else {
+            return;
+        };
         if self.transport == Transport::Wifi {
             self.disconnect_wifi();
             return;
         }
-        if let Some(mut session) = self.child.take() {
+
+        self.stop_preview(id);
+        let (session, control) = match self.runtime_mut(id) {
+            Some(runtime) => {
+                runtime.stop_deadline = None;
+                runtime.pending_start = None;
+                runtime.control_ready = false;
+                runtime.control_serial = None;
+                runtime.state = RunState::Stopped;
+                runtime.clear_probe();
+                (runtime.child.take(), runtime.control.take())
+            }
+            None => return,
+        };
+
+        if let Some(mut session) = session {
             let pid = session.id();
             let _ = process::send_sigterm(pid);
             self.push_log(
@@ -1028,11 +1036,7 @@ impl CamifyApp {
             );
             shutdown_child(&mut session, 6);
         }
-        self.child = None;
-        self.stop_deadline = None;
-        self.pending_start = None;
-
-        if let Some(mut control) = self.control.take() {
+        if let Some(mut control) = control {
             let pid = control.id();
             let _ = process::send_sigterm(pid);
             self.push_log(
@@ -1041,52 +1045,29 @@ impl CamifyApp {
             );
             shutdown_child(&mut control, 10);
         }
-        self.control_ready = false;
-        self.control_serial = None;
-        self.active_id = None;
-        self.state = RunState::Stopped;
-        self.cameras.clear();
-        self.modes.clear();
-        self.probe_modes.clear();
-        self.probe_default_camera = None;
-        self.handshake.clear();
-        self.stats = Stats::default();
-        self.stats_at = None;
         self.refresh_devices();
     }
 
-    /// Estado ocioso coerente com o transporte atual.
-    fn idle_state(&self) -> RunState {
-        match self.transport {
-            Transport::Usb if self.control.is_some() => RunState::Ready,
-            Transport::Wifi if self.control_ready => RunState::Ready,
-            _ => RunState::Stopped,
-        }
-    }
-
-    /// Descarta câmeras/modos/handshake do aparelho anterior.
-    fn clear_capabilities(&mut self) {
-        self.clear_probe();
-        self.camera.clear();
-        self.mode.clear();
-    }
-
-    /// Descarta só as capacidades do probe, preservando a câmera/modo
-    /// escolhidos (configurações salvas da fonte).
-    fn clear_probe(&mut self) {
-        self.cameras.clear();
-        self.modes.clear();
-        self.probe_modes.clear();
-        self.probe_default_camera = None;
-        self.handshake.clear();
-        self.stats = Stats::default();
-        self.stats_at = None;
-    }
-
-    /// Encerra sessão/probe do Wi-Fi. Não mexe no USB.
+    /// Encerra sessão/probe do Wi-Fi da fonte aberta. Não mexe no USB.
     fn disconnect_wifi(&mut self) {
-        self.stop_preview();
-        if let Some(mut session) = self.child.take() {
+        let Some(id) = self.selected_id else {
+            return;
+        };
+        self.stop_preview(id);
+        let (session, probe) = match self.runtime_mut(id) {
+            Some(runtime) => {
+                runtime.stop_deadline = None;
+                runtime.pending_start = None;
+                runtime.control_ready = false;
+                runtime.control_serial = None;
+                runtime.state = RunState::Stopped;
+                runtime.clear_probe();
+                (runtime.child.take(), runtime.control.take())
+            }
+            None => return,
+        };
+
+        if let Some(mut session) = session {
             let pid = session.id();
             let _ = process::send_sigterm(pid);
             self.push_log(
@@ -1095,11 +1076,7 @@ impl CamifyApp {
             );
             shutdown_child(&mut session, 6);
         }
-        self.child = None;
-        self.stop_deadline = None;
-        self.pending_start = None;
-
-        if let Some(mut probe) = self.control.take() {
+        if let Some(mut probe) = probe {
             let pid = probe.id();
             let _ = process::send_sigterm(pid);
             self.push_log(
@@ -1108,21 +1085,25 @@ impl CamifyApp {
             );
             shutdown_child(&mut probe, 6);
         }
-        self.control_ready = false;
-        self.control_serial = None;
-        self.wifi_probed_host = None;
-        self.active_id = None;
-        self.clear_probe();
-        self.state = RunState::Stopped;
         self.push_log("[gui] Wi-Fi desconectado.", LogKind::Info);
     }
 
     /// Consulta as capacidades do app via Wi-Fi (`camifyd --probe --host`).
     fn connect_wifi(&mut self) {
-        if self.transport != Transport::Wifi
-            || self.control.is_some()
-            || self.child.is_some()
-            || self.resetting
+        let Some(id) = self.selected_id else {
+            self.push_log(
+                "[gui] salve a fonte antes de consultar o app pelo Wi-Fi.",
+                LogKind::Warn,
+            );
+            return;
+        };
+        if self.transport != Transport::Wifi || self.resetting {
+            return;
+        }
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.control.is_some() || runtime.child.is_some())
+            .unwrap_or(false)
         {
             return;
         }
@@ -1138,11 +1119,20 @@ impl CamifyApp {
             return;
         }
 
-        self.clear_probe();
-        self.control_ready = false;
-        self.control_serial = None;
-        self.wifi_probed_host = None;
-        self.state = RunState::Starting;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let binary = self.daemon_path.trim().to_string();
+        let cwd = self.desktop_dir.clone();
+
+        let runtime = self.ensure_runtime(id);
+        runtime.clear_probe();
+        runtime.control_ready = false;
+        runtime.control_serial = None;
+        runtime.probed_host = host.clone();
+        runtime.state = RunState::Starting;
+        runtime.generation = runtime.generation.wrapping_add(1);
+        let generation = runtime.generation;
+
         self.last_error = None;
         self.push_log(
             format!("[gui] consultando capacidades em {host}:{WIFI_PORT} (Wi-Fi)…"),
@@ -1150,24 +1140,29 @@ impl CamifyApp {
         );
 
         match process::spawn_wifi_probe(
-            self.daemon_path.trim(),
+            &binary,
             &host,
             WIFI_PORT,
-            &self.desktop_dir,
-            self.tx.clone(),
-            self.ctx.clone(),
+            id,
+            generation,
+            &cwd,
+            tx,
+            ctx,
         ) {
             Ok(child) => {
                 let pid = child.id();
-                self.control = Some(child);
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.control = Some(child);
+                }
                 self.push_log(
                     format!("[gui] probe Wi-Fi iniciado (pid {pid}); aguardando o handshake…"),
                     LogKind::Info,
                 );
             }
             Err(err) => {
-                self.state = RunState::Stopped;
-                self.active_id = None;
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.state = RunState::Stopped;
+                }
                 self.last_error = Some(format!("falha ao iniciar o probe Wi-Fi: {err}"));
                 self.push_log(
                     format!("[gui] falha ao iniciar o probe Wi-Fi: {err}"),
@@ -1177,21 +1172,32 @@ impl CamifyApp {
         }
     }
 
-    /// Troca entre USB e Wi-Fi: limpa o estado específico do transporte.
+    /// Troca entre USB e Wi-Fi na fonte aberta.
     fn on_transport_changed(&mut self) {
-        if self.control.is_some() || self.child.is_some() || self.resetting {
+        let Some(id) = self.selected_id else {
+            return;
+        };
+        let locked = self.resetting
+            || self
+                .runtime(id)
+                .map(|runtime| runtime.control.is_some() || runtime.child.is_some())
+                .unwrap_or(false);
+        if locked {
             return;
         }
-        self.clear_capabilities();
-        self.control_ready = false;
-        self.control_serial = None;
-        self.wifi_probed_host = None;
+        if let Some(runtime) = self.runtime_mut(id) {
+            runtime.control_ready = false;
+            runtime.control_serial = None;
+            runtime.probed_host.clear();
+            runtime.state = RunState::Stopped;
+            runtime.clear_probe();
+        }
+        self.camera.clear();
+        self.mode.clear();
         self.last_error = None;
-        self.state = RunState::Stopped;
 
         match self.transport {
             Transport::Usb => {
-                self.known_serial = None;
                 self.push_log(
                     "[gui] transporte USB (AOA) selecionado. Consultando aparelhos…",
                     LogKind::Info,
@@ -1213,97 +1219,165 @@ impl CamifyApp {
         }
     }
 
-    /// O IP mudou: a consulta anterior não vale mais.
+    /// O IP mudou: a consulta anterior da fonte aberta não vale mais.
     fn on_wifi_host_changed(&mut self) {
+        let Some(id) = self.selected_id else {
+            return;
+        };
         let host = self.wifi_host.trim().to_string();
-        if self.wifi_probed_host.as_deref() == Some(host.as_str()) {
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.probed_host == host)
+            .unwrap_or(false)
+        {
             return;
         }
-        self.control_ready = false;
-        self.control_serial = None;
-        self.wifi_probed_host = None;
-        self.active_id = None;
-        self.clear_probe();
-        if self.state == RunState::Ready {
-            self.state = RunState::Stopped;
+        if let Some(runtime) = self.runtime_mut(id) {
+            runtime.control_ready = false;
+            runtime.control_serial = None;
+            runtime.probed_host.clear();
+            runtime.clear_probe();
+            if runtime.state == RunState::Ready {
+                runtime.state = RunState::Stopped;
+            }
         }
     }
 
     /// Linha do `camifyd --control` (AOA) ou do `--probe --host` (Wi-Fi):
-    /// capacidades e estado do link.
-    fn on_control_line(&mut self, text: &str, stderr: bool) {
-        if let Some(model) = parse_device_name_line(text) {
-            if self.transport == Transport::Wifi {
-                let host = self.wifi_host.trim().to_string();
+    /// capacidades e estado do link de uma fonte.
+    fn on_control_line(&mut self, source: u64, generation: u64, text: &str, stderr: bool) {
+        let label = self
+            .store
+            .source(source)
+            .map(Source::label)
+            .unwrap_or_else(|| format!("fonte {source}"));
+        let is_wifi = self
+            .store
+            .source(source)
+            .map(|entry| entry.transport == Transport::Wifi)
+            .unwrap_or(false);
+
+        if is_wifi {
+            if let Some(model) = parse_device_name_line(text) {
+                let host = self
+                    .store
+                    .source(source)
+                    .map(|entry| entry.host.clone())
+                    .unwrap_or_default();
                 if self.store.remember_wifi(&host, &model) {
                     self.persist_store();
                 }
             }
         }
-        if let Some(cameras) = parse_cameras_line(text) {
-            if self.cameras != cameras {
-                let names = cameras
-                    .iter()
-                    .map(|camera| format!("{} (id {})", camera.label, camera.id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.push_log(
-                    format!("[gui] controle: câmeras do aparelho: {names}"),
-                    LogKind::Info,
-                );
+
+        let mut cameras_changed = false;
+        let mut ready = false;
+        {
+            let Some(runtime) = self.runtimes.get_mut(&source) else {
+                return;
+            };
+            if runtime.generation != generation {
+                return;
             }
-            self.cameras = cameras;
-        }
-        if let Some((id, modes)) = parse_camera_modes_line(text) {
-            if let Some(entry) = self.probe_modes.iter_mut().find(|(camera, _)| camera == &id) {
-                entry.1 = modes;
-            } else {
-                self.probe_modes.push((id, modes));
+            if let Some(cameras) = parse_cameras_line(text) {
+                cameras_changed = runtime.cameras != cameras;
+                runtime.cameras = cameras;
             }
-        }
-        if let Some(modes) = parse_modes_line(text) {
-            self.modes = modes;
-        }
-        if let Some(id) = parse_default_camera_line(text) {
-            self.probe_default_camera = Some(id);
+            if let Some((camera, modes)) = parse_camera_modes_line(text) {
+                if let Some(entry) = runtime
+                    .probe_modes
+                    .iter_mut()
+                    .find(|(entry, _)| entry == &camera)
+                {
+                    entry.1 = modes;
+                } else {
+                    runtime.probe_modes.push((camera, modes));
+                }
+            }
+            if let Some(modes) = parse_modes_line(text) {
+                runtime.modes = modes;
+            }
+            if let Some(camera) = parse_default_camera_line(text) {
+                runtime.probe_default_camera = Some(camera);
+            }
+            if text.trim().contains("controle pronto") {
+                ready = true;
+                runtime.control_ready = true;
+                if runtime.state == RunState::Starting {
+                    runtime.state = RunState::Ready;
+                }
+            }
         }
 
-        let trimmed = text.trim();
-        if trimmed.contains("controle pronto") {
-            self.control_ready = true;
-            self.active_id = self.selected_id;
-            if self.state == RunState::Starting {
-                self.state = RunState::Ready;
+        if cameras_changed {
+            let names = self
+                .runtime(source)
+                .map(|runtime| {
+                    runtime
+                        .cameras
+                        .iter()
+                        .map(|camera| format!("{} (id {})", camera.label, camera.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            self.push_log(
+                format!("[gui] {label}: câmeras do aparelho: {names}"),
+                LogKind::Info,
+            );
+        }
+
+        if ready {
+            let camera = if self.selected_id == Some(source) {
+                self.camera.trim().to_string()
+            } else {
+                self.store
+                    .source(source)
+                    .map(|entry| entry.camera.clone())
+                    .unwrap_or_default()
+            };
+            let modes = self.modes_for_source(source, &camera);
+            let (camera_count, mode_count, default_camera) = self
+                .runtime(source)
+                .map(|runtime| {
+                    let mode_count = runtime
+                        .probe_modes
+                        .iter()
+                        .map(|(_, modes)| modes.len())
+                        .sum::<usize>();
+                    (
+                        runtime.cameras.len(),
+                        mode_count,
+                        runtime.probe_default_camera.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or((0, 0, String::new()));
+            if let Some(runtime) = self.runtime_mut(source) {
+                if !modes.is_empty() {
+                    runtime.modes = modes;
+                }
             }
-            let selected = self.modes_for_selection();
-            if !selected.is_empty() {
-                self.modes = selected;
-            }
-            let mode_count = self
-                .probe_modes
-                .iter()
-                .map(|(_, modes)| modes.len())
-                .sum::<usize>();
             self.push_log(
                 format!(
-                    "[gui] controle AOA pronto: {} câmera(s), {} modo(s); câmera padrão {}.",
-                    self.cameras.len(),
-                    mode_count,
-                    self.probe_default_camera.as_deref().unwrap_or("?")
+                    "[gui] {label}: controle AOA pronto: {camera_count} câmera(s), \
+                     {mode_count} modo(s); câmera padrão {default_camera}."
                 ),
                 LogKind::Info,
             );
-        } else if trimmed.starts_with('[')
+        } else if text.trim().starts_with('[')
             || stderr
-            || trimmed.contains("falha")
-            || trimmed.contains("erro")
+            || text.contains("falha")
+            || text.contains("erro")
         {
-            self.push_log(text, classify_line(text, stderr));
+            self.push_log(
+                format!("[{label}] {text}"),
+                classify_line(text, stderr),
+            );
         }
     }
 
     fn start_daemon(&mut self) {
-        if self.child.is_some() || self.resetting {
+        if self.resetting {
             return;
         }
         if self.active_source().is_none() {
@@ -1314,7 +1388,21 @@ impl CamifyApp {
         if !self.save_current_source(false) {
             return;
         }
-        if !self.control_ready {
+        let Some(id) = self.selected_id else {
+            return;
+        };
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.child.is_some())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if !self
+            .runtime(id)
+            .map(|runtime| runtime.control_ready)
+            .unwrap_or(false)
+        {
             self.push_log(
                 match self.transport {
                     Transport::Usb => {
@@ -1344,140 +1432,178 @@ impl CamifyApp {
                 ),
                 LogKind::Info,
             );
-            self.begin_reset(Some(config), false);
+            self.begin_reset(Some((id, config)), false);
             return;
         }
 
-        self.start_with_config(config);
+        self.start_config_for(id, config);
     }
 
-    /// Inicia o daemon com uma configuração já resolvida.
-    ///
-    /// Também é usado pelo reset do v4l2 para reiniciar com a mesma
-    /// configuração que estava rodando. Não mexe no `auto_reset_used`.
-    fn start_with_config(&mut self, config: DaemonConfig) {
-        if self.child.is_some() || self.resetting {
+    /// Inicia a sessão de uma fonte específica, sem depender da fonte aberta.
+    fn start_config_for(&mut self, id: u64, config: DaemonConfig) {
+        if self.resetting {
             return;
         }
-
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.child.is_some())
+            .unwrap_or(false)
+        {
+            return;
+        }
         if config.v4l2.is_empty() {
             self.last_error =
                 Some("o caminho v4l2 automático da fonte ficou vazio".to_string());
             self.push_log("[gui] caminho v4l2 automático vazio", LogKind::Error);
             return;
         }
-
-        if config.attach && !self.control_ready {
+        if config.attach
+            && !self
+                .runtime(id)
+                .map(|runtime| runtime.control_ready)
+                .unwrap_or(false)
+        {
             self.push_log(
                 "[gui] sessão sem controle AOA pronto; aguarde o controle.",
                 LogKind::Warn,
             );
             return;
         }
-        if config.host.is_none() && config.serial.is_none() {
-            self.push_log(
-                "[gui] nenhum dispositivo selecionado; o controle vai usar o primeiro aparelho USB",
-                LogKind::Warn,
-            );
-        }
+
+        let label = self
+            .store
+            .source(id)
+            .map(Source::label)
+            .unwrap_or_else(|| format!("fonte {id}"));
+        let stored_camera = self
+            .store
+            .source(id)
+            .map(|source| source.camera.clone())
+            .unwrap_or_default();
+        let modes = self.modes_for_source(id, &stored_camera);
 
         self.push_log(
-            format!("[gui] iniciando: {}", config.command_line()),
+            format!("[gui] {label}: iniciando: {}", config.command_line()),
             LogKind::Info,
         );
 
-        match process::spawn_daemon(
-            &config,
-            &self.desktop_dir,
-            self.tx.clone(),
-            self.ctx.clone(),
-        ) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let cwd = self.desktop_dir.clone();
+        let runtime = self.ensure_runtime(id);
+        runtime.generation = runtime.generation.wrapping_add(1);
+        let generation = runtime.generation;
+
+        match process::spawn_daemon(&config, id, generation, &cwd, tx, ctx) {
             Ok(child) => {
                 let pid = child.id();
-                self.child = Some(child);
-                self.last_config = Some(config);
-                self.active_id = self.selected_id;
-                self.state = RunState::Starting;
-                self.stop_deadline = None;
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.child = Some(child);
+                    runtime.last_config = Some(config);
+                    runtime.state = RunState::Starting;
+                    runtime.stop_deadline = None;
+                    runtime.pending_start = None;
+                    runtime.stats = Stats::default();
+                    runtime.stats_at = None;
+                    runtime.handshake.clear();
+                    if !modes.is_empty() {
+                        runtime.modes = modes;
+                    }
+                }
                 self.last_error = None;
-                self.stats = Stats::default();
-                self.stats_at = None;
-                self.handshake.clear();
-                self.modes.clear();
-                // Mantém a dropdown populada até o handshake da sessão chegar.
-                self.modes = self.modes_for_selection();
                 self.push_log(
-                    format!("[gui] camifyd iniciado (pid {pid})"),
+                    format!("[gui] {label}: camifyd iniciado (pid {pid})"),
                     LogKind::Info,
                 );
             }
             Err(err) => {
-                self.state = RunState::Stopped;
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.state = RunState::Stopped;
+                }
                 self.last_error = Some(format!("falha ao iniciar o camifyd: {err}"));
                 self.push_log(
-                    format!(
-                        "[gui] falha ao iniciar `{}`: {err}",
-                        config.binary
-                    ),
+                    format!("[gui] {label}: falha ao iniciar `{}`: {err}", config.binary),
                     LogKind::Error,
                 );
             }
         }
     }
 
-    /// Para o daemon atual (se houver) e inicia outro com a configuração
-    /// dada assim que o processo anterior terminar. Usado na troca de
-    /// aparelho, sem envolver o reset do v4l2.
+    /// Para a sessão atual e inicia outra configuração quando ela sair.
     fn restart_with_config(&mut self, config: DaemonConfig) {
-        if self.child.is_none() {
+        let Some(id) = self.selected_id else {
+            return;
+        };
+        let has_child = self
+            .runtime(id)
+            .map(|runtime| runtime.child.is_some())
+            .unwrap_or(false);
+        if !has_child {
             if !self.resetting {
-                self.start_with_config(config);
+                self.start_config_for(id, config);
             }
             return;
         }
-        if self.stop_deadline.is_none() && self.state != RunState::Stopping {
+        let can_stop = self
+            .runtime(id)
+            .map(|runtime| {
+                runtime.stop_deadline.is_none() && runtime.state != RunState::Stopping
+            })
+            .unwrap_or(false);
+        if can_stop {
             self.stop_daemon();
         }
-        self.pending_start = Some(config);
+        if let Some(runtime) = self.runtime_mut(id) {
+            runtime.pending_start = Some(config);
+        }
     }
 
-    /// Para o daemon/viewer e recarrega o módulo v4l2loopback via pkexec.
-    ///
-    /// `restart` é a configuração que volta a rodar quando o módulo estiver
-    /// pronto (pré-Start, troca de nome/rótulo ou reset manual com stream
-    /// ativo). `automatic == true` só é aceito uma vez por Start e exige um
-    /// daemon da própria GUI em execução.
-    fn begin_reset(&mut self, restart: Option<DaemonConfig>, automatic: bool) {
+    /// Para todas as sessões/viewers e recarrega o módulo v4l2loopback via
+    /// pkexec, preservando as fontes que estavam rodando para reiniciá-las.
+    fn begin_reset(&mut self, extra: Option<(u64, DaemonConfig)>, automatic: bool) {
         if self.resetting {
             return;
         }
-        if automatic && (self.auto_reset_used || self.child.is_none()) {
+        let any_child = self
+            .runtimes
+            .values()
+            .any(|runtime| runtime.child.is_some());
+        if automatic && (self.auto_reset_used || !any_child) {
             return;
         }
 
-        let was_running = self.child.is_some()
-            && self.stop_deadline.is_none()
-            && self.state != RunState::Stopping;
-        let pending = restart.or_else(|| {
-            if was_running {
-                Some(
-                    self.last_config
-                        .clone()
-                        .unwrap_or_else(|| self.current_config()),
-                )
-            } else {
-                None
+        let mut pending: Vec<(u64, DaemonConfig)> = Vec::new();
+        let mut children: Vec<Child> = Vec::new();
+        for (id, runtime) in self.runtimes.iter_mut() {
+            runtime.stop_deadline = None;
+            runtime.pending_start = None;
+            runtime.state = RunState::Stopped;
+            if let Some(child) = runtime.child.take() {
+                if let Some(config) = runtime.last_config.clone() {
+                    pending.push((*id, config));
+                }
+                children.push(child);
             }
-        });
+        }
+        self.stop_all_previews();
+
+        if let Some((id, config)) = extra {
+            if !pending.iter().any(|(pending_id, _)| *pending_id == id) {
+                pending.push((id, config));
+            }
+        }
 
         if automatic {
             self.push_log(
                 "[gui] VIDIOC_S_FMT falhou; reset automático do v4l2 (uma vez por Start).",
                 LogKind::Warn,
             );
-        } else if pending.is_some() && was_running {
+        } else if !pending.is_empty() {
             self.push_log(
-                "[gui] reset do v4l2 solicitado; a fonte é reiniciada depois.",
+                format!(
+                    "[gui] reset do v4l2; {} sessão(ões) serão reiniciadas depois.",
+                    pending.len()
+                ),
                 LogKind::Info,
             );
         } else {
@@ -1486,23 +1612,13 @@ impl CamifyApp {
 
         // Qualquer reset consome a tentativa automática desta execução.
         self.auto_reset_used = true;
-        self.pending_start = None;
-        self.pending_restart = pending;
-        self.stop_deadline = None;
+        self.pending_restarts = pending;
         self.resetting = true;
-        self.state = RunState::Resetting;
-        self.stop_preview();
         self.last_error = None;
-        self.stats = Stats::default();
-        self.stats_at = None;
-        self.handshake.clear();
-        self.modes.clear();
-        self.modes = self.modes_for_selection();
 
-        let daemon = self.child.take();
         let viewer = self.viewer.take();
 
-        if let Some(child) = daemon.as_ref() {
+        for child in &children {
             let pid = child.id();
             let sent = process::send_sigterm(pid);
             self.push_log(
@@ -1524,7 +1640,7 @@ impl CamifyApp {
                 if sent { LogKind::Info } else { LogKind::Warn },
             );
         }
-        if daemon.is_none() && viewer.is_none() {
+        if children.is_empty() && viewer.is_none() {
             self.push_log(
                 "[gui] reset v4l2 sem daemon/viewer ativos; liberando o dispositivo.",
                 LogKind::Info,
@@ -1551,39 +1667,53 @@ impl CamifyApp {
         );
 
         let script = sources::v4l2_module_script(&self.store.sources);
-        process::reset_v4l2_async(script, daemon, viewer, self.tx.clone(), self.ctx.clone());
+        process::reset_v4l2_async(script, children, viewer, self.tx.clone(), self.ctx.clone());
     }
 
-    fn maybe_auto_reset(&mut self, text: &str) {
-        if self.resetting
-            || self.auto_reset_used
-            || self.child.is_none()
-            || self.stop_deadline.is_some()
-            || self.state == RunState::Stopping
-        {
+    fn maybe_auto_reset(&mut self, source: u64, text: &str) {
+        if self.resetting || self.auto_reset_used {
             return;
         }
-        if is_s_fmt_error(text) {
+        let running = self
+            .runtime(source)
+            .map(|runtime| {
+                runtime.child.is_some()
+                    && runtime.stop_deadline.is_none()
+                    && runtime.state != RunState::Stopping
+            })
+            .unwrap_or(false);
+        if running && is_s_fmt_error(text) {
             self.begin_reset(None, true);
         }
     }
 
     fn stop_daemon(&mut self) {
-        if self.resetting || self.stop_deadline.is_some() {
-            return;
-        }
-        // Um Stop explícito cancela qualquer reinício pendente (troca de
-        // aparelho); o restart_with_config define o dele depois.
-        self.pending_start = None;
-        let Some(child) = self.child.as_ref() else {
-            self.state = RunState::Stopped;
+        let Some(id) = self.selected_id else {
             return;
         };
+        if self.resetting {
+            return;
+        }
+        let pid = {
+            let Some(runtime) = self.runtime_mut(id) else {
+                return;
+            };
+            if runtime.stop_deadline.is_some() {
+                return;
+            }
+            // Um Stop explícito cancela qualquer reinício pendente.
+            runtime.pending_start = None;
+            let Some(child) = runtime.child.as_ref() else {
+                runtime.state = RunState::Stopped;
+                return;
+            };
+            let pid = child.id();
+            runtime.state = RunState::Stopping;
+            runtime.stop_deadline = Some(Instant::now() + Duration::from_secs(5));
+            pid
+        };
 
-        let pid = child.id();
         let sent = process::send_sigterm(pid);
-        self.state = RunState::Stopping;
-        self.stop_deadline = Some(Instant::now() + Duration::from_secs(5));
         if sent {
             self.push_log(
                 format!("[gui] SIGTERM enviado ao camifyd (pid {pid})"),
@@ -1595,6 +1725,7 @@ impl CamifyApp {
                 LogKind::Warn,
             );
         }
+        self.stop_preview(id);
     }
 
     fn open_viewer(&mut self) {
@@ -1649,10 +1780,27 @@ impl CamifyApp {
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::DaemonLine { text, stderr } => {
+                Event::DaemonLine {
+                    source,
+                    generation,
+                    text,
+                    stderr,
+                } => {
+                    let current = self
+                        .runtime(source)
+                        .map(|runtime| runtime.generation)
+                        .unwrap_or(0);
+                    if current != generation {
+                        continue;
+                    }
+                    let label = self
+                        .store
+                        .source(source)
+                        .map(Source::label)
+                        .unwrap_or_else(|| format!("fonte {source}"));
                     let kind = classify_line(&text, stderr);
-                    self.push_log(text.clone(), kind);
-                    self.on_daemon_line(&text);
+                    self.push_log(format!("[{label}] {text}"), kind);
+                    self.on_daemon_line(source, &text);
                 }
                 Event::ViewerLine { text, stderr } => {
                     let kind = classify_line(&text, stderr);
@@ -1707,7 +1855,10 @@ impl CamifyApp {
                                 if count == 0 {
                                     // Durante o AOA o aparelho sai do USB
                                     // normal; não trate como erro.
-                                    if self.child.is_none() {
+                                    let any_active = self.runtimes.values().any(|runtime| {
+                                        runtime.child.is_some() || runtime.control.is_some()
+                                    });
+                                    if !any_active {
                                         self.push_log(
                                             "[gui] usb: nenhum aparelho AOA. Verifique o cabo e a permissão do /dev/bus/usb.",
                                             LogKind::Warn,
@@ -1726,7 +1877,6 @@ impl CamifyApp {
                                     );
                                 }
                             }
-                            self.note_effective_device();
                         }
                         Err(err) => {
                             // Só loga quando o erro muda (o poll periódico
@@ -1738,8 +1888,20 @@ impl CamifyApp {
                         }
                     }
                 }
-                Event::ControlLine { text, stderr } => {
-                    self.on_control_line(&text, stderr);
+                Event::ControlLine {
+                    source,
+                    generation,
+                    text,
+                    stderr,
+                } => {
+                    let current = self
+                        .runtime(source)
+                        .map(|runtime| runtime.generation)
+                        .unwrap_or(0);
+                    if current != generation {
+                        continue;
+                    }
+                    self.on_control_line(source, generation, &text, stderr);
                 }
                 Event::ResetLine { text, stderr } => {
                     let kind = classify_line(&text, stderr);
@@ -1749,19 +1911,24 @@ impl CamifyApp {
                     self.resetting = false;
                     if success {
                         self.push_log("[gui] reset do v4l2 concluído.", LogKind::Info);
-                        if let Some(config) = self.pending_restart.take() {
+                        let pending = std::mem::take(&mut self.pending_restarts);
+                        for (id, config) in pending {
+                            let label = self
+                                .store
+                                .source(id)
+                                .map(Source::label)
+                                .unwrap_or_else(|| format!("fonte {id}"));
                             self.push_log(
-                                "[gui] reiniciando o camifyd com a configuração anterior…",
+                                format!("[gui] reiniciando {label} com a configuração anterior…"),
                                 LogKind::Info,
                             );
-                            self.state = RunState::Stopped;
-                            self.start_with_config(config);
-                        } else {
-                            self.state = self.idle_state();
+                            self.start_config_for(id, config);
                         }
                     } else {
-                        self.pending_restart = None;
-                        self.state = self.idle_state();
+                        self.pending_restarts.clear();
+                        for runtime in self.runtimes.values_mut() {
+                            runtime.state = RunState::Stopped;
+                        }
                         let detail = match exit_code {
                             Some(126) => {
                                 "autorização negada/cancelada (126)".to_string()
@@ -1774,7 +1941,7 @@ impl CamifyApp {
                             Some(format!("reset do v4l2 falhou ({detail}); veja o log"));
                         self.push_log(
                             format!(
-                                "[gui] reset do v4l2 falhou ({detail}); o camifyd NÃO será reiniciado automaticamente."
+                                "[gui] reset do v4l2 falhou ({detail}); as sessões NÃO serão reiniciadas automaticamente."
                             ),
                             LogKind::Error,
                         );
@@ -1784,201 +1951,84 @@ impl CamifyApp {
         }
     }
 
-    fn on_daemon_line(&mut self, text: &str) {
+    fn on_daemon_line(&mut self, source: u64, text: &str) {
         let trimmed = text.trim();
+        let label = self
+            .store
+            .source(source)
+            .map(Source::label)
+            .unwrap_or_else(|| format!("fonte {source}"));
+        let mut cameras_changed = false;
 
-        if let Some(stats) = parse_stats(text) {
-            self.stats = stats;
-            self.stats_at = Some(Instant::now());
-            if matches!(self.state, RunState::Starting | RunState::Reconnecting) {
-                self.state = RunState::Connected;
+        {
+            let Some(runtime) = self.runtimes.get_mut(&source) else {
+                return;
+            };
+            if let Some(stats) = parse_stats(text) {
+                runtime.stats = stats;
+                runtime.stats_at = Some(Instant::now());
+                if matches!(runtime.state, RunState::Starting | RunState::Reconnecting) {
+                    runtime.state = RunState::Connected;
+                }
+            }
+
+            if let Some(cameras) = parse_cameras_line(text) {
+                cameras_changed = runtime.cameras != cameras;
+                runtime.cameras = cameras;
+            }
+            if let Some(modes) = parse_modes_line(text) {
+                runtime.modes = modes;
+            }
+            update_handshake(text, &mut runtime.handshake);
+
+            // Só a sessão viva muda o estado; linhas atrasadas de uma sessão
+            // já encerrada não podem reverter a GUI para "reconectando".
+            let live = runtime.child.is_some();
+            if trimmed.starts_with("[reconexão]")
+                && live
+                && runtime.state != RunState::Stopping
+            {
+                runtime.state = RunState::Reconnecting;
+            } else if trimmed.contains("sessão iniciada")
+                && live
+                && runtime.state != RunState::Stopping
+            {
+                runtime.state = RunState::Connected;
+            } else if trimmed.starts_with("[sessão]")
+                && trimmed.contains("encerrada")
+                && live
+                && runtime.state != RunState::Stopping
+            {
+                // O daemon segue vivo e vai imprimir [reconexão] em seguida.
+                runtime.state = RunState::Reconnecting;
             }
         }
 
-        if let Some(cameras) = parse_cameras_line(text) {
-            if self.cameras != cameras {
-                let names = cameras
-                    .iter()
-                    .map(|camera| format!("{} (id {})", camera.label, camera.id))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.push_log(
-                    format!("[gui] câmeras do aparelho: {names}"),
-                    LogKind::Info,
-                );
-            }
-            self.cameras = cameras;
+        if cameras_changed {
+            let names = self
+                .runtime(source)
+                .map(|runtime| {
+                    runtime
+                        .cameras
+                        .iter()
+                        .map(|camera| format!("{} (id {})", camera.label, camera.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            self.push_log(
+                format!("[gui] {label}: câmeras do aparelho: {names}"),
+                LogKind::Info,
+            );
         }
 
-        if let Some(modes) = parse_modes_line(text) {
-            self.modes = modes;
-        }
-
-        update_handshake(text, &mut self.handshake);
-
-        // Só a sessão viva muda o estado; linhas atrasadas de uma sessão
-        // já encerrada não podem reverter a GUI para "reconectando".
-        let live = self.child.is_some();
-        if trimmed.starts_with("[reconexão]")
-            && live
-            && self.state != RunState::Stopping
-            && !self.resetting
-        {
-            self.state = RunState::Reconnecting;
-        } else if trimmed.contains("sessão iniciada")
-            && live
-            && self.state != RunState::Stopping
-            && !self.resetting
-        {
-            self.state = RunState::Connected;
-        } else if trimmed.starts_with("[sessão]")
-            && trimmed.contains("encerrada")
-            && live
-            && self.state != RunState::Stopping
-            && !self.resetting
-        {
-            // O daemon segue vivo e vai imprimir [reconexão] em seguida.
-            self.state = RunState::Reconnecting;
-        }
-
-        self.maybe_auto_reset(trimmed);
+        self.maybe_auto_reset(source, trimmed);
     }
 
     fn poll_processes(&mut self) {
-        let mut finished: Option<(u32, Option<i32>, bool)> = None;
-        let mut force = false;
-        let stopping = self.state == RunState::Stopping;
-
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    finished = Some((child.id(), status.code(), status.success()));
-                }
-                Ok(None) => {
-                    if let Some(deadline) = self.stop_deadline {
-                        if Instant::now() >= deadline {
-                            force = true;
-                        }
-                    }
-                }
-                Err(_) => {}
-            }
-        }
-
-        if force {
-            if let Some(mut child) = self.child.take() {
-                let pid = child.id();
-                let _ = child.kill();
-                let _ = child.wait();
-                self.stop_deadline = None;
-                self.state = self.idle_state();
-                self.push_log(
-                    format!(
-                        "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 5 s"
-                    ),
-                    LogKind::Warn,
-                );
-            } else {
-                self.stop_deadline = None;
-                self.state = self.idle_state();
-            }
-        } else if let Some((pid, code, success)) = finished {
-            self.child.take();
-            self.stop_deadline = None;
-            self.state = self.idle_state();
-            let code = code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "sinal".to_string());
-            let kind = if stopping || success {
-                LogKind::Info
-            } else {
-                LogKind::Error
-            };
-            self.push_log(
-                format!("[gui] camifyd (pid {pid}) encerrado (código {code})"),
-                kind,
-            );
-            if !success && !stopping {
-                self.last_error = Some(format!(
-                    "o camifyd encerrou (código {code}); veja o log"
-                ));
-            }
-            // Com o controle persistente, o USB continua em AOA; sem ele,
-            // libera um AOA residual e relista o aparelho. No Wi-Fi não há
-            // USB envolvido.
-            if self.control.is_none() {
-                self.active_id = None;
-            }
-            if self.control.is_none() && self.transport == Transport::Usb {
-                self.refresh_devices();
-            }
-        }
-
-        let mut control_done: Option<(u32, Option<i32>, bool)> = None;
-        if let Some(control) = self.control.as_mut() {
-            if let Ok(Some(status)) = control.try_wait() {
-                control_done = Some((control.id(), status.code(), status.success()));
-            }
-        }
-        if let Some((pid, code, success)) = control_done {
-            self.control.take();
-            self.control_ready = false;
-            self.control_serial = None;
-            self.active_id = None;
-            if let Some(mut session) = self.child.take() {
-                let _ = process::send_sigterm(session.id());
-                shutdown_child(&mut session, 3);
-            }
-            self.stop_deadline = None;
-            let code = code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "sinal".to_string());
-
-            if self.transport == Transport::Wifi {
-                // O probe Wi-Fi é um processo único: o sucesso é o próprio
-                // exit code 0 depois de imprimir o handshake de capacidades.
-                if success {
-                    self.control_ready = true;
-                    self.wifi_probed_host = Some(self.wifi_host.trim().to_string());
-                    self.state = RunState::Ready;
-                    self.last_error = None;
-                    self.modes = self.modes_for_selection();
-                    let mode_count = self
-                        .probe_modes
-                        .iter()
-                        .map(|(_, modes)| modes.len())
-                        .sum::<usize>();
-                    self.push_log(
-                        format!(
-                            "[gui] Wi-Fi pronto: {} câmera(s), {} modo(s); câmera padrão {}.",
-                            self.cameras.len(),
-                            mode_count,
-                            self.probe_default_camera.as_deref().unwrap_or("?")
-                        ),
-                        LogKind::Info,
-                    );
-                } else {
-                    self.state = RunState::Stopped;
-                    self.active_id = None;
-                    self.last_error = Some(format!(
-                        "probe Wi-Fi falhou (código {code}); veja o log"
-                    ));
-                    self.push_log(
-                        format!(
-                            "[gui] probe Wi-Fi (pid {pid}) falhou (código {code}). \
-                             Confira o IP e se o app está aberto na mesma rede."
-                        ),
-                        LogKind::Error,
-                    );
-                }
-            } else {
-                self.state = RunState::Stopped;
-                self.push_log(
-                    format!("[gui] controle AOA (pid {pid}) encerrado (código {code})"),
-                    if success { LogKind::Info } else { LogKind::Error },
-                );
-                self.refresh_devices();
-            }
+        let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            self.poll_runtime(id);
         }
 
         let mut viewer_done = None;
@@ -1997,61 +2047,253 @@ impl CamifyApp {
             self.push_log(format!("[gui] viewer encerrado ({status})"), kind);
         }
 
-        // O ffmpeg do preview pode sair sozinho (sink sem frames, modo
-        // trocado etc.). Libera o slot e tenta de novo depois de 2 s, sem
-        // encher o log.
+        // Reinícios pendentes (troca de aparelho/modo) só começam depois que
+        // o processo anterior de cada fonte saiu de fato.
+        if !self.resetting {
+            let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+            for id in ids {
+                let config = self
+                    .runtimes
+                    .get_mut(&id)
+                    .and_then(|runtime| {
+                        if runtime.child.is_none() {
+                            runtime.pending_start.take()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(config) = config {
+                    self.start_config_for(id, config);
+                }
+            }
+        }
+    }
+
+    fn poll_runtime(&mut self, id: u64) {
+        let label = self
+            .store
+            .source(id)
+            .map(Source::label)
+            .unwrap_or_else(|| format!("fonte {id}"));
+        let transport = self
+            .store
+            .source(id)
+            .map(|source| source.transport)
+            .unwrap_or(Transport::Usb);
+
+        let mut child_done: Option<(u32, Option<i32>, bool)> = None;
+        let mut force = false;
+        let mut control_done: Option<(u32, Option<i32>, bool)> = None;
         let mut preview_done = false;
-        if let Some(child) = self.preview_child.as_mut() {
-            if let Ok(Some(_)) = child.try_wait() {
-                preview_done = true;
-            }
-        }
-        if preview_done {
-            self.preview_child = None;
-            self.preview_source = None;
-            self.preview_retry_at = Some(Instant::now() + Duration::from_secs(2));
-        }
-
-        // Reinício pendente (troca de aparelho) só começa depois que o
-        // processo anterior saiu de fato.
-        if self.child.is_none() && !self.resetting {
-            if let Some(config) = self.pending_start.take() {
-                self.start_with_config(config);
-            }
-        }
-    }
-
-    /// Encerramento ordenado do daemon: SIGTERM, espera até 2 s, SIGKILL.
-    fn shutdown_daemon_blocking(&mut self) {
-        let Some(mut child) = self.child.take() else {
-            return;
-        };
-        let pid = child.id();
-        let _ = process::send_sigterm(pid);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
+        let stopping;
+        {
+            let Some(runtime) = self.runtimes.get_mut(&id) else {
+                return;
+            };
+            stopping = runtime.state == RunState::Stopping;
+            if let Some(child) = runtime.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        child_done = Some((child.id(), status.code(), status.success()));
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(None) => {
+                        if let Some(deadline) = runtime.stop_deadline {
+                            if Instant::now() >= deadline {
+                                force = true;
+                            }
+                        }
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {
+            }
+            if let Some(control) = runtime.control.as_mut() {
+                if let Ok(Some(status)) = control.try_wait() {
+                    control_done = Some((control.id(), status.code(), status.success()));
+                }
+            }
+            if let Some(preview) = runtime.preview.as_mut() {
+                if let Ok(Some(_)) = preview.try_wait() {
+                    preview_done = true;
+                }
+            }
+        }
+
+        if force {
+            if let Some(runtime) = self.runtime_mut(id) {
+                if let Some(mut child) = runtime.child.take() {
+                    let pid = child.id();
                     let _ = child.kill();
-                    return;
+                    let _ = child.wait();
+                    runtime.stop_deadline = None;
+                    runtime.state = runtime.idle_state(transport);
+                    self.push_log(
+                        format!(
+                            "[gui] {label}: camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 5 s"
+                        ),
+                        LogKind::Warn,
+                    );
+                } else {
+                    runtime.stop_deadline = None;
+                    runtime.state = runtime.idle_state(transport);
                 }
+            }
+        } else if let Some((pid, code, success)) = child_done {
+            let control_alive;
+            if let Some(runtime) = self.runtime_mut(id) {
+                runtime.child.take();
+                runtime.stop_deadline = None;
+                runtime.state = runtime.idle_state(transport);
+                control_alive = runtime.control.is_some();
+            } else {
+                return;
+            }
+            let code = code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "sinal".to_string());
+            let kind = if stopping || success {
+                LogKind::Info
+            } else {
+                LogKind::Error
+            };
+            self.push_log(
+                format!("[gui] {label}: camifyd (pid {pid}) encerrado (código {code})"),
+                kind,
+            );
+            if !success && !stopping && self.selected_id == Some(id) {
+                self.last_error = Some(format!(
+                    "o camifyd encerrou (código {code}); veja o log"
+                ));
+            }
+            if !control_alive && transport == Transport::Usb {
+                self.refresh_devices();
+            }
+        }
+
+        if let Some((pid, code, success)) = control_done {
+            let session;
+            if let Some(runtime) = self.runtime_mut(id) {
+                runtime.control.take();
+                runtime.control_ready = false;
+                runtime.control_serial = None;
+                runtime.stop_deadline = None;
+                runtime.state = RunState::Stopped;
+                session = runtime.child.take();
+            } else {
+                return;
+            }
+            if let Some(mut session) = session {
+                let _ = process::send_sigterm(session.id());
+                shutdown_child(&mut session, 3);
+            }
+            let code = code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "sinal".to_string());
+
+            if transport == Transport::Wifi {
+                // O probe Wi-Fi é um processo único: o sucesso é o próprio
+                // exit code 0 depois de imprimir o handshake de capacidades.
+                if success {
+                    let (camera_count, mode_count, default_camera, modes) = {
+                        let Some(runtime) = self.runtime(id) else {
+                            return;
+                        };
+                        let camera = self
+                            .store
+                            .source(id)
+                            .map(|source| source.camera.clone())
+                            .unwrap_or_default();
+                        let modes = self.modes_for_source(id, &camera);
+                        (
+                            runtime.cameras.len(),
+                            runtime
+                                .probe_modes
+                                .iter()
+                                .map(|(_, modes)| modes.len())
+                                .sum::<usize>(),
+                            runtime.probe_default_camera.clone().unwrap_or_default(),
+                            modes,
+                        )
+                    };
+                    if let Some(runtime) = self.runtime_mut(id) {
+                        runtime.control_ready = true;
+                        runtime.state = RunState::Ready;
+                        if !modes.is_empty() {
+                            runtime.modes = modes;
+                        }
+                    }
+                    if self.selected_id == Some(id) {
+                        self.last_error = None;
+                    }
+                    self.push_log(
+                        format!(
+                            "[gui] {label}: Wi-Fi pronto: {camera_count} câmera(s), \
+                             {mode_count} modo(s); câmera padrão {default_camera}."
+                        ),
+                        LogKind::Info,
+                    );
+                } else {
+                    if let Some(runtime) = self.runtime_mut(id) {
+                        runtime.state = RunState::Stopped;
+                    }
+                    if self.selected_id == Some(id) {
+                        self.last_error = Some(format!(
+                            "probe Wi-Fi falhou (código {code}); veja o log"
+                        ));
+                    }
+                    self.push_log(
+                        format!(
+                            "[gui] {label}: probe Wi-Fi (pid {pid}) falhou (código {code}). \
+                             Confira o IP e se o app está aberto na mesma rede."
+                        ),
+                        LogKind::Error,
+                    );
+                }
+            } else {
+                self.push_log(
+                    format!(
+                        "[gui] {label}: controle AOA (pid {pid}) encerrado (código {code})"
+                    ),
+                    if success { LogKind::Info } else { LogKind::Error },
+                );
+                self.refresh_devices();
+            }
+        }
+
+        if preview_done {
+            if let Some(runtime) = self.runtime_mut(id) {
+                runtime.preview = None;
+                runtime.preview_retry_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
     }
 
-    /// Encerra a sessão e o controle AOA (o controle reseta o USB ao sair).
+    /// Encerramento ordenado de uma fonte: SIGTERM, espera até 5 s, SIGKILL.
+    fn shutdown_runtime_blocking(&mut self, id: u64) {
+        let (child, control) = match self.runtimes.get_mut(&id) {
+            Some(runtime) => (runtime.child.take(), runtime.control.take()),
+            None => return,
+        };
+        if let Some(mut child) = child {
+            let pid = child.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut child, 5);
+        }
+        if let Some(mut control) = control {
+            let pid = control.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut control, 10);
+        }
+    }
+
+    /// Encerra todas as sessões/controles AOA e previews.
     fn shutdown_all(&mut self) {
-        self.stop_preview();
-        if self.draft.is_none() && self.selected_id.is_some() {
+        self.stop_all_previews();
+        let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+        for id in ids {
+            self.shutdown_runtime_blocking(id);
+        }
+        self.runtimes.clear();
+        if !self.store.sources.is_empty() {
             if let Err(err) = sources::save(&self.store_path, &self.store) {
                 self.push_log(
                     format!("[gui] não foi possível salvar as fontes ao sair: {err}"),
@@ -2059,14 +2301,43 @@ impl CamifyApp {
                 );
             }
         }
-        self.shutdown_daemon_blocking();
-        if let Some(mut control) = self.control.take() {
-            let pid = control.id();
-            let _ = process::send_sigterm(pid);
-            shutdown_child(&mut control, 10);
+    }
+
+    /// Resumo do estado para a janela principal (várias fontes).
+    fn overall_status(&self) -> (String, Color32) {
+        if self.resetting {
+            return ("Recriando fontes…".to_string(), ORANGE);
         }
-        self.control_ready = false;
-        self.control_serial = None;
+        let running = self
+            .runtimes
+            .values()
+            .filter(|runtime| runtime.child.is_some())
+            .count();
+        if running > 0 {
+            return (format!("{running} em transmissão"), GREEN);
+        }
+        let busy = self
+            .runtimes
+            .values()
+            .filter(|runtime| {
+                matches!(
+                    runtime.state,
+                    RunState::Starting | RunState::Reconnecting | RunState::Stopping
+                )
+            })
+            .count();
+        if busy > 0 {
+            return ("conectando…".to_string(), YELLOW);
+        }
+        let connected = self
+            .runtimes
+            .values()
+            .filter(|runtime| runtime.control.is_some() || runtime.control_ready)
+            .count();
+        if connected > 0 {
+            return (format!("{connected} conectada(s)"), GREEN);
+        }
+        ("Parado".to_string(), MUTED)
     }
 
     fn header_ui(&mut self, ui: &mut egui::Ui, editor: bool) {
@@ -2108,7 +2379,16 @@ impl CamifyApp {
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (label, color) = (self.state.label(), self.state.color());
+                let (label, color) = if editor {
+                    let state = if self.resetting {
+                        RunState::Resetting
+                    } else {
+                        self.selected_state()
+                    };
+                    (state.label().to_string(), state.color())
+                } else {
+                    self.overall_status()
+                };
                 egui::Frame::none()
                     .fill(Color32::from_rgb(32, 36, 44))
                     .stroke(egui::Stroke::new(1.0_f32, color.linear_multiply(0.55)))
@@ -2118,13 +2398,19 @@ impl CamifyApp {
                         ui.label(RichText::new(format!("• {label}")).color(color).strong());
                     });
 
-                if let Some(child) = self.child.as_ref() {
-                    ui.label(
-                        RichText::new(format!("pid {}", child.id()))
-                            .monospace()
-                            .size(12.0)
-                            .color(MUTED),
-                    );
+                if editor {
+                    if let Some(pid) = self
+                        .selected_runtime()
+                        .and_then(|runtime| runtime.child.as_ref())
+                        .map(|child| child.id())
+                    {
+                        ui.label(
+                            RichText::new(format!("pid {pid}"))
+                                .monospace()
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
                 }
 
                 if editor
@@ -2268,8 +2554,24 @@ impl CamifyApp {
         ui.add_space(6.0);
         ui.label(RichText::new("Conexão").size(17.0).strong());
         ui.add_space(2.0);
-        let connection_locked =
-            self.control.is_some() || self.child.is_some() || self.resetting;
+        let (has_control, has_child, control_ready, probed_host, camera_count, probe_mode_count) =
+            self.selected_runtime()
+                .map(|runtime| {
+                    (
+                        runtime.control.is_some(),
+                        runtime.child.is_some(),
+                        runtime.control_ready,
+                        runtime.probed_host.clone(),
+                        runtime.cameras.len(),
+                        runtime
+                            .probe_modes
+                            .iter()
+                            .map(|(_, modes)| modes.len())
+                            .sum::<usize>(),
+                    )
+                })
+                .unwrap_or((false, false, false, String::new(), 0, 0));
+        let connection_locked = has_control || has_child || self.resetting;
         let mut transport_changed = false;
         ui.add_enabled_ui(!connection_locked, |ui| {
             egui::ComboBox::from_id_salt("transport_combo")
@@ -2296,13 +2598,19 @@ impl CamifyApp {
                     .size(10.5)
                     .color(MUTED),
             );
+        } else if is_draft {
+            ui.label(
+                RichText::new("salve a fonte antes de conectar e carregar câmeras/modos")
+                    .size(10.5)
+                    .color(MUTED),
+            );
         }
 
         let mut refresh = false;
         let mut connect_now = false;
         let mut disconnect_now = false;
         let mut host_changed = false;
-        let control_connecting = self.control.is_some() && !self.control_ready;
+        let control_connecting = has_control && !control_ready;
 
         match self.transport {
             Transport::Usb => {
@@ -2354,9 +2662,6 @@ impl CamifyApp {
                             }
                         });
                 });
-                // Seleção manual de outro aparelho: invalida os modos do anterior.
-                self.note_effective_device();
-
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(!connection_locked, egui::Button::new("Atualizar"))
@@ -2364,7 +2669,7 @@ impl CamifyApp {
                     {
                         refresh = true;
                     }
-                    if self.control.is_some() {
+                    if has_control {
                         let button = ui.add_enabled(
                             !self.resetting,
                             egui::Button::new("Desconectar"),
@@ -2376,8 +2681,10 @@ impl CamifyApp {
                             disconnect_now = true;
                         }
                     } else {
-                        let button =
-                            ui.add_enabled(!connection_locked, egui::Button::new("Conectar"));
+                        let button = ui.add_enabled(
+                            !connection_locked && !is_draft,
+                            egui::Button::new("Conectar"),
+                        );
                         let button = button.on_hover_text(
                             "Abre o controle AOA (probe) e mantém o USB em acessório.",
                         );
@@ -2461,19 +2768,20 @@ impl CamifyApp {
                 }
 
                 ui.horizontal(|ui| {
-                    let label = if self.control_ready {
+                    let label = if control_ready {
                         "Reconectar"
                     } else {
                         "Conectar"
                     };
-                    let button = ui.add_enabled(!connection_locked, egui::Button::new(label));
+                    let button =
+                        ui.add_enabled(!connection_locked && !is_draft, egui::Button::new(label));
                     let button = button.on_hover_text(
                         "Consulta câmeras e modos no app pela rede Wi-Fi.",
                     );
                     if button.clicked() {
                         connect_now = true;
                     }
-                    if self.control.is_some() || self.child.is_some() {
+                    if has_control || has_child {
                         if ui
                             .add_enabled(!self.resetting, egui::Button::new("Desconectar"))
                             .clicked()
@@ -2481,28 +2789,22 @@ impl CamifyApp {
                             disconnect_now = true;
                         }
                     }
-                    if self.control.is_some() {
+                    if has_control {
                         ui.spinner();
                         ui.label(
                             RichText::new("consultando Wi-Fi…").size(11.0).color(MUTED),
                         );
                     }
                 });
-                if self.control_ready {
+                if control_ready {
                     ui.label(
                         RichText::new(format!(
-                            "pronto: {} câmera(s), {} modo(s) em {}",
-                            self.cameras.len(),
-                            self.probe_modes
-                                .iter()
-                                .map(|(_, modes)| modes.len())
-                                .sum::<usize>(),
-                            self.wifi_probed_host.as_deref().unwrap_or("?")
+                            "pronto: {camera_count} câmera(s), {probe_mode_count} modo(s) em {probed_host}"
                         ))
                         .size(10.5)
                         .color(GREEN),
                     );
-                } else if self.control.is_none() && !connection_locked {
+                } else if !has_control && !connection_locked {
                     ui.label(
                         RichText::new(
                             "O app precisa estar aberto, na mesma rede, com o Wi-Fi ligado.",
@@ -2535,16 +2837,19 @@ impl CamifyApp {
 
         ui.add_space(6.0);
         ui.label(RichText::new("Câmera").size(12.0).color(MUTED));
+        let cameras = self
+            .selected_runtime()
+            .map(|runtime| runtime.cameras.clone())
+            .unwrap_or_default();
         let selected_camera = if self.camera.trim().is_empty() {
             "Automático (frontal/padrão)".to_string()
         } else {
-            self.cameras
+            cameras
                 .iter()
                 .find(|camera| camera.id == self.camera)
                 .map(|camera| camera.label.clone())
                 .unwrap_or_else(|| self.camera.clone())
         };
-        let cameras = self.cameras.clone();
         let mut camera_changed = false;
         egui::ComboBox::from_id_salt("camera_combo")
             .width(ui.available_width())
@@ -2586,8 +2891,8 @@ impl CamifyApp {
                 );
             });
         } else if cameras.is_empty()
-            && self.control.is_none()
-            && !(self.transport == Transport::Wifi && self.control_ready)
+            && !has_control
+            && !(self.transport == Transport::Wifi && control_ready)
         {
             ui.label(
                 RichText::new(match self.transport {
@@ -2605,7 +2910,7 @@ impl CamifyApp {
             let label = if self.camera.trim().is_empty() {
                 "Automático".to_string()
             } else {
-                self.cameras
+                cameras
                     .iter()
                     .find(|camera| camera.id == self.camera)
                     .map(|camera| camera.label.clone())
@@ -2614,16 +2919,22 @@ impl CamifyApp {
             // Os modos são específicos da câmera ativa; o probe já os tem
             // todos, então a dropdown é atualizada sem reiniciar nada.
             self.mode.clear();
-            self.modes.clear();
-            self.handshake.clear();
-            self.stats = Stats::default();
-            self.stats_at = None;
-            self.modes = self.modes_for_selection();
-            if self.child.is_some()
-                && self.stop_deadline.is_none()
-                && !self.resetting
-                && self.state != RunState::Stopping
-            {
+            let modes = self.modes_for_selection();
+            let running = self
+                .selected_runtime()
+                .map(|runtime| {
+                    runtime.child.is_some()
+                        && runtime.stop_deadline.is_none()
+                        && runtime.state != RunState::Stopping
+                })
+                .unwrap_or(false);
+            if let Some(runtime) = self.selected_runtime_mut() {
+                runtime.modes = modes.clone();
+                runtime.handshake.clear();
+                runtime.stats = Stats::default();
+                runtime.stats_at = None;
+            }
+            if running && !self.resetting {
                 self.push_log(
                     format!("[gui] câmera alterada para {label}; reiniciando o streaming…"),
                     LogKind::Info,
@@ -2634,7 +2945,7 @@ impl CamifyApp {
                 self.push_log(
                     format!(
                         "[gui] câmera selecionada: {label} ({} modo(s)).",
-                        self.modes.len()
+                        modes.len()
                     ),
                     LogKind::Info,
                 );
@@ -2642,7 +2953,10 @@ impl CamifyApp {
         }
 
         ui.label(RichText::new("Modo").size(12.0).color(MUTED));
-        let modes = self.modes.clone();
+        let modes = self
+            .selected_runtime()
+            .map(|runtime| runtime.modes.clone())
+            .unwrap_or_default();
         let selected_mode = if self.mode.trim().is_empty() {
             "Automático (sem --mode)".to_string()
         } else {
@@ -2733,17 +3047,22 @@ impl CamifyApp {
             .color(MUTED),
         );
 
+        let running = self
+            .selected_runtime()
+            .map(|runtime| {
+                runtime.child.is_some()
+                    && runtime.stop_deadline.is_none()
+                    && runtime.state != RunState::Stopping
+            })
+            .unwrap_or(false);
+
         if mode_changed {
             let label = if self.mode.trim().is_empty() {
                 "Automático".to_string()
             } else {
                 self.mode.clone()
             };
-            if self.child.is_some()
-                && self.stop_deadline.is_none()
-                && !self.resetting
-                && self.state != RunState::Stopping
-            {
+            if running && !self.resetting {
                 self.push_log(
                     format!("[gui] modo alterado para {label}; reiniciando o streaming…"),
                     LogKind::Info,
@@ -2764,11 +3083,7 @@ impl CamifyApp {
             } else {
                 "CPU"
             };
-            if self.child.is_some()
-                && self.stop_deadline.is_none()
-                && !self.resetting
-                && self.state != RunState::Stopping
-            {
+            if running && !self.resetting {
                 self.push_log(
                     format!(
                         "[gui] decodificador alterado para {label}; reiniciando o streaming…"
@@ -2808,9 +3123,12 @@ impl CamifyApp {
         );
 
         ui.add_space(10.0);
-        let can_start = self.child.is_none() && self.control_ready && !self.resetting;
-        let can_stop =
-            self.child.is_some() && self.stop_deadline.is_none() && !self.resetting;
+        let stop_pending = self
+            .selected_runtime()
+            .map(|runtime| runtime.stop_deadline.is_some())
+            .unwrap_or(false);
+        let can_start = !has_child && control_ready && !self.resetting;
+        let can_stop = has_child && !stop_pending && !self.resetting;
         let can_reset = !self.resetting;
 
         let mut start = false;
@@ -2979,7 +3297,11 @@ impl CamifyApp {
         let mut confirm = None;
         let mut cancel = false;
         for source in self.store.sources.clone() {
-            let active = self.active_id == Some(source.id);
+            let active = self.source_active(source.id);
+            let streaming = self
+                .runtime(source.id)
+                .map(|runtime| runtime.child.is_some())
+                .unwrap_or(false);
             egui::Frame::none()
                 .fill(CARD_BG)
                 .stroke(egui::Stroke::new(
@@ -2993,8 +3315,6 @@ impl CamifyApp {
                     ui.horizontal(|ui| {
                         if self.preview_enabled {
                             let texture = self.preview_textures.get(&source.id);
-                            let streaming =
-                                self.active_id == Some(source.id) && self.child.is_some();
                             preview_widget(ui, texture, streaming);
                             ui.add_space(4.0);
                         }
@@ -3107,10 +3427,21 @@ impl CamifyApp {
     }
 
     fn status_ui(&self, ui: &mut egui::Ui) {
+        let (stats, stats_at, handshake, state) = self
+            .selected_runtime()
+            .map(|runtime| {
+                (
+                    runtime.stats.clone(),
+                    runtime.stats_at,
+                    runtime.handshake.clone(),
+                    runtime.state,
+                )
+            })
+            .unwrap_or_default();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Status ao vivo").size(17.0).strong());
             ui.add_space(4.0);
-            if let Some(at) = self.stats_at {
+            if let Some(at) = stats_at {
                 let age = at.elapsed().as_secs_f32();
                 ui.label(
                     RichText::new(format!("última amostra há {age:.0} s"))
@@ -3125,7 +3456,7 @@ impl CamifyApp {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (text, color) = match self.state {
+                let (text, color) = match state {
                     RunState::Ready => (
                         if self.transport == Transport::Wifi {
                             "• pronto (Wi-Fi)"
@@ -3146,23 +3477,19 @@ impl CamifyApp {
         });
 
         ui.add_space(2.0);
-        let rx = self
-            .stats
+        let rx = stats
             .rx
             .map(|value| value.to_string())
             .unwrap_or_else(|| "--".to_string());
-        let decoded = self
-            .stats
+        let decoded = stats
             .decoded
             .map(|value| value.to_string())
             .unwrap_or_else(|| "--".to_string());
-        let stale = self
-            .stats
+        let stale = stats
             .stale
             .map(|value| format!("{value} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let rtt = self
-            .stats
+        let rtt = stats
             .rtt_ms
             .map(|value| format!("{value:.1} ms"))
             .unwrap_or_else(|| "--".to_string());
@@ -3176,74 +3503,67 @@ impl CamifyApp {
 
         ui.add_space(8.0);
 
-        let fps = self
-            .stats
+        let fps = stats
             .fps
             .map(|value| format!("{value:.1} fps"))
             .unwrap_or_else(|| "--".to_string());
-        let mbps = self
-            .stats
+        let mbps = stats
             .mbps
             .map(|value| format!("{value:.2} Mbps"))
             .unwrap_or_else(|| "--".to_string());
-        let drops_value = self.stats.drops.unwrap_or(0);
-        let drops = self
-            .stats
+        let drops_value = stats.drops.unwrap_or(0);
+        let drops = stats
             .drops
             .map(|value| value.to_string())
             .unwrap_or_else(|| "--".to_string());
-        let p50 = self
-            .stats
+        let p50 = stats
             .p50_ms
             .map(|value| format!("{value:.1} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let p95 = self
-            .stats
+        let p95 = stats
             .p95_ms
             .map(|value| format!("{value:.1} ms"))
             .unwrap_or_else(|| "--".to_string());
-        let decode = self
-            .stats
+        let decode = stats
             .decode_ms
             .map(|value| format!("{value:.2} ms"))
             .unwrap_or_else(|| "--".to_string());
 
-        let mode = if self.handshake.mode.is_empty() {
+        let mode = if handshake.mode.is_empty() {
             "--".to_string()
         } else {
-            self.handshake.mode.clone()
+            handshake.mode.clone()
         };
-        let codec = if self.handshake.codec.is_empty() {
+        let codec = if handshake.codec.is_empty() {
             "codec desconhecido".to_string()
         } else {
-            self.handshake.codec.clone()
+            handshake.codec.clone()
         };
-        let resolution = if self.handshake.resolution.is_empty() {
+        let resolution = if handshake.resolution.is_empty() {
             "--".to_string()
         } else {
-            self.handshake.resolution.clone()
+            handshake.resolution.clone()
         };
-        let sink = if self.handshake.sink.is_empty() {
+        let sink = if handshake.sink.is_empty() {
             self.active_v4l2_path()
         } else {
-            self.handshake.sink.clone()
+            handshake.sink.clone()
         };
-        let sink_format = self
-            .handshake
+        let sink_format = handshake
             .sink_format
             .split_whitespace()
             .take(3)
             .collect::<Vec<_>>()
             .join(" ");
-        let (link_value, link_detail) = match self.handshake.link.split_once("->") {
+        let (link_value, link_detail) = match handshake.link.split_once("->") {
             Some((left, right)) => (left.trim().to_string(), right.trim().to_string()),
-            None if self.handshake.link.is_empty() => ("--".to_string(), String::new()),
-            None => (self.handshake.link.clone(), String::new()),
+            None if handshake.link.is_empty() => ("--".to_string(), String::new()),
+            None => (handshake.link.clone(), String::new()),
         };
-        let camera = if self.handshake.camera.is_empty() {
+        let camera = if handshake.camera.is_empty() {
             "--".to_string()
         } else {
-            self.handshake.camera.clone()
+            handshake.camera.clone()
         };
 
         let cards = vec![
@@ -3251,7 +3571,7 @@ impl CamifyApp {
                 title: "FPS",
                 value: fps,
                 detail: format!("rx {rx}"),
-                accent: if self.stats.fps.unwrap_or(0.0) > 1.0 {
+                accent: if stats.fps.unwrap_or(0.0) > 1.0 {
                     GREEN
                 } else {
                     MUTED
@@ -3279,7 +3599,7 @@ impl CamifyApp {
                 title: "LATÊNCIA P95",
                 value: p95,
                 detail: format!("rtt {rtt}"),
-                accent: if self.stats.p95_ms.unwrap_or(0.0) > 150.0 {
+                accent: if stats.p95_ms.unwrap_or(0.0) > 150.0 {
                     ORANGE
                 } else {
                     ACCENT
@@ -3443,7 +3763,7 @@ impl eframe::App for CamifyApp {
 
         self.drain_events();
         self.poll_processes();
-        self.ensure_preview();
+        self.ensure_previews();
 
         // Janela principal: lista de fontes (sempre visível).
         egui::TopBottomPanel::top("header_main")
@@ -3682,48 +4002,28 @@ mod tests {
             store_path: std::env::temp_dir().join("camify-gui-test.conf"),
             draft: None,
             selected_id: None,
-            active_id: None,
             source_name: String::new(),
             delete_confirm: None,
             save_status: None,
+            runtimes: HashMap::new(),
             preview_enabled: false,
-            preview_child: None,
-            preview_source: None,
-            preview_retry_at: None,
             preview_textures: HashMap::new(),
             transport: Transport::Usb,
             wifi_host: String::new(),
-            wifi_probed_host: None,
             devices: Vec::new(),
             selected_serial: None,
-            known_serial: None,
             devices_error: None,
             refreshing_devices: false,
-            control: None,
-            control_ready: false,
-            control_serial: None,
-            probe_default_camera: None,
-            probe_modes: Vec::new(),
             camera: String::new(),
             mode: String::new(),
             decoder: "cpu".to_string(),
             daemon_path: String::new(),
             viewer_path: "view.sh".to_string(),
-            child: None,
-            state: RunState::Stopped,
-            stop_deadline: None,
-            pending_start: None,
             viewer: None,
             last_error: None,
-            last_config: None,
             resetting: false,
             auto_reset_used: false,
-            pending_restart: None,
-            stats: Stats::default(),
-            stats_at: None,
-            handshake: Handshake::default(),
-            cameras: Vec::new(),
-            modes: Vec::new(),
+            pending_restarts: Vec::new(),
             log: Vec::new(),
             auto_scroll: true,
         };
@@ -3745,57 +4045,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn troca_de_aparelho_descarta_modos_e_modo() {
-        let mut app = app_for_test();
-        app.devices = vec![device("A")];
-        app.selected_serial = Some("A".to_string());
-        app.note_effective_device();
-        assert_eq!(app.known_serial.as_deref(), Some("A"));
-
-        app.modes = vec!["1920x1080@30:8000:h264#hw".to_string()];
-        app.mode = "1920x1080@30:8000:h264#hw".to_string();
-        app.handshake.mode = "1920x1080@30:8000:h264".to_string();
-
-        app.devices = vec![device("B")];
-        app.selected_serial = Some("B".to_string());
-        app.note_effective_device();
-
-        assert_eq!(app.known_serial.as_deref(), Some("B"));
-        assert!(app.modes.is_empty());
-        assert!(app.mode.is_empty());
-        assert!(app.handshake.mode.is_empty());
-        assert!(app
-            .log
-            .iter()
-            .any(|line| line.text.contains("dispositivo efetivo mudou")));
+    fn add_source(
+        app: &mut CamifyApp,
+        name: &str,
+        serial: Option<&str>,
+        host: &str,
+        video_nr: u32,
+    ) -> u64 {
+        let id = app.store.allocate_id();
+        app.store.sources.push(Source {
+            id,
+            name: name.to_string(),
+            transport: if serial.is_some() {
+                Transport::Usb
+            } else {
+                Transport::Wifi
+            },
+            serial: serial.map(str::to_string),
+            host: host.to_string(),
+            camera: String::new(),
+            mode: String::new(),
+            decoder: "cpu".to_string(),
+            video_nr,
+        });
+        id
     }
 
     #[test]
-    fn lista_vazia_nao_descarta_modos() {
+    fn runtimes_sao_independentes() {
         let mut app = app_for_test();
-        app.devices = vec![device("A")];
-        app.selected_serial = Some("A".to_string());
-        app.note_effective_device();
-        app.modes = vec!["m".to_string()];
+        let a = add_source(&mut app, "A", Some("A"), "", 10);
+        let b = add_source(&mut app, "B", None, "192.168.0.42", 11);
 
-        // USB momentaneamente sem aparelho: não é troca de dispositivo.
-        app.devices.clear();
-        app.selected_serial = None;
-        app.note_effective_device();
+        app.selected_id = Some(a);
+        app.ensure_runtime(a).state = RunState::Connected;
+        app.ensure_runtime(b).state = RunState::Ready;
 
-        assert_eq!(app.known_serial.as_deref(), Some("A"));
-        assert_eq!(app.modes, vec!["m".to_string()]);
-        assert!(app
-            .log
-            .iter()
-            .all(|line| !line.text.contains("dispositivo efetivo mudou")));
+        assert_eq!(app.selected_state(), RunState::Connected);
+        app.selected_id = Some(b);
+        assert_eq!(app.selected_state(), RunState::Ready);
+        // Estado da fonte A não é afetado ao trocar a fonte aberta.
+        assert_eq!(app.runtime(a).unwrap().state, RunState::Connected);
     }
 
     #[test]
     fn modos_do_probe_por_camera() {
         let mut app = app_for_test();
-        app.cameras = vec![
+        let id = add_source(&mut app, "A", Some("A"), "", 10);
+        app.selected_id = Some(id);
+        let runtime = app.ensure_runtime(id);
+        runtime.cameras = vec![
             Camera {
                 id: "0".to_string(),
                 label: "Traseira".to_string(),
@@ -3805,8 +4104,8 @@ mod tests {
                 label: "Frontal".to_string(),
             },
         ];
-        app.probe_default_camera = Some("1".to_string());
-        app.probe_modes = vec![
+        runtime.probe_default_camera = Some("1".to_string());
+        runtime.probe_modes = vec![
             ("0".to_string(), vec!["1920x1080@30:h264".to_string()]),
             (
                 "1".to_string(),
@@ -3832,34 +4131,60 @@ mod tests {
     #[test]
     fn controle_popula_dropdowns() {
         let mut app = app_for_test();
-        app.devices = vec![device("A")];
-        app.selected_serial = Some("A".to_string());
-        app.known_serial = Some("A".to_string());
+        let id = add_source(&mut app, "A", Some("A"), "", 10);
+        app.selected_id = Some(id);
+        app.ensure_runtime(id);
+        let generation = app.runtime(id).unwrap().generation;
 
-        app.on_control_line(" câmeras     : 0:Traseira (0),1:Frontal (1)", false);
-        app.on_control_line(" câmera      : 1:Frontal (1) (front)", false);
         app.on_control_line(
+            id,
+            generation,
+            " câmeras     : 0:Traseira (0),1:Frontal (1)",
+            false,
+        );
+        app.on_control_line(
+            id,
+            generation,
+            " câmera      : 1:Frontal (1) (front)",
+            false,
+        );
+        app.on_control_line(
+            id,
+            generation,
             " modos       : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))",
             false,
         );
-        app.on_control_line(" modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))", false);
         app.on_control_line(
+            id,
+            generation,
+            " modos 0     : 1920x1080@30:8000:h264#qcom-hw (1 válido(s))",
+            false,
+        );
+        app.on_control_line(
+            id,
+            generation,
             " modos 1     : 1280x720@30:4000:h264#qcom-hw,640x480@30:2000:raw#x (2 válido(s))",
             false,
         );
-        app.on_control_line("[aoa] controle pronto; sessões em 127.0.0.1:5000", false);
+        app.on_control_line(
+            id,
+            generation,
+            "[aoa] controle pronto; sessões em 127.0.0.1:5000",
+            false,
+        );
 
-        assert!(app.control_ready);
-        assert_eq!(app.cameras.len(), 2);
+        let runtime = app.runtime(id).unwrap();
+        assert!(runtime.control_ready);
+        assert_eq!(runtime.cameras.len(), 2);
         assert_eq!(
-            app.modes,
+            runtime.modes,
             vec!["1280x720@30:h264", "640x480@30:raw"]
         );
 
         // Trocar de câmera só troca a lista; não inicia a sessão.
         app.camera = "0".to_string();
         assert_eq!(app.modes_for_selection(), vec!["1920x1080@30:h264"]);
-        assert!(app.child.is_none());
+        assert!(app.runtime(id).unwrap().child.is_none());
     }
 
     #[test]
@@ -3875,6 +4200,7 @@ mod tests {
         assert_eq!(config.host.as_deref(), Some("192.168.0.42"));
         assert!(config.serial.is_none());
         assert!(!config.attach);
+        assert_eq!(config.port, 5000);
         assert_eq!(config.camera.as_deref(), Some("1"));
         assert_eq!(config.mode.as_deref(), Some("1280x720@30:h264"));
 
@@ -3889,25 +4215,31 @@ mod tests {
     #[test]
     fn trocar_ip_invalida_capacidades() {
         let mut app = app_for_test();
+        let id = add_source(&mut app, "Wi-Fi", None, "192.168.0.42", 11);
+        app.selected_id = Some(id);
         app.transport = Transport::Wifi;
         app.wifi_host = "192.168.0.42".to_string();
-        app.wifi_probed_host = Some("192.168.0.42".to_string());
-        app.control_ready = true;
-        app.state = RunState::Ready;
-        app.cameras = vec![Camera {
-            id: "1".to_string(),
-            label: "Frontal".to_string(),
-        }];
-        app.modes = vec!["1280x720@30:h264".to_string()];
+        {
+            let runtime = app.ensure_runtime(id);
+            runtime.probed_host = "192.168.0.42".to_string();
+            runtime.control_ready = true;
+            runtime.state = RunState::Ready;
+            runtime.cameras = vec![Camera {
+                id: "1".to_string(),
+                label: "Frontal".to_string(),
+            }];
+            runtime.modes = vec!["1280x720@30:h264".to_string()];
+        }
 
         app.wifi_host = "192.168.0.43".to_string();
         app.on_wifi_host_changed();
 
-        assert!(!app.control_ready);
-        assert!(app.wifi_probed_host.is_none());
-        assert!(app.cameras.is_empty());
-        assert!(app.modes.is_empty());
-        assert_eq!(app.state, RunState::Stopped);
+        let runtime = app.runtime(id).unwrap();
+        assert!(!runtime.control_ready);
+        assert!(runtime.probed_host.is_empty());
+        assert!(runtime.cameras.is_empty());
+        assert!(runtime.modes.is_empty());
+        assert_eq!(runtime.state, RunState::Stopped);
     }
 
     #[test]

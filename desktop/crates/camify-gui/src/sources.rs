@@ -79,6 +79,15 @@ impl Source {
         format!("/dev/video{}", self.video_nr)
     }
 
+    /// Porta local da ponte AOA desta fonte (uma por `/dev/videoN`).
+    ///
+    /// `video_nr` 10 → 5000, 11 → 5001, etc.; cada `camifyd --control`
+    /// escuta na sua porta e o `--attach` correspondente conecta nela.
+    pub fn bridge_port(&self) -> u16 {
+        let index = self.video_nr.saturating_sub(FIRST_VIDEO_NR);
+        5000 + index as u16
+    }
+
     /// Descrição curta da conexão mostrada na lista.
     pub fn connection(&self) -> String {
         match self.transport {
@@ -570,6 +579,7 @@ mod tests {
         let source = source(1, "Sala", 11);
         assert_eq!(source.label(), "Camify (Sala)");
         assert_eq!(source.v4l2_path(), "/dev/video11");
+        assert_eq!(source.bridge_port(), 5001);
         assert_eq!(source.connection(), "USB — SERIAL1");
 
         let mut wifi = source.clone();
