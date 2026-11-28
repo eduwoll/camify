@@ -1,10 +1,11 @@
 # Camify — instruções para agentes
 
-Webcam USB via Android: app Kotlin (Camera2 → MediaCodec) envia frames por
-USB bulk no modo AOA; o daemon Rust `camifyd` decodifica com `ffmpeg` (H.264,
-HEVC, MPEG-4) ou escreve NV12 raw direto no `v4l2loopback`. O adb é usado
-apenas para instalar o APK em desenvolvimento, nunca em runtime. Docs, logs e
-mensagens do repo são em português — mantenha esse idioma.
+Webcam via Android: app Kotlin (Camera2 → MediaCodec) envia frames por USB
+bulk no modo AOA ou por TCP direto no Wi-Fi; o daemon Rust `camifyd`
+decodifica com `ffmpeg` (H.264, HEVC, MPEG-4) ou escreve NV12 raw direto no
+`v4l2loopback`. O adb é usado apenas para instalar o APK em desenvolvimento,
+nunca em runtime. Docs, logs e mensagens do repo são em português — mantenha
+esse idioma.
 
 ## Comandos
 
@@ -22,11 +23,13 @@ cd desktop
 cargo test --workspace                    # testes unitários (Rust)
 cargo test -p camify-core to_annexb       # um teste por filtro de nome
 cargo run --release -p camify-cli -- --v4l2 /dev/video10
+cargo run --release -p camify-cli -- --host 192.168.0.42 --v4l2 /dev/video10
+cargo run --release -p camify-cli -- --probe --host 192.168.0.42
 cargo build --release -p camify-gui       # depois execute ./target/release/camify-gui
 ```
 
 - Não há CI, lint ou formatter configurados; a verificação é `cargo test --workspace` e compilar os dois binários.
-- `camifyd` só fala AOA (usbfs): descobre com `--list-usb`, abre o link com `--control` (probe + controle persistente) e transmite com `--attach` em sessões locais. `--probe` é só diagnóstico avulso (reseta ao sair). O handshake AOA expira em 60 s (a confirmação do acessório no celular pode demorar).
+- `camifyd` fala AOA (usbfs) e Wi-Fi (TCP): descobre USB com `--list-usb`, abre o link com `--control` (probe + controle persistente) e transmite com `--attach` em sessões locais. `--probe` é só diagnóstico avulso (reseta ao sair no AOA). No Wi-Fi use `--probe --host IP` e `--host IP`; `--control`/`--attach` são exclusivos do AOA. O handshake AOA expira em 60 s (a confirmação do acessório no celular pode demorar).
 - `scripts/install-android.sh` é o único uso de adb no fluxo atual (instalação em desenvolvimento).
 
 ## Estrutura e limites
@@ -40,6 +43,7 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 
 ## Gotchas de runtime
 
+- Wi-Fi: o app escuta em `0.0.0.0:5000` e mostra o IPv4 na tela. Cada conexão começa com `probe` (handshake de capacidades e fecha) ou `start camera=… mode=…` (sessão no mesmo socket). O AOA tem prioridade e desliga o listener Wi-Fi; ao fim da sessão Wi-Fi o app volta a aceitar conexões. A GUI usa `--host IP` apenas em `/dev/video10` normal, sem `--control`/`--attach`.
 - O sink é **sempre 1920x1080 NV12**; modos menores são escalados/letterboxed pelo daemon. Não fixe `-video_size` do modo do celular ao abrir o `/dev/video10` (use `scripts/view.sh`).
 - Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, o loopback ficou inconsistente (normal após matar o daemon no meio da escrita): rode `./scripts/reset-v4l2loopback.sh`.
 - Raw usa slot único (latest-frame-wins) e flow control por idade/pausa; H.264/HEVC **não** podem descartar P-frames.
@@ -58,4 +62,5 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 ## Convenções
 
 - Commits seguem o padrão do histórico: `M2: ...`, `docs: ...`, `fix: ...`, `chore: ...`, `test: ...`, `protocol: ...`.
+- **Sempre crie um commit ao concluir uma nova funcionalidade ou correção**, com uma mensagem no padrão acima. Não faça push nem outras ações no GitHub sem confirmação explícita do usuário.
 - Ao concluir itens, atualize os checkboxes de `TODO.md`; ao mudar o pipeline, registre medições em `docs/benchmarks.md`.
