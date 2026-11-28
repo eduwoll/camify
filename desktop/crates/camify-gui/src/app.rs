@@ -130,6 +130,8 @@ struct SourceRuntime {
     handshake: Handshake,
     cameras: Vec<Camera>,
     modes: Vec<String>,
+    /// O daemon pausou o decode porque ninguém lê o `/dev/videoN`.
+    decode_idle: bool,
 
     preview: Option<Child>,
     preview_retry_at: Option<Instant>,
@@ -1695,6 +1697,7 @@ impl CamifyApp {
                     runtime.stats = Stats::default();
                     runtime.stats_at = None;
                     runtime.handshake.clear();
+                    runtime.decode_idle = false;
                     if !modes.is_empty() {
                         runtime.modes = modes;
                     }
@@ -2180,6 +2183,17 @@ impl CamifyApp {
             .source(source)
             .map(Source::display_name)
             .unwrap_or_else(|| format!("fonte {source}"));
+        if trimmed.starts_with("[idle]")
+            && (trimmed.contains("sem consumidor")
+                || trimmed.contains("nenhum consumidor")
+                || trimmed.contains("consumidor detectado"))
+        {
+            let pausado =
+                trimmed.contains("sem consumidor") || trimmed.contains("nenhum consumidor");
+            if let Some(runtime) = self.runtimes.get_mut(&source) {
+                runtime.decode_idle = pausado;
+            }
+        }
         let mut cameras_changed = false;
 
         {
@@ -2355,6 +2369,7 @@ impl CamifyApp {
                 runtime.child.take();
                 runtime.stop_deadline = None;
                 runtime.state = runtime.idle_state(transport);
+                runtime.decode_idle = false;
                 control_alive = runtime.control.is_some();
             } else {
                 return;
@@ -2389,6 +2404,7 @@ impl CamifyApp {
                 runtime.control_serial = None;
                 runtime.stop_deadline = None;
                 runtime.state = RunState::Stopped;
+                runtime.decode_idle = false;
                 session = runtime.child.take();
             } else {
                 return;
@@ -3542,6 +3558,10 @@ impl CamifyApp {
                 .runtime(source.id)
                 .map(|runtime| runtime.child.is_some())
                 .unwrap_or(false);
+            let decode_idle = self
+                .runtime(source.id)
+                .map(|runtime| runtime.decode_idle)
+                .unwrap_or(false);
             egui::Frame::none()
                 .fill(CARD_BG)
                 .stroke(egui::Stroke::new(
@@ -3580,6 +3600,24 @@ impl CamifyApp {
                                                 RichText::new("• ativa")
                                                     .size(10.5)
                                                     .color(GREEN)
+                                                    .strong(),
+                                            );
+                                        });
+                                }
+                                if streaming && decode_idle {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(52, 44, 28))
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            ORANGE.linear_multiply(0.5),
+                                        ))
+                                        .rounding(egui::Rounding::same(9.0))
+                                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("• aguardando câmera")
+                                                    .size(10.5)
+                                                    .color(ORANGE)
                                                     .strong(),
                                             );
                                         });
@@ -3689,7 +3727,7 @@ impl CamifyApp {
     }
 
     fn status_ui(&self, ui: &mut egui::Ui) {
-        let (stats, stats_at, handshake, state) = self
+        let (stats, stats_at, handshake, state, decode_idle) = self
             .selected_runtime()
             .map(|runtime| {
                 (
@@ -3697,6 +3735,7 @@ impl CamifyApp {
                     runtime.stats_at,
                     runtime.handshake.clone(),
                     runtime.state,
+                    runtime.decode_idle,
                 )
             })
             .unwrap_or_default();
@@ -3735,6 +3774,13 @@ impl CamifyApp {
                     RunState::Stopped => ("• parado", MUTED),
                 };
                 ui.label(RichText::new(text).size(12.0).color(color));
+                if decode_idle {
+                    ui.label(
+                        RichText::new("• aguardando câmera")
+                            .size(12.0)
+                            .color(ORANGE),
+                    );
+                }
             });
         });
 
@@ -4531,6 +4577,25 @@ mod tests {
         app.store.sources.clear();
         app.maybe_auto_start(id);
         assert!(!app.runtime(id).unwrap().start_after_connect);
+    }
+
+    #[test]
+    fn idle_do_daemon_marca_status() {
+        let mut app = app_for_test();
+        let id = add_source(&mut app, "Sala", Some("A"), "", 10);
+        app.ensure_runtime(id);
+
+        app.on_daemon_line(
+            id,
+            "[idle] sem consumidor em /dev/video10; decode pausado até a câmera ser aberta",
+        );
+        assert!(app.runtime(id).unwrap().decode_idle);
+
+        app.on_daemon_line(
+            id,
+            "[idle] consumidor detectado em /dev/video10; retomando o decode",
+        );
+        assert!(!app.runtime(id).unwrap().decode_idle);
     }
 
     #[test]

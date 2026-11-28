@@ -99,7 +99,8 @@ mostra o nome da fonte. O botão fica na janela de edição da fonte.
 O `camifyd` só decodifica enquanto alguém está lendo o `/dev/videoN`
 (OBS/Chrome/Zoom, viewer ou preview da GUI). Sem consumidor, os frames
 comprimidos são descartados e o `ffmpeg` fica ocioso; ao abrir a câmera, o
-daemon pede um keyframe e retoma. Para forçar o comportamento antigo
+daemon pede um keyframe e retoma. A listagem e o status mostram
+“• aguardando câmera” nesse estado. Para forçar o comportamento antigo
 (decodificar sempre), use `camifyd --decode-always`.
 
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
