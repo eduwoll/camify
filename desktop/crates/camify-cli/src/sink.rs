@@ -108,12 +108,20 @@ impl Sink {
 
         write_mode_file(width, height);
         println!("[sink] {path} configurado: {width}x{height} NV12");
-        Ok(Self::V4l2(V4l2Sink {
+        let sink = V4l2Sink {
             file,
             width,
             height,
             frames: Cell::new(0),
-        }))
+        };
+        // O v4l2loopback só anuncia CAPTURE aos próximos leitores depois que
+        // o produtor inicia o stream (o primeiro write adquire o token de
+        // OUTPUT). Sem isso, o modo "sem consumidor" deixaria a câmera
+        // invisível para o OBS/Chrome até o primeiro frame decodificado.
+        let black = vec![0u8; nv12_size(width, height)];
+        sink.write_frame(&black)
+            .map_err(|err| format!("falha ao preparar o sink v4l2: {err}"))?;
+        Ok(Self::V4l2(sink))
     }
 
     /// Escreve um frame NV12 completo.
@@ -257,6 +265,11 @@ fn write_mode_file(width: u32, height: u32) {
     let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let path = format!("{dir}/camify.mode");
     let _ = fs::write(path, format!("{width}x{height}\n"));
+}
+
+/// Tamanho de um frame NV12 em bytes.
+fn nv12_size(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 3 / 2
 }
 
 fn open_error(path: &str, err: &io::Error) -> String {
