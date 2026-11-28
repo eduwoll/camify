@@ -76,11 +76,11 @@ conectado (USB/AOA ou Wi-Fi) lembrado em `~/.config/camify/gui.conf`
 OBS/Chrome/Zoom a fonte aparece como **`Camify (nome)`** e recebe um
 `/dev/videoN` automático (10, 11, …) — não existe mais campo de caminho v4l2.
 
-**＋ Adicionar aparelho** abre a tela atual em modo de criação: nome, conexão
-(USB ou IP Wi-Fi), câmera, modo e decodificador. **Salvar fonte** lembra a
-conexão e essas configurações; **Abrir** reabre a mesma tela para a fonte.
-O stream continua rodando se você voltar para a lista; abrir outra fonte
-encerra a anterior.
+**+ Adicionar aparelho** abre a configuração em uma **janela separada**, em
+modo de criação: nome, conexão (USB ou IP Wi-Fi), câmera, modo e
+decodificador. **Salvar fonte** lembra a conexão e essas configurações;
+**Abrir** reabre a mesma janela para a fonte. O stream continua rodando se
+você fechar a janela de edição; abrir outra fonte encerra a anterior.
 
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
 quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte

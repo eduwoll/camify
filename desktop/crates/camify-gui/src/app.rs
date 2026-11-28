@@ -34,14 +34,6 @@ const ORANGE: Color32 = Color32::from_rgb(240, 155, 84);
 const RED: Color32 = Color32::from_rgb(245, 120, 120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    /// Lista das fontes salvas (tela inicial).
-    Sources,
-    /// Tela atual: configuração/status/log da fonte selecionada.
-    Config,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunState {
     Stopped,
     Starting,
@@ -117,7 +109,6 @@ pub struct CamifyApp {
     // Fontes persistentes (uma câmera virtual "Camify (nome)" por fonte).
     store: SourceStore,
     store_path: std::path::PathBuf,
-    screen: Screen,
     draft: Option<Source>,
     selected_id: Option<u64>,
     active_id: Option<u64>,
@@ -203,7 +194,6 @@ impl CamifyApp {
             rx,
             store,
             store_path,
-            screen: Screen::Sources,
             draft: None,
             selected_id: None,
             active_id: None,
@@ -272,6 +262,11 @@ impl CamifyApp {
         self.draft
             .as_ref()
             .or_else(|| self.selected_id.and_then(|id| self.store.source(id)))
+    }
+
+    /// A janela de edição/adición de fonte deve existir?
+    fn editor_open(&self) -> bool {
+        self.selected_id.is_some() || self.draft.is_some()
     }
 
     fn active_label(&self) -> String {
@@ -506,7 +501,6 @@ impl CamifyApp {
         }
         self.selected_id = Some(id);
         self.draft = None;
-        self.screen = Screen::Config;
         self.load_working_fields(&source);
         // Deixa o primeiro resultado da listagem definir o aparelho efetivo:
         // evita confundir a abertura da fonte com uma troca física e descartar
@@ -606,7 +600,6 @@ impl CamifyApp {
         };
         self.load_working_fields(&draft);
         self.draft = Some(draft);
-        self.screen = Screen::Config;
         self.push_log(
             "[gui] nova fonte: defina o nome e a conexão; o caminho v4l2 é automático.",
             LogKind::Info,
@@ -626,7 +619,6 @@ impl CamifyApp {
             self.push_log("[gui] rascunho de fonte descartado.", LogKind::Info);
             self.draft = None;
         }
-        self.screen = Screen::Sources;
         self.delete_confirm = None;
         self.save_status = None;
         if self.child.is_none() && self.control.is_some() {
@@ -650,7 +642,6 @@ impl CamifyApp {
         self.persist_store();
         if self.selected_id == Some(id) {
             self.selected_id = None;
-            self.screen = Screen::Sources;
             self.draft = None;
         }
         self.delete_confirm = None;
@@ -859,8 +850,7 @@ impl CamifyApp {
 
     /// Sobe o controle AOA persistente do aparelho efetivo.
     fn ensure_control(&mut self) {
-        if self.screen != Screen::Config
-            || (self.selected_id.is_none() && self.draft.is_none())
+        if !self.editor_open()
             || self.transport != Transport::Usb
             || self.control.is_some()
             || self.child.is_some()
@@ -1943,16 +1933,9 @@ impl CamifyApp {
         self.control_serial = None;
     }
 
-    fn header_ui(&mut self, ui: &mut egui::Ui) {
+    fn header_ui(&mut self, ui: &mut egui::Ui, editor: bool) {
         ui.horizontal(|ui| {
-            if self.screen == Screen::Config {
-                let back = ui
-                    .button(RichText::new("← Fontes").size(13.0))
-                    .on_hover_text("Volta à lista de fontes; o stream continua se estiver ativo.");
-                if back.clicked() {
-                    self.back_to_sources();
-                }
-                ui.add_space(4.0);
+            if editor {
                 let title = if self.draft.is_some() {
                     "Nova fonte".to_string()
                 } else {
@@ -1965,9 +1948,13 @@ impl CamifyApp {
                         .color(Color32::from_rgb(235, 238, 242)),
                 );
                 ui.label(
-                    RichText::new(format!("{} • {}", self.active_v4l2_path(), self.transport.label()))
-                        .size(11.5)
-                        .color(MUTED),
+                    RichText::new(format!(
+                        "{} • {}",
+                        self.active_v4l2_path(),
+                        self.transport.label()
+                    ))
+                    .size(11.5)
+                    .color(MUTED),
                 );
             } else {
                 ui.label(
@@ -2002,6 +1989,17 @@ impl CamifyApp {
                             .size(12.0)
                             .color(MUTED),
                     );
+                }
+
+                if editor
+                    && ui
+                        .button(RichText::new("Fechar").size(13.0))
+                        .on_hover_text(
+                            "Fecha esta janela; o stream continua na lista se estiver ativo.",
+                        )
+                        .clicked()
+                {
+                    self.back_to_sources();
                 }
             });
         });
@@ -2766,7 +2764,7 @@ impl CamifyApp {
                 .color(MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = egui::Button::new(RichText::new("＋ Adicionar aparelho").strong())
+                let button = egui::Button::new(RichText::new("+ Adicionar aparelho").strong())
                     .fill(Color32::from_rgb(38, 92, 62))
                     .min_size(egui::vec2(170.0, 32.0));
                 if ui
@@ -2784,7 +2782,7 @@ impl CamifyApp {
         ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "Selecione uma fonte para abrir a tela de configuração/status. \
+                "Selecione uma fonte para abrir a configuração/status em uma nova janela. \
                  Cada fonte aparece para OBS/Chrome/Zoom como \"Camify (nome)\"; \
                  o /dev/videoN é atribuído automaticamente.",
             )
@@ -3187,7 +3185,7 @@ impl CamifyApp {
         }
     }
 
-    fn log_ui(&mut self, ui: &mut egui::Ui) {
+    fn log_ui(&mut self, ui: &mut egui::Ui, salt: &'static str) {
         let mut clear = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Log").size(17.0).strong());
@@ -3209,7 +3207,7 @@ impl CamifyApp {
         ui.separator();
 
         egui::ScrollArea::both()
-            .id_salt("log_scroll")
+            .id_salt(salt)
             .auto_shrink([false, false])
             .stick_to_bottom(self.auto_scroll)
             .show(ui, |ui| {
@@ -3227,6 +3225,57 @@ impl CamifyApp {
                 }
             });
     }
+    /// Janela nativa separada com a configuração/status/log da fonte.
+    ///
+    /// Usa `show_viewport_immediate` (um OS window de verdade) e painéis com
+    /// IDs próprios para não colidir com os da janela principal.
+    fn editor_ui(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header_editor")
+            .frame(
+                egui::Frame::none()
+                    .fill(HEADER_BG)
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| self.header_ui(ui, true));
+
+        egui::SidePanel::left("config_editor")
+            .resizable(false)
+            .exact_width(360.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(20, 23, 29))
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.config_ui(ui));
+            });
+
+        egui::TopBottomPanel::bottom("log_editor")
+            .resizable(true)
+            .default_height(220.0)
+            .min_height(100.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(14, 16, 20))
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
+            )
+            .show(ctx, |ui| self.log_ui(ui, "log_scroll_editor"));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(BG)
+                    .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.status_ui(ui));
+            });
+    }
 }
 
 impl eframe::App for CamifyApp {
@@ -3237,45 +3286,27 @@ impl eframe::App for CamifyApp {
         self.drain_events();
         self.poll_processes();
 
-        egui::TopBottomPanel::top("header")
+        // Janela principal: lista de fontes (sempre visível).
+        egui::TopBottomPanel::top("header_main")
             .frame(
                 egui::Frame::none()
                     .fill(HEADER_BG)
                     .stroke(egui::Stroke::new(1.0_f32, BORDER))
                     .inner_margin(egui::Margin::symmetric(16.0, 10.0)),
             )
-            .show(ctx, |ui| self.header_ui(ui));
+            .show(ctx, |ui| self.header_ui(ui, false));
 
-        if self.screen == Screen::Config {
-            // O painel de configuração ocupa toda a altura restante; o log
-            // fica na parte de baixo, para que os botões não fiquem escondidos.
-            egui::SidePanel::left("config")
-                .resizable(false)
-                .exact_width(360.0)
-                .frame(
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(20, 23, 29))
-                        .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-                )
-                .show(ctx, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.config_ui(ui));
-                });
-        }
-
-        egui::TopBottomPanel::bottom("log")
+        egui::TopBottomPanel::bottom("log_main")
             .resizable(true)
-            .default_height(if self.screen == Screen::Config { 220.0 } else { 170.0 })
+            .default_height(170.0)
             .min_height(100.0)
             .frame(
                 egui::Frame::none()
                     .fill(Color32::from_rgb(14, 16, 20))
                     .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
             )
-            .show(ctx, |ui| self.log_ui(ui));
+            .show(ctx, |ui| self.log_ui(ui, "log_scroll_main"));
 
-        let sources_screen = self.screen == Screen::Sources;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -3285,14 +3316,52 @@ impl eframe::App for CamifyApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if sources_screen {
-                            self.sources_ui(ui);
-                        } else {
-                            self.status_ui(ui);
-                        }
-                    });
+                    .show(ui, |ui| self.sources_ui(ui));
             });
+
+        // Janela separada de adicionar/editar fonte.
+        if self.editor_open() {
+            let title = if self.draft.is_some() {
+                "Camify — Nova fonte".to_string()
+            } else {
+                self.active_label()
+            };
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([1000.0, 700.0])
+                .with_min_inner_size([820.0, 580.0])
+                .with_resizable(true);
+
+            let mut close_requested = false;
+            let app = &mut *self;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("camify-editor"),
+                builder,
+                |ctx, class| {
+                    if class == egui::ViewportClass::Embedded {
+                        // Backend sem múltiplas janelas: cai num modal.
+                        egui::Window::new("Fonte")
+                            .collapsible(false)
+                            .resizable(true)
+                            .default_size([660.0, 620.0])
+                            .show(ctx, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| app.config_ui(ui));
+                            });
+                        return;
+                    }
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        close_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    }
+                    app.editor_ui(ctx);
+                },
+            );
+            if close_requested {
+                self.back_to_sources();
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3409,7 +3478,6 @@ mod tests {
             rx,
             store: SourceStore::default(),
             store_path: std::env::temp_dir().join("camify-gui-test.conf"),
-            screen: Screen::Sources,
             draft: None,
             selected_id: None,
             active_id: None,
@@ -3654,7 +3722,7 @@ mod tests {
         app.selected_serial = Some("A".to_string());
         app.new_source();
         assert!(app.draft.is_some());
-        assert_eq!(app.screen, Screen::Config);
+        assert!(app.editor_open());
 
         app.source_name = " Sala ".to_string();
         app.camera = "1".to_string();
@@ -3747,7 +3815,7 @@ mod tests {
 
         app.open_source(id);
 
-        assert_eq!(app.screen, Screen::Config);
+        assert!(app.editor_open());
         assert_eq!(app.selected_id, Some(id));
         assert_eq!(app.source_name, "Quarto");
         assert_eq!(app.transport, Transport::Wifi);
