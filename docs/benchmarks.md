@@ -50,8 +50,9 @@ Observações:
 | Exposição manual 10 ms + ISO 800 | latência idêntica; imagem mais escura |
 | `TEMPLATE_RECORD` em vez de `TEMPLATE_PREVIEW` | sem mudança |
 
-Conclusão: os ~55 ms são buffering fixo do HAL/encoder neste aparelho a 30 fps.
-Para baixar disso só com captura high-speed (120 fps) ou outro aparelho.
+Conclusão daquele ensaio: os ~55 ms pareciam buffering fixo do HAL/encoder.
+A reavaliação instrumentada de 2026-11-28 mostrou que a exposição curta reduz
+sim esse tempo; ver a seção específica abaixo.
 
 ## HEVC/MPEG-4 no A57 (2026-11-26)
 
@@ -380,9 +381,123 @@ Valores estáveis das linhas `[stats]` (média das últimas amostras):
   várias instâncias, notebooks) ou para reduzir consumo; em máquinas sem
   Nvidia/ffmpeg com cuvid a sessão falha com erro do ffmpeg.
 
+## Instrumentação por estágio (2026-11-27)
+
+O daemon passou a medir a latência em quatro pontos e imprime uma linha
+`[lat]` a cada 2 s, separada do `[stats]` para não quebrar o parser da GUI:
+
+```
+[lat] chegada p50  ... | ffmpeg p50 ... | escrita p50 ... | total p50 ...
+```
+
+- `chegada`: imediatamente depois de ler o frame do USB/TCP, **antes** de
+  converter para Annex B ou entregar ao ffmpeg/sink. É o `lat` do `[stats]`,
+  agora sem o custo de handoff do processamento.
+- `ffmpeg`: do `write()` no stdin do ffmpeg até a leitura do NV12 no stdout
+  (decode + filtros + pipe). Fica `--` no raw direto, que não usa ffmpeg.
+- `escrita`: duração do `write()` no `v4l2loopback` (≈0 no `--dry-run`).
+- `total`: do PTS do sensor até o frame escrito no sink. É a melhor
+  aproximação de glass-to-glass disponível sem câmera externa.
+
+A correlação entrada/saída do ffmpeg usa uma fila de marcas (capacidade 240);
+se a saída deixar de acompanhar a entrada, as marcas antigas são descartadas.
+
+O relógio do host passou a ser `CLOCK_MONOTONIC` (via `Instant`), imune a
+ajustes de NTP, e o offset PING/PONG usa a amostra de menor RTT dos últimos
+30 PONGs (~60 s), em vez do mínimo histórico. Isso acompanha o drift entre o
+`CLOCK_BOOTTIME` do celular e o host em sessões longas; antes o offset podia
+ficar congelado e distorcer o `p50` em dezenas de ms.
+
+A medição anterior (p50 de chegada) era registrada **depois** de escrever no
+ffmpeg/sink; os números deste documento podem incluir esse handoff. Refaça as
+comparações com a linha `[lat]` antes de concluir qual etapa otimizar.
+
+## High-speed (2026-11-27) — bloqueado no S20 FE
+
+O app implementa o caminho constrained high-speed (60/120/240, H.264/HEVC)
+e o host aceita fps > 60, mas neste S20 FE (SM-G781B, Android 13) o HAL
+entrega **frames pretos** em todos os modos high-speed testados
+(60/120/240, frontal e traseira, com e sem encoder).
+
+Diagnóstico:
+
+- A sessão configura e entrega 120/240 fps; o encoder recebe frames, mas o
+  payload fica em 144–272 B/frame (imagem preta/constante).
+- O capture result mostra exposição/ISO manuais aplicados
+  (ex.: 4,16 ms/ISO 800) e o log do ISP repete
+  `CamX ... ComputeNeutralPoint() Input WB gain is 0`.
+- Testes com exposição/ISO manuais, `CONTROL_AWB_MODE_OFF` +
+  `COLOR_CORRECTION_GAINS`, preview-only (`SurfaceTexture`), ponte GL
+  câmera→surface do encoder e 60 fps deram o mesmo resultado.
+- O log do HAL também mostra `Camera3-OutputStream ... frame dropped ...
+  buffer error` e `FpsStats ... invalid=N`.
+- O modo high-speed responde (callbacks de captura a 120 fps), mas a
+  imagem continua preta: a falha está no caminho ISP/high-speed do HAL,
+  não na surface do encoder.
+
+Conclusão: não é exposição nem surface; é limitação do HAL/firmware. Os
+modos high-speed ficaram **desabilitados por padrão**
+(`HIGH_SPEED_ENABLED=false` em `Capabilities.kt`). O código (sessão
+constrained + ponte GL + ajuste do host para fps > 60) fica para testar em
+outro aparelho/firmware.
+
+As medições de latência obtidas nesses testes (chegada ~30 ms, total
+~52 ms em 720p120) foram medidas sobre frames pretos e **não valem** como
+benchmark de imagem; não use esses números para comparar com 30 fps.
+
+## Exposição curta e divisão captura/encoder (2026-11-28)
+
+S20 FE, câmera frontal, 1080p30 H.264 `OMX.qcom.video.encoder.avc`, AOA,
+`--dry-run`. Novos logs do app separam o resultado do Camera2 (`cap_done`) da
+saída do encoder (`enc_lat`). Todas as sessões ficaram em 30 fps, sem quedas e
+com o slot de envio vazio. As medições foram feitas na mesma cena, em execuções
+consecutivas; pequenas variações entre rodadas continuam existindo.
+
+| Exposição / ISO | `cap_done` | `enc_lat` | Chegada p50 no host |
+|---|---:|---:|---:|
+| AE, 29,99 ms / ISO 5237 | 68–73 ms | 76–82 ms | ~80 ms |
+| Manual, 10 ms / ISO 3200 | 48–52 ms | 56–59 ms | **58,6–60,5 ms** |
+| Manual, 5 ms / ISO 3200 | 43–47 ms | 51–55 ms | **53,8 ms** |
+
+- Na baseline, o resultado do Camera2 já carrega quase todo o atraso: o encoder
+  acrescenta apenas ~9 ms. O USB, o writer e a cópia do access unit não são o
+  gargalo.
+- 10 ms removeu aproximadamente **20–22 ms** e 5 ms aproximadamente **26 ms**
+  da latência de chegada. O ganho é real no timestamp do sensor, não uma mudança
+  de relógio ou de ponto de medição.
+- O custo é fotográfico: AE e ISO ficam manuais. Conforme a iluminação, a imagem
+  pode ficar sub/superexposta e com mais ruído. O AE automático continua sendo
+  o padrão.
+- O app oferece as variantes opt-in `1920x1080@30:h264#ll10ms` e `#ll5ms` no
+  probe/GUI e pelo `camifyd --mode`. `ll10ms` é o compromisso recomendado;
+  `ll5ms` é o modo mais agressivo. As variantes usam ISO 12.800 e 32.000,
+  respectivamente, para não deixar a cena de teste subexposta; isso aumenta o
+  ruído e pode superexpor ambientes claros. Na validação final pelos
+  identificadores selecionáveis, o modo automático ficou em ~81 ms, `ll10ms`
+  em ~60–61 ms e `ll5ms` em ~55–56 ms; o AE do modo padrão permaneceu em
+  29,99 ms.
+
+Testes que **não** reduziram a latência nessa mesma rodada:
+
+| Tentativa | Resultado |
+|---|---|
+| `vendor.qti-ext-enc-low-latency.enable=1` | chave chegou ao input format; p50 ~79,7 ms |
+| `operating-rate=60` (captura/encode a 30) | p50 ~79,5 ms |
+| `NOISE_REDUCTION_MODE_OFF` + `EDGE_MODE_OFF` | p50 ~79,4 ms; não compensa perder qualidade |
+| 1280x720 com AE | p50 ~76 ms; ganho pequeno frente à perda de resolução |
+| 640x480 com AE | p50 ~82 ms; pior que 1080p nessa condição |
+
+O stream use case `VIDEO_CALL` (API 33) poderia otimizar o pipeline em outros
+aparelhos, mas este HAL não anuncia `REQUEST_AVAILABLE_CAPABILITIES_STREAM_USE_CASE`.
+Ele não é uma opção no S20 FE atual.
+
 ## Pendente
 
 - Sink `v4l2loopback` (carregado com `pkexec`).
 - Glass-to-glass físico (câmera de 240 fps ou LED + fotodiodo).
 - Comparação de tuning do encoder (`latency=0`, `TEMPLATE_RECORD`, operating rate).
+- Medir `[lat]` no S20 FE em `--dry-run` e com sink real; reavaliar NVDEC
+  pela latência de **saída** (`total`), não só pela chegada.
+- Testar high-speed em outro aparelho/firmware (no S20 FE o HAL entrega
+  imagem preta; modos desabilitados por padrão).
 

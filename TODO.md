@@ -66,6 +66,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Modo na GUI apenas selecionável; trocar reinicia o streaming automaticamente
 - [ ] Rotação/orientação da imagem (host ou app)
 - [x] Estatísticas na tela do celular e no daemon
+- [x] Variantes H.264 `#ll10ms`/`#ll5ms` com exposição curta opt-in (−20/26 ms no S20 FE)
 - [x] Reconexão/queda de cabo sem matar o daemon
 
 ## M3 — Produto no Linux
@@ -73,6 +74,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Transporte AOA (usbfs direto) para o vídeo, sem depender de `adb`
 - [x] GUI descobre aparelho, faz probe e transmite só por AOA (sem adb)
 - [x] Comparação de latência AOA vs ADB legado (p50 equivalente; RTT menor)
+- [x] Instrumentação por estágio (`[lat]`: chegada, ffmpeg, escrita, total) e clock monotônico
 - [ ] Instalador: `.deb`/AppImage, `systemd --user`, udev, polkit
 - [ ] Auto-carregar `v4l2loopback` com `exclusive_caps=1`
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
@@ -91,7 +93,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [ ] Raw 1080p30 quando o link USB 3.0 for confirmado
 - [x] NVDEC (`h264_cuvid`/`hevc_cuvid`) opcional na GUI/CLI; latência igual, CPU do host ~2x menor (ver `docs/benchmarks.md`)
 - [ ] Áudio (UAC ou fonte virtual no PipeWire)
-- [ ] Spike 1080p120 high-speed → 60 fps no host
+- [~] High-speed 60/120/240 implementado, mas desabilitado: HAL do S20 FE entrega imagem preta
+- [ ] Testar high-speed em outro aparelho/firmware (`HIGH_SPEED_ENABLED=true`)
 - [ ] Windows (Media Foundation virtual camera) e macOS
 - [ ] Modo UVC nativo via root/configfs (opcional, fora do produto)
 
