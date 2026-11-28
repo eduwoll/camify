@@ -25,6 +25,7 @@ use camify_core::{
 };
 
 use crate::args::Args;
+use crate::consumer::ConsumerGate;
 use crate::handshake::{self, Handshake, StreamCodec};
 use crate::sink::Sink;
 use crate::util::{lock, mono_us, sleep_interruptible};
@@ -424,6 +425,13 @@ fn run_stream(
     drop(stream);
 
     let stop = Arc::new(AtomicBool::new(false));
+    // Sem consumidor no /dev/videoN não há decode: o ffmpeg fica ocioso e o
+    // fluxo retoma com keyframe quando OBS/Chrome/ffplay abrir a câmera.
+    let consumer = Arc::new(if args.dry_run || args.decode_always {
+        ConsumerGate::always()
+    } else {
+        ConsumerGate::monitor(&args.v4l2, stop.clone())
+    });
     let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let metrics = Arc::new(Metrics::new());
     // O app avisa (`stopped`) quando encerra a transmissão do lado dele: o
@@ -505,6 +513,7 @@ fn run_stream(
         let error_thread = error.clone();
         let device_stopped_thread = device_stopped.clone();
         let marks_thread = frame_marks.clone();
+        let consumer_thread = consumer.clone();
         spawned = threads.spawn("socket-reader", move || {
             reader_loop(
                 reader,
@@ -516,6 +525,7 @@ fn run_stream(
                 stop_thread,
                 error_thread,
                 device_stopped_thread,
+                consumer_thread,
             )
         });
     }
@@ -530,6 +540,7 @@ fn run_stream(
             let stop_thread = stop.clone();
             let error_thread = error.clone();
             let marks_thread = frame_marks.clone();
+            let consumer_thread = consumer.clone();
             spawned = threads.spawn("ffmpeg-out", move || {
                 output_loop(
                     stdout,
@@ -540,6 +551,7 @@ fn run_stream(
                     metrics_thread,
                     stop_thread,
                     error_thread,
+                    consumer_thread,
                 )
             });
         }
@@ -1280,12 +1292,14 @@ fn reader_loop(
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
     device_stopped: Arc<AtomicBool>,
+    consumer: Arc<ConsumerGate>,
 ) {
     let mut clock = ClockOffset::new();
     let mut last_frame_id: Option<u32> = None;
     let mut payload: Vec<u8> = Vec::new();
     let mut annex: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut last_pause = Instant::now() - Duration::from_secs(10);
+    let mut consuming = consumer.active();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1323,6 +1337,10 @@ fn reader_loop(
                 }
             }
         };
+
+        let active = consumer.active();
+        let resumed = active && !consuming;
+        consuming = active;
 
         match header.type_ {
             FrameType::Text => {
@@ -1407,6 +1425,17 @@ fn reader_loop(
                                 ),
                             );
                             break;
+                        }
+
+                        if !active {
+                            *awaiting_keyframe = true;
+                            *csd_written = false;
+                            continue;
+                        }
+                        if resumed {
+                            *awaiting_keyframe = true;
+                            *csd_written = false;
+                            send_text(&tx, "request_keyframe");
                         }
 
                         annex.clear();
@@ -1529,6 +1558,10 @@ fn reader_loop(
                             break;
                         }
 
+                        if !active {
+                            continue;
+                        }
+
                         if let Err(message) = validate_nv12_payload(payload.len(), *frame_size) {
                             fail(
                                 &stop,
@@ -1585,6 +1618,11 @@ fn reader_loop(
                             );
                             break;
                         }
+
+                        if !active {
+                            continue;
+                        }
+
                         if let Err(message) = validate_nv12_payload(payload.len(), *frame_size) {
                             fail(
                                 &stop,
@@ -1747,6 +1785,7 @@ fn output_loop(
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    consumer: Arc<ConsumerGate>,
 ) {
     let mut frame = vec![0u8; frame_size];
     let mut last_cpu_us = procstat::cpu_us(ffmpeg_pid);
@@ -1772,6 +1811,12 @@ fn output_loop(
                         metrics.decode_frames.fetch_add(1, Ordering::Relaxed);
                     }
                     last_cpu_us = Some(cpu_now);
+                }
+
+                // Sem leitor no /dev/videoN, drena a saída do ffmpeg sem
+                // escrever frames velhos no loopback.
+                if !consumer.active() {
+                    continue;
                 }
 
                 let write_started_us = mono_us();
@@ -2175,6 +2220,7 @@ mod tests {
             port: 0,
             v4l2: "/dev/null".to_string(),
             dry_run: true,
+            decode_always: false,
             probe: false,
             list_usb: false,
             reset_usb: false,

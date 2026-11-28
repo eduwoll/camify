@@ -96,6 +96,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Várias fontes transmitindo ao mesmo tempo (runtime/controle/sessão/preview por fonte e portas AOA independentes)
 - [x] Um viewer (`ffplay`) por fonte, sem bloquear o viewer das outras
 - [x] Botão **Conectar e iniciar** na listagem: abre a fonte, conecta e transmite assim que o aparelho fica pronto
+- [x] Decode sob demanda: só decodifica enquanto algum processo lê o `/dev/videoN` (`--decode-always` desativa)
 - [ ] Tray/autostart
 - [ ] Documentação de uso e solução de problemas
 - [ ] Matriz de testes: OBS, Chrome, Firefox, Zoom, Teams

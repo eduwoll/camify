@@ -31,6 +31,7 @@ OPÇÕES:
     --control          Mantém o AOA aberto e serve sessões locais (GUI)
     --attach           Sessão num --control ativo (envia start e transmite)
     --dry-run          Processa e descarta os frames (não abre o v4l2)
+    --decode-always    Decodifica mesmo sem consumidor no /dev/videoN
     --decoder <MODO>   Decodificador de vídeo: cpu (padrão) ou nvdec (Nvidia)
     --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
     --mode <ID>        Inicia no modo específico (ex.:
@@ -58,6 +59,8 @@ pub struct Args {
     pub port: u16,
     pub v4l2: String,
     pub dry_run: bool,
+    /// Decodifica sempre, mesmo sem nenhum processo lendo o `/dev/videoN`.
+    pub decode_always: bool,
     pub probe: bool,
     pub list_usb: bool,
     pub reset_usb: bool,
@@ -84,6 +87,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         port: DEFAULT_PORT,
         v4l2: DEFAULT_V4L2.to_string(),
         dry_run: false,
+        decode_always: false,
         probe: false,
         list_usb: false,
         reset_usb: false,
@@ -102,6 +106,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         match arg {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
             "--dry-run" => args.dry_run = true,
+            "--decode-always" => args.decode_always = true,
             "--probe" => args.probe = true,
             "--list-usb" => args.list_usb = true,
             "--reset-usb" => args.reset_usb = true,
@@ -248,6 +253,7 @@ mod tests {
         assert_eq!(args.port, 5000);
         assert_eq!(args.v4l2, "/dev/video10");
         assert!(!args.dry_run);
+        assert!(!args.decode_always);
         assert!(!args.probe);
         assert!(!args.list_usb);
         assert!(!args.reset_usb);
@@ -278,6 +284,7 @@ mod tests {
             "--host=192.168.0.42",
             "--camera=1",
             "--dry-run",
+            "--decode-always",
             "--probe",
             "--list-usb",
             "--reset-usb",
@@ -291,6 +298,7 @@ mod tests {
         assert_eq!(args.host.as_deref(), Some("192.168.0.42"));
         assert_eq!(args.camera.as_deref(), Some("1"));
         assert!(args.dry_run);
+        assert!(args.decode_always);
         assert!(args.probe);
         assert!(args.list_usb);
         assert!(args.reset_usb);

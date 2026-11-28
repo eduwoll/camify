@@ -7,6 +7,7 @@
 
 mod aoa;
 mod args;
+mod consumer;
 mod ffmpeg;
 mod handshake;
 mod probe;
