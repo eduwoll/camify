@@ -120,6 +120,9 @@ struct SourceRuntime {
     state: RunState,
     stop_deadline: Option<Instant>,
     pending_start: Option<DaemonConfig>,
+    /// Botão "Conectar e iniciar": sobe a sessão assim que o controle/probe
+    /// da fonte ficar pronto.
+    start_after_connect: bool,
     last_config: Option<DaemonConfig>,
 
     stats: Stats,
@@ -878,6 +881,38 @@ impl CamifyApp {
         }
     }
 
+    /// Configuração persistida de uma fonte, independente da fonte aberta na
+    /// GUI (usada pelo "Conectar e iniciar" do cartão da lista).
+    fn config_for_source(&self, id: u64) -> Option<DaemonConfig> {
+        let source = self.store.source(id)?;
+        let usb = source.transport == Transport::Usb;
+        let serial = if usb {
+            source
+                .serial
+                .as_ref()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let host = if usb {
+            None
+        } else {
+            Some(source.host.trim().to_string()).filter(|value| !value.is_empty())
+        };
+        Some(DaemonConfig {
+            binary: self.daemon_path.trim().to_string(),
+            serial,
+            host,
+            port: if usb { source.bridge_port() } else { WIFI_PORT },
+            v4l2: source.v4l2_path(),
+            camera: Some(source.camera.trim().to_string()).filter(|value| !value.is_empty()),
+            mode: Some(source.mode.trim().to_string()).filter(|value| !value.is_empty()),
+            decoder: source.decoder.clone(),
+            attach: usb,
+        })
+    }
+
     /// Modos da câmera selecionada segundo o último probe da fonte aberta.
     fn modes_for_selection(&self) -> Vec<String> {
         let Some(runtime) = self.selected_runtime() else {
@@ -999,6 +1034,7 @@ impl CamifyApp {
                 if let Some(runtime) = self.runtime_mut(id) {
                     runtime.state = RunState::Stopped;
                     runtime.control_serial = None;
+                    runtime.start_after_connect = false;
                 }
                 self.last_error = Some(format!("falha ao iniciar o controle: {err}"));
                 self.push_log(format!("[gui] falha ao iniciar o controle: {err}"), LogKind::Error);
@@ -1024,6 +1060,7 @@ impl CamifyApp {
             Some(runtime) => {
                 runtime.stop_deadline = None;
                 runtime.pending_start = None;
+                runtime.start_after_connect = false;
                 runtime.control_ready = false;
                 runtime.control_serial = None;
                 runtime.state = RunState::Stopped;
@@ -1064,6 +1101,7 @@ impl CamifyApp {
             Some(runtime) => {
                 runtime.stop_deadline = None;
                 runtime.pending_start = None;
+                runtime.start_after_connect = false;
                 runtime.control_ready = false;
                 runtime.control_serial = None;
                 runtime.state = RunState::Stopped;
@@ -1168,6 +1206,7 @@ impl CamifyApp {
             Err(err) => {
                 if let Some(runtime) = self.runtime_mut(id) {
                     runtime.state = RunState::Stopped;
+                    runtime.start_after_connect = false;
                 }
                 self.last_error = Some(format!("falha ao iniciar o probe Wi-Fi: {err}"));
                 self.push_log(
@@ -1370,6 +1409,9 @@ impl CamifyApp {
                 ),
                 LogKind::Info,
             );
+            if !is_wifi {
+                self.maybe_auto_start(source);
+            }
         } else if text.trim().starts_with('[')
             || stderr
             || text.contains("falha")
@@ -1397,6 +1439,15 @@ impl CamifyApp {
         let Some(id) = self.selected_id else {
             return;
         };
+        self.start_source(id);
+    }
+
+    /// Inicia a sessão de uma fonte já conectada (controle AOA/probe Wi-Fi
+    /// pronto), usando as configurações persistidas dessa fonte.
+    fn start_source(&mut self, id: u64) {
+        if self.resetting {
+            return;
+        }
         if self
             .runtime(id)
             .map(|runtime| runtime.child.is_some())
@@ -1404,13 +1455,19 @@ impl CamifyApp {
         {
             return;
         }
+        let Some(config) = self.config_for_source(id) else {
+            return;
+        };
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
         if !self
             .runtime(id)
             .map(|runtime| runtime.control_ready)
             .unwrap_or(false)
         {
             self.push_log(
-                match self.transport {
+                match source.transport {
                     Transport::Usb => {
                         "[gui] clique em Conectar para abrir o controle AOA \
                          antes de iniciar."
@@ -1425,7 +1482,6 @@ impl CamifyApp {
         }
         // Um novo Start do usuário rearma o reset automático do v4l2.
         self.auto_reset_used = false;
-        let config = self.current_config();
 
         // O caminho v4l2 é sempre automático: antes de abrir a sessão,
         // garante que o módulo tem um /dev/videoN com o rótulo de cada fonte.
@@ -1433,7 +1489,7 @@ impl CamifyApp {
             self.push_log(
                 format!(
                     "[gui] preparando {} ({} fonte(s)); um pkexec pode pedir autorização…",
-                    self.active_name(),
+                    source.display_name(),
                     self.store.sources.len()
                 ),
                 LogKind::Info,
@@ -1443,6 +1499,133 @@ impl CamifyApp {
         }
 
         self.start_config_for(id, config);
+    }
+
+    /// Botão da listagem: abre a fonte, conecta se preciso e inicia a sessão
+    /// assim que o controle/probe ficar pronto.
+    fn connect_and_start(&mut self, id: u64) {
+        if self.resetting {
+            self.push_log(
+                "[gui] aguarde o reset do v4l2 terminar para iniciar a fonte.",
+                LogKind::Warn,
+            );
+            return;
+        }
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
+        self.selected_id = Some(id);
+        self.draft = None;
+        self.load_working_fields(&source);
+
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.child.is_some())
+            .unwrap_or(false)
+        {
+            self.push_log(
+                format!("[gui] {}: já está transmitindo.", source.display_name()),
+                LogKind::Info,
+            );
+            return;
+        }
+        if self
+            .runtime(id)
+            .map(|runtime| runtime.control_ready)
+            .unwrap_or(false)
+        {
+            self.push_log(
+                format!("[gui] {}: iniciando transmissão…", source.display_name()),
+                LogKind::Info,
+            );
+            self.start_source(id);
+            return;
+        }
+        if self.daemon_path.trim().is_empty() {
+            self.last_error = Some("caminho do camifyd vazio".to_string());
+            self.push_log(
+                "[gui] caminho do camifyd vazio; preencha em Executáveis.",
+                LogKind::Error,
+            );
+            return;
+        }
+        match source.transport {
+            Transport::Usb
+                if self
+                    .selected_serial
+                    .as_ref()
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true) =>
+            {
+                self.push_log(
+                    "[gui] selecione um aparelho USB antes de conectar.",
+                    LogKind::Warn,
+                );
+                return;
+            }
+            Transport::Wifi if self.wifi_host.trim().is_empty() => {
+                self.last_error = Some("informe o IP do aparelho (Wi-Fi)".to_string());
+                self.push_log(
+                    "[gui] IP do aparelho vazio; digite o IP mostrado no celular.",
+                    LogKind::Error,
+                );
+                return;
+            }
+            _ => {}
+        }
+
+        let connecting = self
+            .runtime(id)
+            .map(|runtime| runtime.control.is_some())
+            .unwrap_or(false);
+        if let Some(runtime) = self.runtime_mut(id) {
+            runtime.start_after_connect = true;
+        }
+        if connecting {
+            self.push_log(
+                format!(
+                    "[gui] {}: já conectando; a transmissão começa quando o aparelho \
+                     estiver pronto.",
+                    source.display_name()
+                ),
+                LogKind::Info,
+            );
+            return;
+        }
+
+        self.push_log(
+            format!(
+                "[gui] {}: conectando para iniciar a transmissão…",
+                source.display_name()
+            ),
+            LogKind::Info,
+        );
+        match source.transport {
+            Transport::Usb => self.ensure_control(),
+            Transport::Wifi => self.connect_wifi(),
+        }
+    }
+
+    /// Inicia a sessão de uma fonte quando o controle/probe dela fica pronto,
+    /// se o usuário usou "Conectar e iniciar" na listagem.
+    fn maybe_auto_start(&mut self, id: u64) {
+        if self.resetting {
+            return;
+        }
+        let ready = self
+            .runtime(id)
+            .map(|runtime| runtime.control_ready)
+            .unwrap_or(false);
+        if !ready {
+            return;
+        }
+        let pending = self
+            .runtime_mut(id)
+            .map(|runtime| std::mem::take(&mut runtime.start_after_connect))
+            .unwrap_or(false);
+        if pending {
+            self.start_source(id);
+        }
     }
 
     /// Inicia a sessão de uma fonte específica, sem depender da fonte aberta.
@@ -1714,6 +1897,7 @@ impl CamifyApp {
             }
             // Um Stop explícito cancela qualquer reinício pendente.
             runtime.pending_start = None;
+            runtime.start_after_connect = false;
             let Some(child) = runtime.child.as_ref() else {
                 runtime.state = RunState::Stopped;
                 return;
@@ -1830,7 +2014,7 @@ impl CamifyApp {
                     let label = self
                         .store
                         .source(source)
-                        .map(Source::label)
+                        .map(Source::display_name)
                         .unwrap_or_else(|| format!("fonte {source}"));
                     let kind = classify_line(&text, stderr);
                     self.push_log(format!("[{label}] {text}"), kind);
@@ -1950,13 +2134,17 @@ impl CamifyApp {
                             let label = self
                                 .store
                                 .source(id)
-                                .map(Source::label)
+                                .map(Source::display_name)
                                 .unwrap_or_else(|| format!("fonte {id}"));
                             self.push_log(
                                 format!("[gui] reiniciando {label} com a configuração anterior…"),
                                 LogKind::Info,
                             );
                             self.start_config_for(id, config);
+                        }
+                        let ids = self.runtimes.keys().copied().collect::<Vec<_>>();
+                        for id in ids {
+                            self.maybe_auto_start(id);
                         }
                     } else {
                         self.pending_restarts.clear();
@@ -2258,6 +2446,7 @@ impl CamifyApp {
                 } else {
                     if let Some(runtime) = self.runtime_mut(id) {
                         runtime.state = RunState::Stopped;
+                        runtime.start_after_connect = false;
                     }
                     if self.selected_id == Some(id) {
                         self.last_error = Some(format!(
@@ -2273,6 +2462,9 @@ impl CamifyApp {
                     );
                 }
             } else {
+                if let Some(runtime) = self.runtime_mut(id) {
+                    runtime.start_after_connect = false;
+                }
                 self.push_log(
                     format!(
                         "[gui] {label}: controle AOA (pid {pid}) encerrado (código {code})"
@@ -2281,6 +2473,7 @@ impl CamifyApp {
                 );
                 self.refresh_devices();
             }
+            self.maybe_auto_start(id);
         }
 
         if preview_done {
@@ -3296,9 +3489,10 @@ impl CamifyApp {
         ui.add_space(2.0);
         ui.label(
             RichText::new(
-                "Selecione uma fonte para abrir a configuração/status em uma nova janela. \
-                 Cada fonte aparece para OBS/Chrome/Zoom como \"Camify (nome)\"; \
-                 o /dev/videoN é atribuído automaticamente.",
+                "Cada fonte tem “Conectar e iniciar”: abre a fonte, conecta ao aparelho \
+                 e começa a transmitir assim que ele fica pronto. “Abrir” mostra a \
+                 configuração/status em uma nova janela. Para OBS/Chrome/Zoom cada fonte \
+                 aparece como \"Camify (nome)\"; o /dev/videoN é automático.",
             )
             .size(11.0)
             .color(MUTED),
@@ -3338,6 +3532,7 @@ impl CamifyApp {
         }
 
         let mut open = None;
+        let mut connect_start = None;
         let mut remove = None;
         let mut confirm = None;
         let mut cancel = false;
@@ -3415,6 +3610,25 @@ impl CamifyApp {
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let connect_label = if streaming {
+                                "Transmitindo"
+                            } else {
+                                "Conectar e iniciar"
+                            };
+                            let connect = ui
+                                .add_enabled(
+                                    !self.resetting && !streaming,
+                                    egui::Button::new(RichText::new(connect_label).strong())
+                                        .fill(Color32::from_rgb(38, 92, 62))
+                                        .min_size(egui::vec2(146.0, 30.0)),
+                                )
+                                .on_hover_text(
+                                    "Abre a fonte, conecta ao aparelho (USB/AOA ou Wi-Fi) \
+                                     e inicia a transmissão assim que ele estiver pronto.",
+                                );
+                            if connect.clicked() {
+                                connect_start = Some(source.id);
+                            }
                             if ui
                                 .add(
                                     egui::Button::new(RichText::new("Abrir").strong())
@@ -3459,6 +3673,9 @@ impl CamifyApp {
 
         if let Some(id) = open {
             self.open_source(id);
+        }
+        if let Some(id) = connect_start {
+            self.connect_and_start(id);
         }
         if let Some(id) = remove {
             self.delete_source(id);
@@ -4229,6 +4446,91 @@ mod tests {
         app.camera = "0".to_string();
         assert_eq!(app.modes_for_selection(), vec!["1920x1080@30:h264"]);
         assert!(app.runtime(id).unwrap().child.is_none());
+    }
+
+    #[test]
+    fn conectar_e_iniciar_marca_intencao_e_abre_a_fonte() {
+        let mut app = app_for_test();
+        let id = add_source(&mut app, "Sala", Some("A"), "", 10);
+        app.daemon_path = "/caminho/inexistente/camifyd".to_string();
+
+        app.connect_and_start(id);
+
+        assert_eq!(app.selected_id, Some(id));
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.text.contains("conectando para iniciar a transmissão")));
+        // A falha ao subir o controle cancela a intenção de auto-início.
+        let runtime = app.runtime(id).unwrap();
+        assert!(runtime.control.is_none());
+        assert!(!runtime.start_after_connect);
+    }
+
+    #[test]
+    fn conectar_e_iniciar_espera_conexao_em_andamento() {
+        let mut app = app_for_test();
+        let id = add_source(&mut app, "Sala", Some("A"), "", 10);
+        app.daemon_path = "camifyd".to_string();
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .unwrap();
+        app.ensure_runtime(id).control = Some(child);
+
+        app.connect_and_start(id);
+
+        assert_eq!(app.selected_id, Some(id));
+        assert!(app.runtime(id).unwrap().start_after_connect);
+        assert!(app.runtime(id).unwrap().control.is_some());
+        assert!(app
+            .log
+            .iter()
+            .any(|line| line.text.contains("já conectando")));
+
+        if let Some(mut child) = app.ensure_runtime(id).control.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    #[test]
+    fn config_da_fonte_nao_depende_da_fonte_aberta() {
+        let mut app = app_for_test();
+        let id = add_source(&mut app, "Wi-Fi", None, "192.168.0.42", 12);
+        {
+            let source = app.store.source_mut(id).unwrap();
+            source.camera = "1".to_string();
+            source.mode = "1280x720@30:h264".to_string();
+            source.decoder = "nvdec".to_string();
+        }
+
+        let config = app.config_for_source(id).unwrap();
+        assert_eq!(config.host.as_deref(), Some("192.168.0.42"));
+        assert!(config.serial.is_none());
+        assert!(!config.attach);
+        assert_eq!(config.port, 5000);
+        assert_eq!(config.v4l2, "/dev/video12");
+        assert_eq!(config.camera.as_deref(), Some("1"));
+        assert_eq!(config.mode.as_deref(), Some("1280x720@30:h264"));
+        assert_eq!(config.decoder, "nvdec");
+    }
+
+    #[test]
+    fn maybe_auto_start_so_consome_a_intencao_quando_pronto() {
+        let mut app = app_for_test();
+        let id = add_source(&mut app, "Sala", Some("A"), "", 10);
+        app.ensure_runtime(id).start_after_connect = true;
+
+        app.maybe_auto_start(id);
+        assert!(app.runtime(id).unwrap().start_after_connect);
+
+        app.ensure_runtime(id).control_ready = true;
+        // Remove a fonte para o start abortar antes do pkexec/daemon.
+        app.store.sources.clear();
+        app.maybe_auto_start(id);
+        assert!(!app.runtime(id).unwrap().start_after_connect);
     }
 
     #[test]

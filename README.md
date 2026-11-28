@@ -80,10 +80,12 @@ não existe mais campo de caminho v4l2.
 **+ Adicionar aparelho** abre a configuração em uma **janela separada**, em
 modo de criação: nome, conexão (USB ou IP Wi-Fi), câmera, modo e
 decodificador. **Salvar fonte** lembra a conexão e essas configurações;
-**Abrir** reabre a mesma janela para a fonte. Cada fonte tem o seu próprio
-runtime: fechar a janela não para o stream e **várias fontes podem transmitir
-ao mesmo tempo**, cada uma no seu `/dev/videoN`. O cabeçalho da janela
-principal mostra quantas estão em transmissão.
+**Abrir** reabre a mesma janela para a fonte e **Conectar e iniciar** (na
+listagem) conecta ao aparelho e já começa a transmitir assim que ele fica
+pronto. Cada fonte tem o seu próprio runtime: fechar a janela não para o
+stream e **várias fontes podem transmitir ao mesmo tempo**, cada uma no seu
+`/dev/videoN`. O cabeçalho da janela principal mostra quantas estão em
+transmissão.
 
 Na lista, **Mostrar previews** liga thumbnails de 160×90 a 5 fps de **cada
 fonte que está transmitindo** (as demais mostram “sem transmissão” ou a última
