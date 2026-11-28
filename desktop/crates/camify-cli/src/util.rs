@@ -1,9 +1,9 @@
 //! Utilitários pequenos compartilhados pelo daemon.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::signals;
 
@@ -37,14 +37,14 @@ pub fn sleep_interruptible(duration: Duration, stop: Option<&AtomicBool>) -> boo
     }
 }
 
-/// Relógio wall clock do host em microssegundos desde a epoch.
+/// Relógio monotônico do host em microssegundos.
 ///
-/// É o mesmo relógio usado nos timestamps de PING/PONG; se o relógio do
-/// sistema for ajustado durante a sessão, a latência pode ficar estranha até
-/// o próximo PONG com RTT menor.
-pub fn unix_us() -> u64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_micros().min(u64::MAX as u128) as u64,
-        Err(_) => 0,
-    }
+/// Usado nos timestamps de PING/PONG e nas medições de latência. É baseado em
+/// `Instant` (CLOCK_MONOTONIC), então um ajuste de NTP não faz a latência
+/// "saltar"; o offset em relação ao `CLOCK_BOOTTIME` do celular é estimado
+/// pelos PONGs.
+pub fn mono_us() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let origin = ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_micros().min(u64::MAX as u128) as u64
 }

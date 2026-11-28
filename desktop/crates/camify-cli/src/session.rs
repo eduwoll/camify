@@ -8,6 +8,7 @@
 //! junta as threads) e devolve o motivo. O loop externo em `main` reconecta
 //! após 2 s.
 
+use std::collections::VecDeque;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, ChildStdin, ChildStdout};
@@ -25,7 +26,7 @@ use camify_core::{
 use crate::args::Args;
 use crate::handshake::{self, Handshake, StreamCodec};
 use crate::sink::Sink;
-use crate::util::{lock, sleep_interruptible, unix_us};
+use crate::util::{lock, mono_us, sleep_interruptible};
 use crate::{aoa, ffmpeg, procstat, signals};
 
 /// Limite de sanidade para um payload de frame (proteção contra lixo no socket).
@@ -62,6 +63,9 @@ const CONNECT_DELAY: Duration = Duration::from_millis(500);
 const STATS_PERIOD: Duration = Duration::from_secs(1);
 /// Intervalo de PING/PONG.
 const PING_PERIOD: Duration = Duration::from_secs(2);
+/// Máximo de marcas de entrada aguardando a saída do ffmpeg. Se a saída parar
+/// de acompanhar a entrada, as marcas antigas são descartadas.
+const PIPE_MARK_CAP: usize = 240;
 
 /// Como a sessão terminou.
 #[derive(Debug)]
@@ -414,6 +418,9 @@ fn run_stream(
 
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
 
+    // Correlaciona cada frame entregue ao ffmpeg com o NV12 que sai dele.
+    let frame_marks: FrameMarks = Arc::new(Mutex::new(VecDeque::new()));
+
     // Informa ao app a banda estimada do link para o aviso de raw.
     let usb_speed = usb_speed_mbps(args.device.as_deref());
     let link_bytes = effective_link_bytes(usb_speed);
@@ -455,11 +462,13 @@ fn run_stream(
         let stop_thread = stop.clone();
         let error_thread = error.clone();
         let device_stopped_thread = device_stopped.clone();
+        let marks_thread = frame_marks.clone();
         spawned = threads.spawn("socket-reader", move || {
             reader_loop(
                 reader,
                 target,
                 pending,
+                marks_thread,
                 tx_thread,
                 metrics_thread,
                 stop_thread,
@@ -478,12 +487,14 @@ fn run_stream(
             let metrics_thread = metrics.clone();
             let stop_thread = stop.clone();
             let error_thread = error.clone();
+            let marks_thread = frame_marks.clone();
             spawned = threads.spawn("ffmpeg-out", move || {
                 output_loop(
                     stdout,
                     sink_out,
                     sink_frame_size,
                     ffmpeg_pid,
+                    marks_thread,
                     metrics_thread,
                     stop_thread,
                     error_thread,
@@ -711,6 +722,10 @@ fn print_session_header(
     println!(
         " sink formato: {SINK_WIDTH}x{SINK_HEIGHT} ({sink_frame_size} bytes, fixo)"
     );
+    println!(
+        " medição     : chegada (sensor→host), ffmpeg (stdin→stdout), \
+         escrita (sink), total (sensor→sink)"
+    );
     println!("{border}\n");
 }
 
@@ -760,7 +775,7 @@ fn raw_frame_age(clock: &ClockOffset, header: &FrameHeader) -> Option<i128> {
     if !clock.has_sample() || header.pts_us == 0 {
         return None;
     }
-    let age = unix_us() as i128 - clock.to_host(header.pts_us) as i128;
+    let age = mono_us() as i128 - clock.to_host(header.pts_us) as i128;
     if (0..5_000_000).contains(&age) {
         Some(age)
     } else {
@@ -834,7 +849,8 @@ fn validate_nv12_payload(payload_len: usize, frame_size: usize) -> Result<(), St
 /// Primeiro frame lido durante a sondagem de codec.
 struct Probe {
     codec: StreamCodec,
-    pending: Option<(FrameHeader, Vec<u8>)>,
+    /// Primeiro frame lido na sondagem, com o instante de chegada (µs).
+    pending: Option<(FrameHeader, Vec<u8>, u64)>,
 }
 
 /// Decide o codec pelo formato do primeiro frame, quando o handshake não
@@ -890,6 +906,8 @@ fn probe_loop(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
                 return Err("conexão encerrada no meio do primeiro frame".to_string());
             }
         }
+        // Instante de chegada antes de qualquer processamento.
+        let arrival_us = mono_us();
 
         match header.type_ {
             FrameType::Video => {
@@ -899,7 +917,7 @@ fn probe_loop(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
                 })?;
                 return Ok(Probe {
                     codec,
-                    pending: Some((header, payload)),
+                    pending: Some((header, payload, arrival_us)),
                 });
             }
             FrameType::CodecConfig => {
@@ -914,7 +932,7 @@ fn probe_loop(reader: &mut BufReader<TcpStream>) -> Result<Probe, String> {
                     })?;
                 return Ok(Probe {
                     codec,
-                    pending: Some((header, payload)),
+                    pending: Some((header, payload, arrival_us)),
                 });
             }
             FrameType::Text => {
@@ -1027,11 +1045,57 @@ fn read_frame<R: Read>(
     Ok(Some(header))
 }
 
+/// Marca de um frame que entrou no stdin do ffmpeg, usada para correlacionar
+/// a saída e medir a latência de decode/pipe.
+#[derive(Debug, Clone, Copy)]
+struct FrameMark {
+    /// Instante (relógio monotônico do host) em que o frame foi escrito.
+    wrote_us: u64,
+    /// PTS do sensor já convertido para o relógio do host.
+    pts_host_us: i64,
+}
+
+/// Fila compartilhada entre a leitura (entrada do ffmpeg) e a saída.
+type FrameMarks = Arc<Mutex<VecDeque<FrameMark>>>;
+
+fn push_mark(marks: &FrameMarks, mark: FrameMark) {
+    let mut queue = lock(marks);
+    if queue.len() >= PIPE_MARK_CAP {
+        queue.pop_front();
+    }
+    queue.push_back(mark);
+}
+
+fn pop_mark(marks: &FrameMarks) -> Option<FrameMark> {
+    lock(marks).pop_front()
+}
+
+/// Registra a duração do `write()` no sink.
+fn record_write_latency(metrics: &Metrics, started_us: u64, done_us: u64) {
+    let us = done_us.saturating_sub(started_us);
+    if us <= 5_000_000 {
+        lock(&metrics.sink_latency).push(us as f64 / 1000.0);
+    }
+}
+
+/// Registra a latência total no host: PTS do sensor -> frame no sink.
+fn record_output_latency(metrics: &Metrics, pts_host_us: i64, done_us: u64) {
+    let us = done_us as i128 - pts_host_us as i128;
+    if (-5_000..=5_000_000).contains(&us) {
+        lock(&metrics.output_latency).push(us as f64 / 1000.0);
+    }
+}
+
 /// Atualiza bytes/fps, quedas e latência de chegada de um frame de vídeo.
+///
+/// `arrival_us` é medido logo depois de ler o frame do USB/TCP, antes de
+/// convertê-lo para Annex B ou entregá-lo ao ffmpeg/sink. Assim a métrica não
+/// inclui o tempo de handoff do processamento.
 fn record_video_frame(
     metrics: &Metrics,
     clock: &ClockOffset,
     header: &FrameHeader,
+    arrival_us: u64,
     payload_len: usize,
     last_frame_id: &mut Option<u32>,
 ) {
@@ -1052,10 +1116,10 @@ fn record_video_frame(
         .fetch_add(payload_len as u64, Ordering::Relaxed);
     lock(&metrics.rate).record(payload_len, metrics.now_us());
 
-    // Latência de chegada: host_now - (pts + offset).
+    // Latência de chegada: arrival - (pts + offset).
     if clock.has_sample() {
         let host_pts = clock.to_host(header.pts_us);
-        let latency_us = unix_us() as i128 - host_pts as i128;
+        let latency_us = arrival_us as i128 - host_pts as i128;
         if (-5_000..=5_000_000).contains(&latency_us) {
             lock(&metrics.latency).push(latency_us as f64 / 1000.0);
         }
@@ -1075,7 +1139,14 @@ struct Metrics {
     decode_frames: AtomicU64,
     clock_ready: AtomicBool,
     rtt_us: AtomicU64,
+    /// Chegada: PTS do sensor -> leitura do frame no host.
     latency: Mutex<LatencyStats>,
+    /// Decode/pipe: stdin do ffmpeg -> stdout com o frame NV12.
+    pipe_latency: Mutex<LatencyStats>,
+    /// Duração da escrita de um frame no sink.
+    sink_latency: Mutex<LatencyStats>,
+    /// Total no host: PTS do sensor -> frame escrito no sink.
+    output_latency: Mutex<LatencyStats>,
     rate: Mutex<RateCounter>,
 }
 
@@ -1093,6 +1164,9 @@ impl Metrics {
             clock_ready: AtomicBool::new(false),
             rtt_us: AtomicU64::new(0),
             latency: Mutex::new(LatencyStats::new()),
+            pipe_latency: Mutex::new(LatencyStats::new()),
+            sink_latency: Mutex::new(LatencyStats::new()),
+            output_latency: Mutex::new(LatencyStats::new()),
             rate: Mutex::new(RateCounter::new()),
         }
     }
@@ -1140,7 +1214,8 @@ fn writer_loop(
 fn reader_loop(
     mut reader: BufReader<TcpStream>,
     mut target: VideoTarget,
-    mut pending: Option<(FrameHeader, Vec<u8>)>,
+    mut pending: Option<(FrameHeader, Vec<u8>, u64)>,
+    marks: FrameMarks,
     tx: Sender<Vec<u8>>,
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
@@ -1159,13 +1234,14 @@ fn reader_loop(
         }
 
         // No primeiro frame sondado (handshake sem codec), reaproveitamos o
-        // payload já lido em vez de pedir outro ao socket.
-        let header = if let Some((header, data)) = pending.take() {
+        // payload já lido em vez de pedir outro ao socket. O instante de
+        // chegada é o da leitura original, antes de qualquer processamento.
+        let (header, arrival_us) = if let Some((header, data, arrival_us)) = pending.take() {
             payload = data;
-            header
+            (header, arrival_us)
         } else {
             match read_frame(&mut reader, &mut payload) {
-                Ok(Some(header)) => header,
+                Ok(Some(header)) => (header, mono_us()),
                 Ok(None) => {
                     fail(
                         &stop,
@@ -1310,6 +1386,13 @@ fn reader_loop(
                                     *csd_written = true;
                                 }
                             }
+                            push_mark(
+                                &marks,
+                                FrameMark {
+                                    wrote_us: mono_us(),
+                                    pts_host_us: clock.to_host(header.pts_us),
+                                },
+                            );
                             if let Err(err) = ffmpeg_in.write_all(&annex) {
                                 fail(
                                     &stop,
@@ -1349,6 +1432,13 @@ fn reader_loop(
                             *awaiting_keyframe = false;
                         }
 
+                        push_mark(
+                            &marks,
+                            FrameMark {
+                                wrote_us: mono_us(),
+                                pts_host_us: clock.to_host(header.pts_us),
+                            },
+                        );
                         if let Err(err) = ffmpeg_in.write_all(&annex) {
                             fail(
                                 &stop,
@@ -1395,6 +1485,7 @@ fn reader_loop(
                             continue;
                         }
 
+                        let write_started_us = mono_us();
                         if let Err(err) = sink.write_frame(&payload) {
                             fail(
                                 &stop,
@@ -1402,6 +1493,15 @@ fn reader_loop(
                                 format!("falha ao escrever no sink v4l2: {err}"),
                             );
                             break;
+                        }
+                        let write_done_us = mono_us();
+                        record_write_latency(&metrics, write_started_us, write_done_us);
+                        if clock.has_sample() && header.pts_us != 0 {
+                            record_output_latency(
+                                &metrics,
+                                clock.to_host(header.pts_us),
+                                write_done_us,
+                            );
                         }
 
                         // No raw a saída acontece aqui; não há thread de decode.
@@ -1439,6 +1539,13 @@ fn reader_loop(
                             metrics.stale.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
+                        push_mark(
+                            &marks,
+                            FrameMark {
+                                wrote_us: mono_us(),
+                                pts_host_us: clock.to_host(header.pts_us),
+                            },
+                        );
                         if let Err(err) = ffmpeg_in.write_all(&payload) {
                             fail(
                                 &stop,
@@ -1454,6 +1561,7 @@ fn reader_loop(
                     &metrics,
                     &clock,
                     &header,
+                    arrival_us,
                     payload.len(),
                     &mut last_frame_id,
                 );
@@ -1475,7 +1583,7 @@ fn reader_loop(
 
                 let host_send_us = u64::from_le_bytes(host_bytes);
                 let device_us = u64::from_le_bytes(device_bytes);
-                let host_recv_us = unix_us();
+                let host_recv_us = mono_us();
 
                 if host_recv_us >= host_send_us {
                     let rtt = host_recv_us - host_send_us;
@@ -1546,7 +1654,7 @@ fn ping_loop(tx: Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
             return;
         }
 
-        let host_us = unix_us();
+        let host_us = mono_us();
         let header = FrameHeader {
             type_: FrameType::Ping,
             format: FrameFormat::None,
@@ -1576,6 +1684,7 @@ fn output_loop(
     mut sink: Sink,
     frame_size: usize,
     ffmpeg_pid: u32,
+    marks: FrameMarks,
     metrics: Arc<Metrics>,
     stop: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
@@ -1590,6 +1699,10 @@ fn output_loop(
 
         match stdout.read_exact(&mut frame) {
             Ok(()) => {
+                // Instante em que o frame NV12 ficou disponível na saída.
+                let read_us = mono_us();
+                let mark = pop_mark(&marks);
+
                 // Tempo de decode: CPU do ffmpeg (utime+stime) gasta até este
                 // frame sair do decoder, descontando a amostra anterior.
                 if let Some(cpu_now) = procstat::cpu_us(ffmpeg_pid) {
@@ -1602,6 +1715,7 @@ fn output_loop(
                     last_cpu_us = Some(cpu_now);
                 }
 
+                let write_started_us = mono_us();
                 if let Err(err) = sink.write_frame(&frame) {
                     fail(
                         &stop,
@@ -1609,6 +1723,15 @@ fn output_loop(
                         format!("falha ao escrever no sink v4l2: {err}"),
                     );
                     break;
+                }
+                let write_done_us = mono_us();
+                record_write_latency(&metrics, write_started_us, write_done_us);
+                if let Some(mark) = mark {
+                    let pipe_us = read_us.saturating_sub(mark.wrote_us);
+                    if pipe_us <= 5_000_000 {
+                        lock(&metrics.pipe_latency).push(pipe_us as f64 / 1000.0);
+                    }
+                    record_output_latency(&metrics, mark.pts_host_us, write_done_us);
                 }
                 metrics.output_frames.fetch_add(1, Ordering::Relaxed);
             }
@@ -1696,6 +1819,33 @@ fn print_stats(metrics: &Metrics, fps: f64, kbps: f64, codec: StreamCodec) {
         format_ms(p50),
         format_ms(p95),
         format_ms(rtt)
+    );
+
+    let (pipe50, pipe95) = {
+        let latency = lock(&metrics.pipe_latency);
+        (latency.p50(), latency.p95())
+    };
+    let (sink50, sink95) = {
+        let latency = lock(&metrics.sink_latency);
+        (latency.p50(), latency.p95())
+    };
+    let (out50, out95) = {
+        let latency = lock(&metrics.output_latency);
+        (latency.p50(), latency.p95())
+    };
+    // Linha separada de propósito: o parser da GUI depende do formato de
+    // `[stats]` e ignora linhas desconhecidas.
+    println!(
+        "[lat] chegada p50 {} p95 {} | ffmpeg p50 {} p95 {} | \
+         escrita p50 {} p95 {} | total p50 {} p95 {}",
+        format_ms(p50),
+        format_ms(p95),
+        format_ms(pipe50),
+        format_ms(pipe95),
+        format_ms(sink50),
+        format_ms(sink95),
+        format_ms(out50),
+        format_ms(out95)
     );
 }
 
@@ -1805,6 +1955,33 @@ mod tests {
         let err = validate_nv12_payload(460_799, 460_800).expect_err("tamanho errado");
         assert!(err.contains("460799"), "mensagem: {err}");
         assert!(err.contains("460800"), "mensagem: {err}");
+    }
+
+    #[test]
+    fn marcas_do_pipeline_limitam_a_fila() {
+        let marks: FrameMarks = Arc::new(Mutex::new(VecDeque::new()));
+        for i in 0..(PIPE_MARK_CAP as u64 + 5) {
+            push_mark(
+                &marks,
+                FrameMark {
+                    wrote_us: i,
+                    pts_host_us: i as i64,
+                },
+            );
+        }
+        assert_eq!(lock(&marks).len(), PIPE_MARK_CAP);
+        // As mais antigas foram descartadas; a fila continua em ordem.
+        assert_eq!(pop_mark(&marks).map(|mark| mark.wrote_us), Some(5));
+    }
+
+    #[test]
+    fn latencia_de_saida_ignora_valores_absurdos() {
+        let metrics = Metrics::new();
+        // 1 ms: aceito.
+        record_output_latency(&metrics, 1_000, 2_000);
+        // 10 s: relógio/offset inválido, descartado.
+        record_output_latency(&metrics, 0, 10_000_000);
+        assert_eq!(lock(&metrics.output_latency).count(), 1);
     }
 
     /// Sobe um servidor local que envia o handshake, opcionalmente um CSD e

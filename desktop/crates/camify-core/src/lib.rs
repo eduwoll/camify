@@ -264,16 +264,27 @@ pub fn avcc_to_annexb(data: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// Estimativa do offset entre o relógio do dispositivo (monotônico desde o
-/// boot) e o relógio do host (wall clock em µs).
+/// Quantidade de amostras de PING/PONG consideradas na janela do clock.
 ///
-/// A cada PONG recebido, calculamos o RTT e só aceitamos a amostra se ela tiver
-/// o menor RTT já observado. Isso reduz o erro causado por jitter/assimetria.
-#[derive(Debug, Clone, Copy)]
+/// Com PING a cada 2 s, a janela cobre ~60 s: acompanha o drift entre o
+/// `CLOCK_BOOTTIME` do celular e o relógio monotônico do host sem perder a
+/// filtragem de jitter (a amostra de menor RTT da janela é a menos atrasada).
+const CLOCK_WINDOW: usize = 30;
+
+/// Estimativa do offset entre o relógio do dispositivo (monotônico desde o
+/// boot) e o relógio do host (monotônico em µs).
+///
+/// A cada PONG recebido calculamos o RTT e uma estimativa de offset. Mantemos
+/// as últimas [`CLOCK_WINDOW`] amostras e usamos a de menor RTT: é a que sofreu
+/// menos jitter/assimetria. Ao contrário de congelar o mínimo histórico, a
+/// janela acompanha o drift dos dois relógios em sessões longas.
+#[derive(Debug, Clone)]
 pub struct ClockOffset {
     offset_us: i64,
     best_rtt_us: Option<u64>,
     accepted_samples: u64,
+    /// (rtt_us, offset_us) das amostras recentes, da mais antiga para a mais nova.
+    window: std::collections::VecDeque<(u64, i64)>,
 }
 
 impl Default for ClockOffset {
@@ -282,6 +293,7 @@ impl Default for ClockOffset {
             offset_us: 0,
             best_rtt_us: None,
             accepted_samples: 0,
+            window: std::collections::VecDeque::with_capacity(CLOCK_WINDOW),
         }
     }
 }
@@ -295,8 +307,8 @@ impl ClockOffset {
     ///
     /// `host_send_us` é o instante do envio do PING no relógio do host,
     /// `host_recv_us` o instante do recebimento do PONG e `device_us` o
-    /// timestamp devolvido pelo dispositivo. Amostras com RTT maior que o
-    /// menor já visto são ignoradas, como manda o protocolo.
+    /// timestamp devolvido pelo dispositivo. Toda amostra válida entra na
+    /// janela; o offset efetivo é o da amostra com menor RTT da janela.
     pub fn update(&mut self, host_send_us: u64, host_recv_us: u64, device_us: u64) {
         if host_recv_us < host_send_us {
             // Relógio voltou ou dados corrompidos: amostra inutilizável.
@@ -304,21 +316,29 @@ impl ClockOffset {
         }
         let rtt_us = host_recv_us - host_send_us;
 
-        let is_better = match self.best_rtt_us {
-            Some(best) => rtt_us < best,
-            None => true,
-        };
-        if !is_better {
-            return;
-        }
-
         // offset = host_recv - (device + rtt/2)
         let offset =
             host_recv_us as i128 - (device_us as i128 + (rtt_us as i128 / 2));
-        if let Ok(offset_i64) = i64::try_from(offset) {
-            self.offset_us = offset_i64;
-            self.best_rtt_us = Some(rtt_us);
-            self.accepted_samples = self.accepted_samples.saturating_add(1);
+        let Ok(offset_i64) = i64::try_from(offset) else {
+            return;
+        };
+
+        if self.window.len() >= CLOCK_WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back((rtt_us, offset_i64));
+        self.accepted_samples = self.accepted_samples.saturating_add(1);
+
+        // Em empate de RTT, a amostra mais nova vence (window em ordem).
+        let mut best: Option<(u64, i64)> = None;
+        for &(rtt, offset) in &self.window {
+            if best.map_or(true, |(best_rtt, _)| rtt <= best_rtt) {
+                best = Some((rtt, offset));
+            }
+        }
+        if let Some((rtt, offset)) = best {
+            self.best_rtt_us = Some(rtt);
+            self.offset_us = offset;
         }
     }
 
@@ -333,7 +353,7 @@ impl ClockOffset {
         self.best_rtt_us.is_some()
     }
 
-    /// Menor RTT observado, em µs.
+    /// Menor RTT da janela atual, em µs.
     pub fn best_rtt_us(&self) -> Option<u64> {
         self.best_rtt_us
     }
@@ -343,7 +363,7 @@ impl ClockOffset {
         self.offset_us
     }
 
-    /// Quantidade de amostras aceitas (as de menor RTT).
+    /// Quantidade de amostras válidas recebidas (não só as de menor RTT).
     pub fn accepted_samples(&self) -> u64 {
         self.accepted_samples
     }
@@ -683,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn clock_offset_usa_menor_rtt() {
+    fn clock_offset_usa_menor_rtt_da_janela() {
         let mut clock = ClockOffset::new();
         assert!(!clock.has_sample());
         assert_eq!(clock.to_host(1234), 1234);
@@ -695,12 +715,12 @@ mod tests {
         assert_eq!(clock.offset_us(), -3950);
         assert_eq!(clock.to_host(6_000), 2_050);
 
-        // RTT pior: deve ser ignorado.
+        // RTT pior entra na janela, mas não ganha do melhor.
         clock.update(2_000, 2_300, 9_000);
         assert_eq!(clock.best_rtt_us(), Some(100));
         assert_eq!(clock.offset_us(), -3950);
 
-        // RTT melhor: atualiza.
+        // RTT melhor: passa a ser o offset efetivo.
         clock.update(5_000, 5_020, 10_500);
         assert_eq!(clock.best_rtt_us(), Some(20));
         // offset = 5020 - (10500 + 10) = -5490
@@ -710,7 +730,31 @@ mod tests {
         // Amostra inválida (recv < send) não altera nada.
         clock.update(10_000, 9_000, 1);
         assert_eq!(clock.best_rtt_us(), Some(20));
-        assert_eq!(clock.accepted_samples(), 2);
+        assert_eq!(clock.accepted_samples(), 3);
+    }
+
+    #[test]
+    fn clock_offset_acompanha_drift_na_janela() {
+        let mut clock = ClockOffset::new();
+
+        // 30 amostras com offset -1000 (host_recv = device - 950).
+        for i in 0..30u64 {
+            let device = 10_000 + i * 2_000;
+            let host_recv = device - 950;
+            clock.update(host_recv - 100, host_recv, device);
+        }
+        assert_eq!(clock.offset_us(), -1_000);
+        assert_eq!(clock.best_rtt_us(), Some(100));
+
+        // 30 amostras com offset -2000 (drift de 1 ms). A janela descarta as
+        // antigas e o offset acompanha o drift.
+        for i in 0..30u64 {
+            let device = 100_000 + i * 2_000;
+            let host_recv = device - 1_950;
+            clock.update(host_recv - 100, host_recv, device);
+        }
+        assert_eq!(clock.offset_us(), -2_000);
+        assert_eq!(clock.accepted_samples(), 60);
     }
 
     #[test]

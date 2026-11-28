@@ -438,6 +438,17 @@ mod tests {
     }
 
     #[test]
+    fn linha_de_estagios_nao_e_confundida_com_stats() {
+        // O daemon imprime `[lat]` numa linha separada; o parser de `[stats]`
+        // deve ignorá-la (a GUI só mostra os campos de `[stats]`).
+        let line = "[lat] chegada p50    50.0 ms p95    70.0 ms | \
+                    ffmpeg p50    20.0 ms p95    30.0 ms | \
+                    escrita p50     0.1 ms p95     0.2 ms | \
+                    total p50    80.0 ms p95   100.0 ms";
+        assert!(parse_stats(line).is_none());
+    }
+
+    #[test]
     fn handshake_fields() {
         let mut handshake = Handshake::default();
         update_handshake(" câmera      : Galaxy S20 FE (back)", &mut handshake);
