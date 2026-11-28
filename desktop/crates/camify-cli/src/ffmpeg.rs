@@ -5,8 +5,47 @@
 //! saída rawvideo NV12 em stdout. Quando a resolução do celular difere do
 //! sink fixo (1920x1080), adicionamos `-vf scale`; em todos os casos o filtro
 //! final normaliza a faixa de cores para o sink (ver [`RANGE_TO_FULL`]).
+//!
+//! Em [`Decoder::Nvdec`] o decode usa os decoders `<codec>_cuvid` do ffmpeg
+//! (NVDEC). O frame volta para a memória do sistema em NV12, porque o sink
+//! v4l2loopback e o filtro de faixa rodam em CPU.
 
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
+
+/// Decodificador de vídeo comprimido.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Decoder {
+    /// libavcodec em CPU (comportamento padrão).
+    #[default]
+    Cpu,
+    /// NVDEC (Nvidia) via decoder `<codec>_cuvid`.
+    Nvdec,
+}
+
+impl Decoder {
+    /// Interpreta `cpu`/`software` ou `nvdec`/`cuda`/`nvidia`/`gpu`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "cpu" | "sw" | "software" => Ok(Self::Cpu),
+            "nvdec" | "cuda" | "nvidia" | "gpu" => Ok(Self::Nvdec),
+            other => Err(format!(
+                "decodificador inválido: {other:?} (use cpu ou nvdec)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::Nvdec => "NVDEC (Nvidia)",
+        }
+    }
+
+    pub fn is_nvdec(self) -> bool {
+        matches!(self, Self::Nvdec)
+    }
+}
 
 /// O sink é NV12 anunciado como faixa completa (`V4L2_COLORSPACE_SRGB`), igual
 /// ao raw do Camera2. Os encoders do Android, porém, costumam emitir faixa
@@ -50,18 +89,46 @@ const FFMPEG_DECODE_ARGS: &[&str] = &[
 
 /// Inicia o ffmpeg com stdin/stdout conectados a pipes.
 fn spawn_with(args: &[String]) -> Result<Child, String> {
-    Command::new("ffmpeg")
+    let mut child = Command::new("ffmpeg")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             format!(
                 "não foi possível iniciar o ffmpeg: {e}. Verifique se ele está \
                  instalado e no PATH."
             )
-        })
+        })?;
+
+    // O cuvid entrega DTS fora de ordem (o frame ainda sai na ordem certa) e
+    // o muxer rawvideo imprime um aviso por frame. Filtra só esse aviso para
+    // não inundar o log da GUI/sessão; os demais erros continuam visíveis.
+    if let Some(stderr) = child.stderr.take() {
+        let _ = std::thread::Builder::new()
+            .name("ffmpeg-stderr".to_string())
+            .spawn(move || filter_stderr(stderr));
+    }
+    Ok(child)
+}
+
+fn filter_stderr<R: Read>(stream: R) {
+    let mut suppressed = 0u64;
+    for line in BufReader::new(stream).lines() {
+        match line {
+            Ok(text) if text.contains("non monotonically increasing dts") => {
+                suppressed += 1;
+            }
+            Ok(text) => eprintln!("{text}"),
+            Err(_) => break,
+        }
+    }
+    if suppressed > 0 {
+        eprintln!(
+            "[ffmpeg] {suppressed} aviso(s) de DTS fora de ordem suprimido(s) (NVDEC)"
+        );
+    }
 }
 
 /// Demuxer de entrada do ffmpeg para o formato pedido.
@@ -79,7 +146,21 @@ fn demuxer_for(input_format: &str) -> Option<&'static str> {
 
 /// Decodifica `input_format` (`h264`, `hevc` ou `mpeg4`) para NV12 e,
 /// opcionalmente, escala para `scale`.
-pub fn spawn_decode(input_format: &str, scale: Option<(u32, u32)>) -> Result<Child, String> {
+pub fn spawn_decode(
+    input_format: &str,
+    scale: Option<(u32, u32)>,
+    decoder: Decoder,
+) -> Result<Child, String> {
+    let args = decode_args(input_format, scale, decoder)?;
+    spawn_with(&args)
+}
+
+/// Monta os argumentos do ffmpeg de decode (separado para testes).
+fn decode_args(
+    input_format: &str,
+    scale: Option<(u32, u32)>,
+    decoder: Decoder,
+) -> Result<Vec<String>, String> {
     let input_format = input_format.trim().to_ascii_lowercase();
     let demuxer = demuxer_for(&input_format).ok_or_else(|| {
         format!(
@@ -106,10 +187,28 @@ pub fn spawn_decode(input_format: &str, scale: Option<(u32, u32)>) -> Result<Chi
     if let Some(pos) = args.iter().position(|arg| arg == "-i") {
         args.splice(pos..pos, ["-f".to_string(), demuxer.to_string()]);
     }
+    if decoder.is_nvdec() {
+        let cuvid = cuvid_decoder(demuxer).ok_or_else(|| {
+            format!("NVDEC não tem decoder para {input_format:?}")
+        })?;
+        if let Some(pos) = args.iter().position(|arg| arg == "-i") {
+            args.splice(pos..pos, ["-c:v".to_string(), cuvid.to_string()]);
+        }
+    }
     if let Some(pos) = args.iter().position(|arg| arg == "-an") {
         args.splice(pos..pos, ["-vf".to_string(), decode_filter(scale)]);
     }
-    spawn_with(&args)
+    Ok(args)
+}
+
+/// Decoder NVDEC (`cuvid`) correspondente ao demuxer de entrada.
+fn cuvid_decoder(demuxer: &str) -> Option<&'static str> {
+    match demuxer {
+        "h264" => Some("h264_cuvid"),
+        "hevc" => Some("hevc_cuvid"),
+        "m4v" => Some("mpeg4_cuvid"),
+        _ => None,
+    }
 }
 
 /// Filtro de vídeo do decode: resize/letterbox (quando necessário) e, sempre,
@@ -168,8 +267,39 @@ mod tests {
 
     #[test]
     fn rejeita_formato_de_entrada_desconhecido() {
-        assert!(spawn_decode("vp9", None).is_err());
-        assert!(spawn_decode("", None).is_err());
+        assert!(decode_args("vp9", None, Decoder::Cpu).is_err());
+        assert!(decode_args("", None, Decoder::Cpu).is_err());
+    }
+
+    #[test]
+    fn decodificador_por_nome() {
+        assert_eq!(Decoder::parse("cpu").unwrap(), Decoder::Cpu);
+        assert_eq!(Decoder::parse(" NVDEC ").unwrap(), Decoder::Nvdec);
+        assert_eq!(Decoder::parse("cuda").unwrap(), Decoder::Nvdec);
+        assert!(Decoder::parse("vaapi").is_err());
+    }
+
+    #[test]
+    fn nvdec_escolhe_o_cuvid_do_codec() {
+        for (format, cuvid) in [
+            ("h264", "h264_cuvid"),
+            ("hevc", "hevc_cuvid"),
+            ("mpeg4", "mpeg4_cuvid"),
+        ] {
+            let args = decode_args(format, None, Decoder::Nvdec).expect("args");
+            let pos = args.iter().position(|arg| arg == "-c:v").expect("-c:v");
+            assert_eq!(args[pos + 1], cuvid);
+            let input = args.iter().position(|arg| arg == "-i").expect("-i");
+            assert!(pos < input, "o decoder precisa vir antes do -i");
+        }
+    }
+
+    #[test]
+    fn cpu_nao_usa_cuvid() {
+        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu).expect("args");
+        assert!(!args.iter().any(|arg| arg == "-c:v"));
+        assert!(!args.iter().any(|arg| arg.ends_with("_cuvid")));
+        assert!(args.iter().any(|arg| arg == "-vf"));
     }
 
     #[test]

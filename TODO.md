@@ -89,7 +89,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 ## M4 — Futuro
 
 - [ ] Raw 1080p30 quando o link USB 3.0 for confirmado
-- [ ] NVDEC (`h264_cuvid`) e comparação de latência
+- [x] NVDEC (`h264_cuvid`/`hevc_cuvid`) opcional na GUI/CLI; latência igual, CPU do host ~2x menor (ver `docs/benchmarks.md`)
 - [ ] Áudio (UAC ou fonte virtual no PipeWire)
 - [ ] Spike 1080p120 high-speed → 60 fps no host
 - [ ] Windows (Media Foundation virtual camera) e macOS

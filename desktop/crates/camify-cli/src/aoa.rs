@@ -176,7 +176,12 @@ fn control_loop(
                 let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
                 pump_session(socket, device, ep_in, ep_out);
                 // Não reseta: o app volta ao modo de controle e o próximo
-                // Start manda outro `start` pelo mesmo acessório.
+                // Start manda outro `start` pelo mesmo acessório. O `stop`
+                // garante que uma sessão que morreu antes do teardown não
+                // deixe o app transmitindo (e dessincronizando o próximo
+                // attach); o app ignora quando já está ocioso.
+                let mut stop = *b"stop\n";
+                let _ = device.bulk(ep_out, &mut stop, OUT_TIMEOUT_MS);
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(POLL);

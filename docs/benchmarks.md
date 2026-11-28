@@ -334,6 +334,52 @@ Medição no S20 FE, USB 2.0, mesmo modo (1080p30 H.264 8 Mbps, câmera frontal)
   * A interface 0 precisa ser reclamada (`USBDEVFS_CLAIMINTERFACE`) antes do
     bulk; sem isso o kernel avisa e o OUT pode fechar a sessão.
 
+## NVDEC (GPU Nvidia) vs CPU (2026-11-27)
+
+Decode opcional via NVDEC (`--decoder nvdec`, GUI em **Decodificador**),
+usando os decoders `<codec>_cuvid` do ffmpeg. O frame é baixado para NV12 na
+memória do sistema porque o filtro de faixa e o `v4l2loopback` rodam em CPU.
+
+Host: GTX 1060 3GB (Pascal), driver 580.178.04, ffmpeg 6.1.1, S20 FE por AOA
+USB 2.0, câmera frontal, `--dry-run` (decode + descarte), 16 s por amostra.
+Valores estáveis das linhas `[stats]` (média das últimas amostras):
+
+| Codec / modo | Decoder | fps | Mbps | p50 | p95 | CPU do ffmpeg |
+|---|---|---|---|---|---|---|
+| H.264 1080p30 | CPU | 30,0 | 8,9 | 85,7 ms | 92,0 ms | **19,2 ms** |
+| H.264 1080p30 | NVDEC | 30,0 | 9,0 | 86,6 ms | 91,7 ms | **9,2 ms** |
+| HEVC 1080p30 | CPU | 30,0 | 5,2 | 85,9 ms | 90,6 ms | **24,6 ms** |
+| HEVC 1080p30 | NVDEC | 30,0 | 5,2 | 86,2 ms | 91,0 ms | **9,1 ms** |
+| raw 640x480@30 | — (sem decode) | 30,0 | 110,6 | 93,0 ms | 96,4 ms | — |
+| MPEG-4 640x480@30 | NVDEC | 30,0 | 1,9 | ~114 ms | 164–214 ms | 10,5 ms |
+
+- **A latência sensor→host não melhora** (p50 +0,3–0,9 ms, dentro do ruído).
+  O gargalo continua sendo captura+encoder no celular (~55 ms) e o intervalo
+  de frame de 33 ms; o decode já estava fora do caminho crítico.
+- O **CPU do host por frame cai ~2x** (19,2 → 9,2 ms em H.264; 24,6 → 9,1 ms
+  em HEVC). O valor restante é o download do frame + `lutyuv` + saída raw;
+  o decode em si roda na GPU.
+- `decode` no `[stats]`/GUI é o tempo de CPU do processo ffmpeg
+  (`utime+stime`), não o tempo na GPU. Com NVDEC ele mede só o trabalho de
+  CPU ao redor do decode; não use essa coluna como latência.
+- O NVDEC abre `/dev/nvidia0` e `/dev/nvidia-uvm` (confirmado por
+  `/proc/<ffmpeg>/fd`), então o decode é de fato na GPU. O `nvidia-smi` desta
+  GTX 1060 não expõe utilização do engine NVDEC (`utilization.gpu` fica em
+  ~3%, limitado pelo resto do pipeline).
+- No início da sessão o NVDEC tem picos de p95 (100–159 ms) para alocar as
+  superfícies CUDA; em ~1 s estabiliza nos valores da tabela.
+- MPEG-4 usa o encoder de software do celular (640x480), então a latência é
+  dominada pelo aparelho; o `mpeg4_cuvid` funciona, mas o modo não serve para
+  webcam.
+- O `cuvid` entrega DTS fora de ordem (os frames saem na ordem certa) e o
+  muxer rawvideo imprime um aviso por frame. O daemon filtra só essa mensagem
+  e resume no fim da sessão (`N aviso(s) de DTS fora de ordem suprimido(s)`),
+  para não inundar o log da GUI.
+- Recomendação: manter **CPU** como padrão (menos dependências e mesma
+  latência). Usar `nvdec` quando o host estiver com a CPU ocupada (jogos,
+  várias instâncias, notebooks) ou para reduzir consumo; em máquinas sem
+  Nvidia/ffmpeg com cuvid a sessão falha com erro do ffmpeg.
+
 ## Pendente
 
 - Sink `v4l2loopback` (carregado com `pkexec`).

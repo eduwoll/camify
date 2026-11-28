@@ -43,6 +43,8 @@ pub struct DaemonConfig {
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
+    /// Decodificador do ffmpeg: `cpu` (padrão) ou `nvdec`.
+    pub decoder: String,
     /// Sessão conectada a um `camifyd --control` já ativo.
     pub attach: bool,
 }
@@ -67,6 +69,10 @@ impl DaemonConfig {
         if let Some(mode) = self.mode.as_deref().filter(|value| !value.trim().is_empty()) {
             parts.push("--mode".into());
             parts.push(mode.into());
+        }
+        if !self.decoder.trim().is_empty() {
+            parts.push("--decoder".into());
+            parts.push(self.decoder.clone());
         }
         parts
             .into_iter()
@@ -225,6 +231,7 @@ pub fn spawn_daemon(
     if let Some(mode) = config.mode.as_deref().filter(|value| !value.trim().is_empty()) {
         command.arg("--mode").arg(mode);
     }
+    command.arg("--decoder").arg(&config.decoder);
 
     command
         .current_dir(cwd)
@@ -611,11 +618,17 @@ mod tests {
             v4l2: "/dev/video10".to_string(),
             camera: None,
             mode: Some("1920x1080@30:h264".to_string()),
+            decoder: "cpu".to_string(),
             attach: true,
         };
         let line = config.command_line();
         assert!(line.contains("--mode 1920x1080@30:h264"));
+        assert!(line.contains("--decoder cpu"));
         assert!(!line.contains("--launch"));
         assert!(!line.contains("--transport"));
+
+        let mut nvdec = config.clone();
+        nvdec.decoder = "nvdec".to_string();
+        assert!(nvdec.command_line().contains("--decoder nvdec"));
     }
 }

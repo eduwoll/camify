@@ -148,6 +148,13 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
     let handshake = match handshake::read(&mut reader) {
         Ok(handshake) => handshake,
         Err(err) => {
+            // A sessão `--attach` já mandou `start`; se o handshake não veio,
+            // avisa o app para parar em vez de deixá-lo transmitindo até o
+            // watchdog e dessincronizar o próximo attach.
+            if args.attach {
+                let _ = stream.write_all(b"stop\n");
+                let _ = stream.flush();
+            }
             let message = match err.kind() {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
                     "tempo esgotado ({} s) aguardando o handshake. O app Camify \
@@ -274,7 +281,7 @@ fn run_stream(
             } else {
                 None
             };
-            let mut spawned = match ffmpeg::spawn_decode(input_format, scale) {
+            let mut spawned = match ffmpeg::spawn_decode(input_format, scale, args.decoder) {
                 Ok(child) => child,
                 Err(message) => return SessionEnd::Failed(message),
             };
@@ -523,7 +530,10 @@ fn run_stream(
     // Encerramento pedido pelo host (GUI, Ctrl+C, reset): avisa o app para
     // ele parar junto, mantendo GUI e celular no mesmo estado. O writer ainda
     // está vivo porque `control_tx` segura um Sender.
-    if signals::requested() && !device_stopped.load(Ordering::SeqCst) {
+    // No `--attach` o controle sobrevive à sessão: qualquer saída (erro,
+    // Ctrl+C, GUI) precisa devolver o app ao modo ocioso. No modo avulso só
+    // um encerramento pedido pelo host manda `stop`.
+    if (signals::requested() || args.attach) && !device_stopped.load(Ordering::SeqCst) {
         send_text(&control_tx, "stop");
         thread::sleep(Duration::from_millis(150));
     }
@@ -667,6 +677,14 @@ fn print_session_header(
         "raw NV12 (escrita direta, sem ffmpeg)".to_string()
     };
     println!(" caminho     : {path}");
+    println!(
+        " decodificador: {}",
+        if codec.is_compressed() {
+            args.decoder.name()
+        } else {
+            "— (raw, sem decode)"
+        }
+    );
     println!(" transporte  : AOA (USB bulk direto)");
     println!(
         " usb         : {}",
@@ -1929,6 +1947,7 @@ mod tests {
             camera: None,
             mode: None,
             device: None,
+            decoder: ffmpeg::Decoder::Cpu,
         };
 
         run_stream(&args, stream, reader, handshake)

@@ -75,8 +75,9 @@ Câmeras e modos vêm desse controle; não existe mais o botão **Sondar**.
 
 **Iniciar** abre uma sessão `camifyd --attach` sobre o mesmo link AOA e
 **Parar** encerra só a sessão — o controle continua, então não há
-reenumeração USB nem popup de MTP entre iniciar/parar. Trocar a câmera ou o
-modo com a transmissão ativa reinicia apenas a sessão no novo modo.
+reenumeração USB nem popup de MTP entre iniciar/parar. Trocar a câmera, o
+modo ou o **Decodificador** (CPU ou NVDEC/Nvidia) com a transmissão ativa
+reinicia apenas a sessão.
 **Desconectar** (ou fechar a GUI) encerra sessão e controle, reseta a porta
 USB e devolve o aparelho ao MTP.
 
@@ -110,6 +111,7 @@ cargo run --release -p camify-cli -- --list-usb
 cargo run --release -p camify-cli -- --reset-usb
 cargo run --release -p camify-cli -- --probe --device R58M123ABC
 cargo run --release -p camify-cli -- --device R58M123ABC --dry-run
+cargo run --release -p camify-cli -- --device R58M123ABC --decoder nvdec
 ```
 
 - Na primeira conexão o Samsung pede para abrir o app do acessório; marque
@@ -121,6 +123,10 @@ cargo run --release -p camify-cli -- --device R58M123ABC --dry-run
   aberto.
 - Em USB 2.0 a latência ficou igual à do ADB legado (p50 ~85 ms no S20 FE);
   veja `docs/benchmarks.md`. O RTT do PING/PONG fica em ~0,9 ms.
+- `--decoder nvdec` (ou **Decodificador → NVDEC** na GUI) usa os decoders
+  `*_cuvid` do ffmpeg (requer GPU/driver Nvidia e ffmpeg com NVDEC). A
+  latência sensor→host é a mesma do decode em CPU; o ganho é no CPU do host
+  (~2x menos tempo de ffmpeg por frame). O padrão continua `cpu`.
 - Parar a sessão não reseta a porta: o aparelho continua em AOA (`18d1`).
   Só **Desconectar**/fechar a GUI encerra o controle, reseta o USB e devolve
   o aparelho ao MTP.

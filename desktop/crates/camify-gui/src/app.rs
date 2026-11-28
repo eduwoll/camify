@@ -120,6 +120,7 @@ pub struct CamifyApp {
     v4l2: String,
     camera: String,
     mode: String,
+    decoder: String,
     daemon_path: String,
     viewer_path: String,
 
@@ -183,6 +184,7 @@ impl CamifyApp {
             v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),
+            decoder: "cpu".to_string(),
             daemon_path: process::default_daemon_path(),
             viewer_path: "../scripts/view.sh".to_string(),
             child: None,
@@ -247,6 +249,7 @@ impl CamifyApp {
             v4l2: self.v4l2.trim().to_string(),
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
+            decoder: self.decoder.clone(),
             attach: true,
         }
     }
@@ -1480,6 +1483,43 @@ impl CamifyApp {
             );
         }
 
+        ui.add_space(4.0);
+        ui.label(RichText::new("Decodificador").size(12.0).color(MUTED));
+        let mut decoder_changed = false;
+        let selected_decoder = if self.decoder == "nvdec" {
+            "NVDEC (GPU Nvidia)"
+        } else {
+            "CPU (software)"
+        };
+        egui::ComboBox::from_id_salt("decoder_combo")
+            .width(ui.available_width())
+            .selected_text(selected_decoder)
+            .show_ui(ui, |ui| {
+                for (value, label) in [
+                    ("cpu", "CPU (software)"),
+                    ("nvdec", "NVDEC (GPU Nvidia)"),
+                ] {
+                    if ui
+                        .selectable_label(self.decoder == value, label)
+                        .clicked()
+                    {
+                        if self.decoder != value {
+                            self.decoder = value.to_string();
+                            decoder_changed = true;
+                        }
+                        ui.close_menu();
+                    }
+                }
+            });
+        ui.label(
+            RichText::new(
+                "NVDEC usa os decoders *_cuvid do ffmpeg; o frame volta em NV12 \
+                 para o v4l2. Vale só para H.264/HEVC/MPEG-4.",
+            )
+            .size(10.5)
+            .color(MUTED),
+        );
+
         if mode_changed {
             let label = if self.mode.trim().is_empty() {
                 "Automático".to_string()
@@ -1500,6 +1540,33 @@ impl CamifyApp {
             } else {
                 self.push_log(
                     format!("[gui] modo selecionado: {label}."),
+                    LogKind::Info,
+                );
+            }
+        }
+
+        if decoder_changed {
+            let label = if self.decoder == "nvdec" {
+                "NVDEC (Nvidia)"
+            } else {
+                "CPU"
+            };
+            if self.child.is_some()
+                && self.stop_deadline.is_none()
+                && !self.resetting
+                && self.state != RunState::Stopping
+            {
+                self.push_log(
+                    format!(
+                        "[gui] decodificador alterado para {label}; reiniciando o streaming…"
+                    ),
+                    LogKind::Info,
+                );
+                let config = self.current_config();
+                self.restart_with_config(config);
+            } else {
+                self.push_log(
+                    format!("[gui] decodificador selecionado: {label}."),
                     LogKind::Info,
                 );
             }
@@ -1770,7 +1837,7 @@ impl CamifyApp {
             CardData {
                 title: "DECODE",
                 value: decode,
-                detail: "ffmpeg / frame".to_string(),
+                detail: "CPU do ffmpeg / frame".to_string(),
                 accent: ACCENT,
             },
             CardData {
@@ -2049,6 +2116,7 @@ mod tests {
             v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),
+            decoder: "cpu".to_string(),
             daemon_path: String::new(),
             viewer_path: "view.sh".to_string(),
             child: None,

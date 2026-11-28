@@ -43,6 +43,7 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - O sink é **sempre 1920x1080 NV12**; modos menores são escalados/letterboxed pelo daemon. Não fixe `-video_size` do modo do celular ao abrir o `/dev/video10` (use `scripts/view.sh`).
 - Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, o loopback ficou inconsistente (normal após matar o daemon no meio da escrita): rode `./scripts/reset-v4l2loopback.sh`.
 - Raw usa slot único (latest-frame-wins) e flow control por idade/pausa; H.264/HEVC **não** podem descartar P-frames.
+- `--decoder cpu|nvdec` escolhe o decode do ffmpeg (GUI: **Decodificador**). `nvdec` mapeia para `<codec>_cuvid` e exige GPU/driver Nvidia + ffmpeg com NVDEC; o frame volta em NV12 para o filtro/sink. O `decode` do `[stats]` é CPU do ffmpeg (`utime+stime`), não tempo de GPU — com NVDEC ele cai para ~9 ms mas a latência p50 não muda (ver `docs/benchmarks.md`). Padrão: `cpu`.
 - Sem controle, `--camera`/`--mode` vão no serial do acessório (`serial|camera|mode`) e o app resolve o modo ao receber o attach. Com `--control`, câmera/modo vão na linha `start camera=… mode=…` pelo mesmo fd. `--launch`/`--transport` não existem mais.
 - Latências e limites de fps em `docs/benchmarks.md` são medições por aparelho/link (S20 FE, A57, USB 2.0). Não generalize para outro hardware; atualize o doc ao mudar o pipeline.
 - O daemon publica o modo ativo em `${XDG_RUNTIME_DIR:-/tmp}/camify.mode`, que o `scripts/view.sh` usa para abrir o ffplay no tamanho certo.

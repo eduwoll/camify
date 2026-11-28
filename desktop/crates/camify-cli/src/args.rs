@@ -1,5 +1,7 @@
 //! Parsing manual dos argumentos de linha de comando (sem clap etc.).
 
+use crate::ffmpeg::Decoder;
+
 /// Porta TCP local da ponte AOA (`camifyd` escuta; a sessão conecta).
 pub const DEFAULT_PORT: u16 = 5000;
 
@@ -28,6 +30,7 @@ OPÇÕES:
     --control          Mantém o AOA aberto e serve sessões locais (GUI)
     --attach           Sessão num --control ativo (envia start e transmite)
     --dry-run          Processa e descarta os frames (não abre o v4l2)
+    --decoder <MODO>   Decodificador de vídeo: cpu (padrão) ou nvdec (Nvidia)
     --camera <ID>      Escolhe a câmera pelo id do Camera2 (ex.: 0, 1)
     --mode <ID>        Inicia no modo específico (ex.:
                        640x480@30:raw ou 1920x1080@30:h264)
@@ -37,6 +40,7 @@ EXEMPLOS:
     camifyd
     camifyd --v4l2 /dev/video10 --device R58M123ABC
     camifyd --mode 640x480@30:raw --dry-run
+    camifyd --decoder nvdec --mode 1920x1080@30:h264
     camifyd --probe --device R58M123ABC
     camifyd --list-usb
 
@@ -59,6 +63,7 @@ pub struct Args {
     pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
+    pub decoder: Decoder,
 }
 
 /// Resultado do parsing: executar ou apenas mostrar a ajuda.
@@ -82,6 +87,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         camera: None,
         mode: None,
         device: None,
+        decoder: Decoder::Cpu,
     };
 
     let mut i = 0usize;
@@ -95,6 +101,13 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
             "--reset-usb" => args.reset_usb = true,
             "--control" => args.control = true,
             "--attach" => args.attach = true,
+            "--decoder" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--decoder exige cpu ou nvdec".to_string())?;
+                args.decoder = Decoder::parse(value)?;
+            }
             "--camera" => {
                 i += 1;
                 let value = raw
@@ -142,6 +155,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
                     args.device = Some(parse_device(value)?);
                 } else if let Some(value) = arg.strip_prefix("--camera=") {
                     args.camera = Some(parse_camera(value)?);
+                } else if let Some(value) = arg.strip_prefix("--decoder=") {
+                    args.decoder = Decoder::parse(value)?;
                 } else if arg.starts_with('-') {
                     return Err(format!("opção desconhecida: {arg}"));
                 } else {
@@ -215,6 +230,7 @@ mod tests {
         assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
+        assert_eq!(args.decoder, Decoder::Cpu);
     }
 
     #[test]
@@ -239,6 +255,7 @@ mod tests {
             "--reset-usb",
             "--control",
             "--attach",
+            "--decoder=nvdec",
         ]);
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
@@ -250,6 +267,7 @@ mod tests {
         assert!(args.reset_usb);
         assert!(args.control);
         assert!(args.attach);
+        assert_eq!(args.decoder, Decoder::Nvdec);
     }
 
     #[test]
@@ -267,6 +285,8 @@ mod tests {
         assert!(parse(vec!["--port".into(), "abc".into()]).is_err());
         assert!(parse(vec!["--v4l2".into(), "".into()]).is_err());
         assert!(parse(vec!["--camera".into()]).is_err());
+        assert!(parse(vec!["--decoder".into()]).is_err());
+        assert!(parse(vec!["--decoder".into(), "vaapi".into()]).is_err());
         assert!(parse(vec!["--camera".into(), "  ".into()]).is_err());
         assert!(parse(vec!["--launch".into()]).is_err());
         assert!(parse(vec!["--transport=aoa".into()]).is_err());
