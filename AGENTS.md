@@ -52,6 +52,7 @@ cargo build --release -p camify-gui       # depois execute ./target/release/cami
 - `--reset-usb` libera um aparelho preso em AOA; a GUI faz isso no Atualizar/inicialização e no Desconectar. **Não há poll periódico de USB**; o seletor de dispositivo fica bloqueado enquanto o controle estiver aberto. O banner do daemon não pode ir no stdout de `--list-usb` (a GUI o confundiria com um aparelho).
 - AOA via usbfs direto (sem libusb): strings via `SEND_STRING` (52, terminadas em NUL), `ACCESSORY_START` (53), e a interface 0 precisa de `USBDEVFS_CLAIMINTERFACE` antes do bulk. O serial do descritor carrega `serial|camera|mode`.
 - O `StreamService` é quem abre o `UsbAccessory` (a Activity só repassa o objeto Parcelable): o fd AOA é exclusivo e o serviço fecha o stream anterior antes de reabrir. O `FrameSender` encerra o serviço se o host ficar inativo por >6 s, para não deixar fd zumbi. O Samsung pede confirmação do acessório na primeira conexão.
+- A `MainActivity` precisa de `launchMode="singleTop"`: após um stream direto, um novo attach AOA pode reutilizar a task existente; sem isso o Android só traz a Activity à frente, não chama `onNewIntent` e o probe da GUI expira sem o app executar.
 - Não edite `desktop/target/` nem `android/.gradle/` (artefatos ignorados pelo git).
 
 ## Convenções
