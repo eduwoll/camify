@@ -491,6 +491,14 @@ O stream use case `VIDEO_CALL` (API 33) poderia otimizar o pipeline em outros
 aparelhos, mas este HAL não anuncia `REQUEST_AVAILABLE_CAPABILITIES_STREAM_USE_CASE`.
 Ele não é uma opção no S20 FE atual.
 
+## Wi-Fi (TCP direto)
+
+O transporte Wi-Fi foi implementado, mas **ainda não há medições** de
+latência/throughput nesta máquina. O caminho é o mesmo depois da chegada do
+frame (ffmpeg/sink); a diferença fica no link (Wi-Fi do roteador, retransmissão
+e jitter). O host assume 100 Mbps (~12,5 MB/s) para o rate cap do raw e para o
+aviso no app. Registre aqui os valores ao medir com o S20 FE.
+
 ## Pendente
 
 - Sink `v4l2loopback` (carregado com `pkexec`).

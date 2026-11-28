@@ -13,17 +13,18 @@ pub const USAGE: &str = "\
 camifyd — daemon desktop do Camify
 
 Recebe H.264, HEVC, MPEG-4 ou NV12 raw do app Android pelo AOA (USB bulk
-direto), decodifica o vídeo comprimido com ffmpeg quando necessário e
-publica NV12 em um dispositivo v4l2loopback (câmera virtual).
+direto) ou por TCP no Wi-Fi, decodifica o vídeo comprimido com ffmpeg quando
+necessário e publica NV12 em um dispositivo v4l2loopback (câmera virtual).
 
 USO:
     camifyd [OPÇÕES]
 
 OPÇÕES:
-    --port <PORTA>     Porta local da ponte AOA (padrão: 5000)
+    --port <PORTA>     Porta TCP (ponte AOA local / app no Wi-Fi; padrão: 5000)
     --v4l2 <DISPOSITIVO>
                        Sink v4l2loopback (padrão: /dev/video10)
     --device <SERIAL>  Serial USB do aparelho (ex.: R58M123ABC)
+    --host <IP>        Wi-Fi: IP do aparelho (TCP direto na porta 5000)
     --list-usb         Lista aparelhos USB que suportam AOA
     --reset-usb        Reseta um aparelho preso em AOA (volta ao USB normal)
     --probe            Consulta câmeras e modos sem iniciar o stream
@@ -42,6 +43,8 @@ EXEMPLOS:
     camifyd --mode 640x480@30:raw --dry-run
     camifyd --decoder nvdec --mode 1920x1080@30:h264
     camifyd --probe --device R58M123ABC
+    camifyd --host 192.168.0.42
+    camifyd --probe --host 192.168.0.42
     camifyd --list-usb
 
 O módulo v4l2loopback não é carregado automaticamente. Se o dispositivo
@@ -63,6 +66,8 @@ pub struct Args {
     pub camera: Option<String>,
     pub mode: Option<String>,
     pub device: Option<String>,
+    /// IP/nome do aparelho no modo Wi-Fi (TCP direto, sem AOA).
+    pub host: Option<String>,
     pub decoder: Decoder,
 }
 
@@ -87,6 +92,7 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
         camera: None,
         mode: None,
         device: None,
+        host: None,
         decoder: Decoder::Cpu,
     };
 
@@ -146,6 +152,13 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
                     .ok_or_else(|| "--device exige um serial".to_string())?;
                 args.device = Some(parse_device(value)?);
             }
+            "--host" => {
+                i += 1;
+                let value = raw
+                    .get(i)
+                    .ok_or_else(|| "--host exige um IP (ex.: 192.168.0.42)".to_string())?;
+                args.host = Some(parse_host(value)?);
+            }
             _ => {
                 if let Some(value) = arg.strip_prefix("--port=") {
                     args.port = parse_port(value)?;
@@ -153,6 +166,8 @@ pub fn parse(raw: Vec<String>) -> Result<ParseOutcome, String> {
                     args.v4l2 = parse_v4l2(value)?;
                 } else if let Some(value) = arg.strip_prefix("--device=") {
                     args.device = Some(parse_device(value)?);
+                } else if let Some(value) = arg.strip_prefix("--host=") {
+                    args.host = Some(parse_host(value)?);
                 } else if let Some(value) = arg.strip_prefix("--camera=") {
                     args.camera = Some(parse_camera(value)?);
                 } else if let Some(value) = arg.strip_prefix("--decoder=") {
@@ -205,6 +220,17 @@ fn parse_camera(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn parse_host(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("--host exige um IP ou nome não vazio".to_string());
+    }
+    if value.chars().any(char::is_whitespace) {
+        return Err(format!("--host inválido: {value:?}"));
+    }
+    Ok(value.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +256,7 @@ mod tests {
         assert!(args.camera.is_none());
         assert!(args.mode.is_none());
         assert!(args.device.is_none());
+        assert!(args.host.is_none());
         assert_eq!(args.decoder, Decoder::Cpu);
     }
 
@@ -248,6 +275,7 @@ mod tests {
             "--v4l2",
             "/dev/video11",
             "--device=ABC",
+            "--host=192.168.0.42",
             "--camera=1",
             "--dry-run",
             "--probe",
@@ -260,6 +288,7 @@ mod tests {
         assert_eq!(args.port, 6000);
         assert_eq!(args.v4l2, "/dev/video11");
         assert_eq!(args.device.as_deref(), Some("ABC"));
+        assert_eq!(args.host.as_deref(), Some("192.168.0.42"));
         assert_eq!(args.camera.as_deref(), Some("1"));
         assert!(args.dry_run);
         assert!(args.probe);
@@ -279,6 +308,15 @@ mod tests {
     }
 
     #[test]
+    fn host_wifi_aceita_ip() {
+        let args = parse_ok(&["--host", "192.168.0.42", "--probe"]);
+        assert_eq!(args.host.as_deref(), Some("192.168.0.42"));
+        assert!(args.probe);
+        assert!(!args.control);
+        assert!(!args.attach);
+    }
+
+    #[test]
     fn rejeita_invalidos() {
         assert!(parse(vec!["--port".into()]).is_err());
         assert!(parse(vec!["--port".into(), "0".into()]).is_err());
@@ -288,6 +326,9 @@ mod tests {
         assert!(parse(vec!["--decoder".into()]).is_err());
         assert!(parse(vec!["--decoder".into(), "vaapi".into()]).is_err());
         assert!(parse(vec!["--camera".into(), "  ".into()]).is_err());
+        assert!(parse(vec!["--host".into()]).is_err());
+        assert!(parse(vec!["--host".into(), "  ".into()]).is_err());
+        assert!(parse(vec!["--host".into(), "a b".into()]).is_err());
         assert!(parse(vec!["--launch".into()]).is_err());
         assert!(parse(vec!["--transport=aoa".into()]).is_err());
         assert!(parse(vec!["--desconhecida".into()]).is_err());

@@ -1,10 +1,11 @@
 # Protocolo Camify v1
 
-Transporte: bulk USB direto no modo Android Open Accessory (AOA). O host
-inicia o modo acessório, o app recebe o fd via `USB_ACCESSORY_ATTACHED` e o
-`camifyd` faz uma ponte local para a sessão. O fluxo de bytes é o mesmo de
-sempre: handshake texto, framing binário e comandos TEXT. Não há adb no
-runtime.
+Transporte: bulk USB direto no modo Android Open Accessory (AOA) **ou** TCP
+direto pela rede Wi-Fi. No AOA o host inicia o modo acessório, o app recebe o
+fd via `USB_ACCESSORY_ATTACHED` e o `camifyd` faz uma ponte local para a
+sessão. No Wi-Fi o app escuta na porta 5000 e o host conecta direto. O fluxo
+de bytes é o mesmo nos dois casos: handshake texto, framing binário e
+comandos TEXT. Não há adb no runtime.
 
 ## Handshake (texto)
 
@@ -45,10 +46,11 @@ modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:he
 
 ## Controle persistente (probe + sessões)
 
-A GUI mantém um `camifyd --control` aberto. O host troca o USB para AOA com o
-serial `SERIAL|||probe`; o app lê o marcador, envia o handshake de
+No USB a GUI mantém um `camifyd --control` aberto. O host troca o USB para AOA
+com o serial `SERIAL|||probe`; o app lê o marcador, envia o handshake de
 capacidades com `probe=1` e **não fecha o fd**: ele fica lendo comandos em
-texto puro (uma linha UTF-8 por comando) no mesmo acessório.
+texto puro (uma linha UTF-8 por comando) no mesmo acessório. No Wi-Fi não há
+controle persistente: cada `probe`/`start` é uma conexão TCP própria.
 
 ```
 start camera=1 mode=1920x1080@30:h264
@@ -93,6 +95,34 @@ modes.1=1280x720@30:4000000:h264#qcom-hw,640x480@30:110592000:raw
 - O probe não exige a permissão de câmera; só enumera Camera2 + MediaCodec.
 - O `--probe` avulso usa o mesmo handshake e o mesmo serial `...|||probe`,
   mas fecha o fd e reseta a porta ao terminar; serve para diagnóstico.
+
+## Transporte Wi-Fi (TCP direto)
+
+Com o app aberto, o `StreamService` mantém um `ServerSocket` em
+`0.0.0.0:5000` enquanto não há AOA. O IP do aparelho aparece na tela do app.
+Cada conexão TCP é independente e começa com uma linha de comando UTF-8:
+
+```
+probe
+start camera=1 mode=1920x1080@30:h264
+```
+
+- `probe`: o app envia o handshake de capacidades (mesmo formato da seção
+  anterior, com `probe=1`) e fecha a conexão. É o que a GUI usa para montar as
+  dropdowns sem abrir a câmera.
+- `start …`: o app inicia a captura no modo pedido e envia o handshake normal
+  da sessão seguido do framing binário **na mesma conexão**. Campos vazios
+  usam o padrão do app.
+- Quando o host encerra a sessão (comando TEXT `stop` ou simplesmente fecha a
+  conexão), o app para a captura e volta a aceitar novas conexões. Um comando
+  novo pode escolher outra câmera/modo.
+- O USB tem prioridade: um attach AOA encerra o servidor Wi-Fi. Quando o
+  controle/stream USB termina, o app volta a escutar no Wi-Fi.
+- O host não usa `--control`/`--attach` no Wi-Fi: `camifyd --probe --host IP`
+  consulta as capacidades e `camifyd --host IP` abre uma sessão direta.
+
+Não há PING/PONG obrigatório antes do handshake; depois dele valem os mesmos
+frames TEXT/VIDEO/CODEC_CONFIG e o mesmo watchdog de atividade do host.
 
 ## Frame binário
 

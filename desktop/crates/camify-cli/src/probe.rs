@@ -1,15 +1,20 @@
-//! Probe de capacidades pelo AOA: consulta câmeras e modos sem stream.
+//! Probe de capacidades: consulta câmeras e modos sem stream.
 //!
-//! O `aoa::probe` troca o USB para acessório com o marcador `probe`, lê o
-//! handshake de capacidades enviado pelo app e reseta a porta. Aqui ficam o
-//! ponto de entrada e a impressão no formato que a GUI entende.
+//! No AOA o `aoa::probe` troca o USB para acessório com o marcador `probe`,
+//! lê o handshake de capacidades e reseta a porta. No Wi-Fi o `wifi::probe`
+//! conecta direto no app e pede o mesmo handshake. Aqui ficam o ponto de
+//! entrada e a impressão no formato que a GUI entende.
 
 use crate::args::Args;
 use crate::handshake::{Handshake, StreamMode};
 
-/// Executa o probe AOA e imprime câmeras/modos.
+/// Executa o probe (AOA ou Wi-Fi, conforme `--host`) e imprime câmeras/modos.
 pub fn run(args: &Args) -> Result<(), String> {
-    crate::aoa::probe(args)
+    if args.host.is_some() {
+        crate::wifi::probe(args)
+    } else {
+        crate::aoa::probe(args)
+    }
 }
 
 /// Imprime um bloco `chave : valor` que o `parse.rs` da GUI reconhece.

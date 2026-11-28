@@ -1,4 +1,5 @@
-//! Ciclo de vida de uma sessão: adb -> handshake -> (ffmpeg | raw) -> sink.
+//! Ciclo de vida de uma sessão: transporte (AOA ou Wi-Fi) -> handshake ->
+//! (ffmpeg | raw) -> sink.
 //!
 //! Em H.264, HEVC e MPEG-4 o vídeo passa pelo ffmpeg; em NV12 raw o leitor
 //! escreve direto no sink, sem processo de decode. Cada sessão cria as threads
@@ -66,6 +67,9 @@ const PING_PERIOD: Duration = Duration::from_secs(2);
 /// Máximo de marcas de entrada aguardando a saída do ffmpeg. Se a saída parar
 /// de acompanhar a entrada, as marcas antigas são descartadas.
 const PIPE_MARK_CAP: usize = 240;
+/// Banda conservadora assumida no Wi-Fi (100 Mbps) para o rate cap do raw e
+/// para o aviso exibido no app. O Wi-Fi real varia com o roteador/distância.
+const WIFI_LINK_BYTES: u64 = 12_500_000;
 
 /// Como a sessão terminou.
 #[derive(Debug)]
@@ -107,10 +111,11 @@ type Prepared = (
     Option<aoa::Bridge>,
 );
 
-/// Sobe a ponte AOA (switch USB) ou conecta num `--control` já ativo e lê o
-/// handshake da sessão.
+/// Sobe a ponte AOA (switch USB), conecta num `--control` já ativo ou fala
+/// direto com o app no Wi-Fi; em todos os casos lê o handshake da sessão.
 fn prepare(args: &Args) -> Result<Prepared, String> {
-    let bridge = if args.attach {
+    let wifi = args.host.is_some();
+    let bridge = if wifi || args.attach {
         None
     } else {
         let bridge = aoa::Bridge::start(args)?;
@@ -121,13 +126,17 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
         Some(bridge)
     };
 
-    let mut stream = connect_with_retry(args.port)?;
+    let mut stream = if wifi {
+        crate::wifi::connect_and_start(args)?
+    } else {
+        connect_with_retry(args.port)?
+    };
 
     stream
         .set_nodelay(true)
         .map_err(|e| format!("não foi possível ativar TCP_NODELAY: {e}"))?;
 
-    if args.attach {
+    if args.attach && !wifi {
         // O controle persistente está com o acessório aberto; este comando
         // manda o app iniciar a captura no mesmo fd.
         let camera = args.camera.as_deref().unwrap_or("");
@@ -152,18 +161,23 @@ fn prepare(args: &Args) -> Result<Prepared, String> {
     let handshake = match handshake::read(&mut reader) {
         Ok(handshake) => handshake,
         Err(err) => {
-            // A sessão `--attach` já mandou `start`; se o handshake não veio,
-            // avisa o app para parar em vez de deixá-lo transmitindo até o
-            // watchdog e dessincronizar o próximo attach.
-            if args.attach {
+            // A sessão `--attach`/Wi-Fi já mandou `start`; se o handshake não
+            // veio, avisa o app para parar em vez de deixá-lo transmitindo
+            // até o watchdog e dessincronizar a próxima sessão.
+            if args.attach || wifi {
                 let _ = stream.write_all(b"stop\n");
                 let _ = stream.flush();
             }
             let message = match err.kind() {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut => format!(
                     "tempo esgotado ({} s) aguardando o handshake. O app Camify \
-                     está aberto e o streaming foi iniciado?",
-                    HANDSHAKE_TIMEOUT.as_secs()
+                     está aberto{}?",
+                    HANDSHAKE_TIMEOUT.as_secs(),
+                    if wifi {
+                        " e o Wi-Fi está ativo na mesma rede"
+                    } else {
+                        " e o streaming foi iniciado"
+                    }
                 ),
                 _ => format!("falha no handshake: {err}"),
             };
@@ -421,19 +435,43 @@ fn run_stream(
     // Correlaciona cada frame entregue ao ffmpeg com o NV12 que sai dele.
     let frame_marks: FrameMarks = Arc::new(Mutex::new(VecDeque::new()));
 
-    // Informa ao app a banda estimada do link para o aviso de raw.
-    let usb_speed = usb_speed_mbps(args.device.as_deref());
-    let link_bytes = effective_link_bytes(usb_speed);
-    println!(
-        "[link] USB {} Mbps -> ~{} MB/s estimados",
-        usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
-        link_bytes / 1_000_000
-    );
+    // Informa ao app a banda estimada do link para o aviso de raw. No Wi-Fi
+    // não há uma velocidade negociada como no USB; usamos uma estimativa
+    // conservadora de 100 Mbps.
+    let wifi = args.host.is_some();
+    let usb_speed = if wifi {
+        None
+    } else {
+        usb_speed_mbps(args.device.as_deref())
+    };
+    let link_bytes = if wifi {
+        WIFI_LINK_BYTES
+    } else {
+        effective_link_bytes(usb_speed)
+    };
+    if wifi {
+        println!(
+            "[link] Wi-Fi -> ~{} MB/s estimados",
+            link_bytes / 1_000_000
+        );
+    } else {
+        println!(
+            "[link] USB {} Mbps -> ~{} MB/s estimados",
+            usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+            link_bytes / 1_000_000
+        );
+    }
     send_text(
         &tx,
         &format!(
             "link={link_bytes} speed_mbps={}",
-            usb_speed.map(|s| s.to_string()).unwrap_or_else(|| "unknown".into())
+            usb_speed.map(|s| s.to_string()).unwrap_or_else(|| {
+                if wifi {
+                    "wifi".into()
+                } else {
+                    "unknown".into()
+                }
+            })
         ),
     );
 
@@ -441,7 +479,11 @@ fn run_stream(
     // excedente uniformemente, sem encher adb/TCP e sem pausas.
     if codec == StreamCodec::Raw {
         let frame_bytes = width as u64 * height as u64 * 3 / 2;
-        let cap = (cap_bytes_per_sec(usb_speed) / frame_bytes.max(1))
+        let cap = ((if wifi {
+            WIFI_LINK_BYTES
+        } else {
+            cap_bytes_per_sec(usb_speed)
+        }) / frame_bytes.max(1))
             .clamp(1, fps as u64);
         send_text(&tx, &format!("rate={cap}"));
         println!("[rate] raw cap {cap} fps (frame {frame_bytes} B)");
@@ -541,10 +583,13 @@ fn run_stream(
     // Encerramento pedido pelo host (GUI, Ctrl+C, reset): avisa o app para
     // ele parar junto, mantendo GUI e celular no mesmo estado. O writer ainda
     // está vivo porque `control_tx` segura um Sender.
-    // No `--attach` o controle sobrevive à sessão: qualquer saída (erro,
-    // Ctrl+C, GUI) precisa devolver o app ao modo ocioso. No modo avulso só
-    // um encerramento pedido pelo host manda `stop`.
-    if (signals::requested() || args.attach) && !device_stopped.load(Ordering::SeqCst) {
+    // No `--attach` o controle sobrevive à sessão e no Wi-Fi o app fica
+    // escutando novas conexões: qualquer saída (erro, Ctrl+C, GUI) precisa
+    // devolver o app ao modo ocioso. No AOA avulso só um encerramento pedido
+    // pelo host manda `stop`.
+    if (signals::requested() || args.attach || args.host.is_some())
+        && !device_stopped.load(Ordering::SeqCst)
+    {
         send_text(&control_tx, "stop");
         thread::sleep(Duration::from_millis(150));
     }
@@ -696,12 +741,17 @@ fn print_session_header(
             "— (raw, sem decode)"
         }
     );
-    println!(" transporte  : AOA (USB bulk direto)");
-    println!(
-        " usb         : {}",
-        args.device.as_deref().unwrap_or("(primeiro aparelho AOA)")
-    );
-    println!(" socket      : 127.0.0.1:{}", args.port);
+    if let Some(host) = args.host.as_deref() {
+        println!(" transporte  : Wi-Fi (TCP direto)");
+        println!(" host        : {host}:{}", args.port);
+    } else {
+        println!(" transporte  : AOA (USB bulk direto)");
+        println!(
+            " usb         : {}",
+            args.device.as_deref().unwrap_or("(primeiro aparelho AOA)")
+        );
+        println!(" socket      : 127.0.0.1:{}", args.port);
+    }
     println!(
         " sink        : {}{}",
         args.v4l2,
@@ -2133,6 +2183,7 @@ mod tests {
             camera: None,
             mode: None,
             device: None,
+            host: None,
             decoder: ffmpeg::Decoder::Cpu,
         };
 

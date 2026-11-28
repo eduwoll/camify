@@ -5,8 +5,17 @@ package com.camify.app
  * A UI apenas faz polling destes campos.
  */
 object Status {
+    /** Transporte da sessão ativa: `usb` (AOA) ou `wifi` (TCP). */
+    const val TRANSPORT_USB = "usb"
+    const val TRANSPORT_WIFI = "wifi"
+
     @Volatile var running: Boolean = false
     @Volatile var clientConnected: Boolean = false
+    /** `usb`, `wifi` ou vazio quando não há sessão ativa. */
+    @Volatile var transport: String = ""
+    /** true enquanto o servidor Wi-Fi está aberto aguardando o PC. */
+    @Volatile var wifiListening: Boolean = false
+    @Volatile var wifiPort: Int = Protocol.PORT
 
     @Volatile var cameraId: String = ""
     @Volatile var cameraLabel: String = ""
@@ -30,6 +39,7 @@ object Status {
     fun reset() {
         running = false
         clientConnected = false
+        transport = ""
         cameraId = ""
         cameraLabel = ""
         modeLabel = ""

@@ -80,6 +80,10 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] GUI desktop (eframe/egui) com status, bitrate, start/stop e viewer
 - [x] Seletor de câmera na GUI; trocar reinicia o streaming na câmera escolhida
 - [x] GUI consulta câmeras/modos ao conectar (`camifyd --control`, sem iniciar o stream)
+- [x] Transporte Wi-Fi (TCP direto na porta 5000, sem adb/AOA)
+- [x] Seletor USB/Wi-Fi na GUI; IP digitado no Wi-Fi e exibido na tela do app
+- [x] Probe Wi-Fi (`--probe --host`) e sessão direta (`--host`) no camifyd
+- [x] App volta a escutar no Wi-Fi ao fim da sessão; AOA tem prioridade
 - [x] Controle AOA persistente: Iniciar/Parar usam `--attach` sem reenumerar o USB nem abrir o popup de MTP
 - [x] Desconectar/fechar a GUI encerra o controle, reseta o USB e relista o aparelho
 - [x] Reset automático/manual do v4l2 via pkexec na GUI
@@ -103,7 +107,8 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 ## Decisões registradas
 
 - Sem root; UVC nativo fica fora do escopo.
-- AOA é o transporte único em runtime; o adb fica restrito à instalação do APK em desenvolvimento.
+- AOA é o transporte principal em USB; o Wi-Fi (TCP direto) cobre o uso sem
+  cabo. O adb fica restrito à instalação do APK em desenvolvimento.
 - H.264 é o caminho principal em USB 2.0; raw só em resoluções pequenas.
 - Teto do S20 FE no Camera2: **1080p30** (120/240 fps só em sessão high-speed restrita).
 - v4l2loopback exige root (`pkexec`); script e `modprobe.d`.

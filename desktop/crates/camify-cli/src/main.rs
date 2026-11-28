@@ -1,8 +1,9 @@
 //! `camifyd` — daemon desktop do Camify.
 //!
-//! Fluxo: AOA (USB bulk) -> handshake -> ffmpeg (H.264/HEVC/MPEG-4 -> NV12)
-//! ou escrita direta de NV12 raw -> v4l2loopback. Sem dependências externas
-//! além de `camify-core`; o adb não é usado em runtime.
+//! Fluxo: AOA (USB bulk) ou Wi-Fi (TCP) -> handshake -> ffmpeg
+//! (H.264/HEVC/MPEG-4 -> NV12) ou escrita direta de NV12 raw ->
+//! v4l2loopback. Sem dependências externas além de `camify-core`; o adb não
+//! é usado em runtime.
 
 mod aoa;
 mod args;
@@ -15,6 +16,7 @@ mod signals;
 mod sink;
 mod usb;
 mod util;
+mod wifi;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -66,6 +68,20 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         };
+    }
+
+    if parsed.control && parsed.host.is_some() {
+        eprintln!(
+            "[control] --control é exclusivo do AOA; no Wi-Fi use --probe --host ou --host direto."
+        );
+        return ExitCode::from(2);
+    }
+    if parsed.attach && parsed.host.is_some() {
+        eprintln!(
+            "[attach] --attach é exclusivo do controle AOA; no Wi-Fi a sessão conecta \
+             direto com --host."
+        );
+        return ExitCode::from(2);
     }
 
     if parsed.control {

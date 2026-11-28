@@ -40,6 +40,8 @@ pub enum Event {
 pub struct DaemonConfig {
     pub binary: String,
     pub serial: Option<String>,
+    /// IP/nome do aparelho no modo Wi-Fi (TCP direto).
+    pub host: Option<String>,
     pub v4l2: String,
     pub camera: Option<String>,
     pub mode: Option<String>,
@@ -56,6 +58,10 @@ impl DaemonConfig {
         if let Some(serial) = self.serial.as_deref().filter(|value| !value.is_empty()) {
             parts.push("--device".into());
             parts.push(serial.into());
+        }
+        if let Some(host) = self.host.as_deref().filter(|value| !value.trim().is_empty()) {
+            parts.push("--host".into());
+            parts.push(host.into());
         }
         parts.push("--v4l2".into());
         parts.push(self.v4l2.clone());
@@ -221,6 +227,9 @@ pub fn spawn_daemon(
     if let Some(serial) = config.serial.as_deref().filter(|value| !value.is_empty()) {
         command.arg("--device").arg(serial);
     }
+    if let Some(host) = config.host.as_deref().filter(|value| !value.trim().is_empty()) {
+        command.arg("--host").arg(host);
+    }
     command.arg("--v4l2").arg(&config.v4l2);
     if config.attach {
         command.arg("--attach");
@@ -273,6 +282,55 @@ pub fn spawn_control(
     }
     command
         .arg("--control")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        pump_control(stdout, false, tx.clone(), ctx.clone());
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pump_control(stderr, true, tx, ctx);
+    }
+    Ok(child)
+}
+
+/// Consulta as capacidades do aparelho no Wi-Fi (`camifyd --probe --host`).
+///
+/// É um processo único: conecta, lê o handshake de capacidades e encerra. A
+/// GUI usa as linhas do stdout (`ControlLine`) para montar câmeras/modos.
+pub fn spawn_wifi_probe(
+    binary: &str,
+    host: &str,
+    port: u16,
+    cwd: &Path,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> std::io::Result<Child> {
+    let binary = binary.trim();
+    if binary.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "caminho do daemon vazio",
+        ));
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "IP do aparelho vazio",
+        ));
+    }
+
+    let mut command = Command::new(binary);
+    command
+        .arg("--probe")
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -615,6 +673,7 @@ mod tests {
         let config = DaemonConfig {
             binary: "camifyd".to_string(),
             serial: Some("ABC".to_string()),
+            host: None,
             v4l2: "/dev/video10".to_string(),
             camera: None,
             mode: Some("1920x1080@30:h264".to_string()),
@@ -630,5 +689,23 @@ mod tests {
         let mut nvdec = config.clone();
         nvdec.decoder = "nvdec".to_string();
         assert!(nvdec.command_line().contains("--decoder nvdec"));
+    }
+
+    #[test]
+    fn comando_wifi_usa_host_sem_attach() {
+        let config = DaemonConfig {
+            binary: "camifyd".to_string(),
+            serial: None,
+            host: Some("192.168.0.42".to_string()),
+            v4l2: "/dev/video10".to_string(),
+            camera: Some("1".to_string()),
+            mode: Some("1280x720@30:h264".to_string()),
+            decoder: "cpu".to_string(),
+            attach: false,
+        };
+        let line = config.command_line();
+        assert!(line.contains("--host 192.168.0.42"));
+        assert!(!line.contains("--device"));
+        assert!(!line.contains("--attach"));
     }
 }

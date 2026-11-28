@@ -18,8 +18,15 @@ import android.util.Log
 import java.io.BufferedReader
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
@@ -32,6 +39,8 @@ class StreamService : Service() {
         const val ACTION_STOP = "com.camify.app.action.STOP"
         /** Probe de capacidades: abre o acessório, envia e encerra o serviço. */
         const val ACTION_CONTROL = "com.camify.app.action.CONTROL"
+        /** Servidor Wi-Fi: aguarda `probe`/`start` do PC na porta do protocolo. */
+        const val ACTION_WIFI = "com.camify.app.action.WIFI"
 
         const val EXTRA_CAMERA_ID = "cameraId"
         const val EXTRA_MODE = "mode"
@@ -56,6 +65,12 @@ class StreamService : Service() {
     @Volatile private var controlReading = false
     /** true quando o host mantém o acessório aberto e manda start/stop. */
     @Volatile private var persistent = false
+    /** Servidor TCP do modo Wi-Fi (null quando o AOA está ativo). */
+    private var wifiServer: ServerSocket? = null
+    private var wifiThread: Thread? = null
+    @Volatile private var wifiListening = false
+    /** Sessão Wi-Fi atual; sinaliza ao accept loop que ela terminou. */
+    @Volatile private var wifiSessionDone: CountDownLatch? = null
 
     /** Serializa start/stop/troca de modo numa única thread de controle. */
     private val transitionLock = Any()
@@ -79,6 +94,7 @@ class StreamService : Service() {
         when (intent?.action) {
             ACTION_STOP -> submit { stopEverything() }
             ACTION_CONTROL -> submit { startControl(intent) }
+            ACTION_WIFI -> submit { startWifi() }
             else -> submit { startStreaming(intent) }
         }
         return START_NOT_STICKY
@@ -94,11 +110,14 @@ class StreamService : Service() {
             if (!stopping) sender?.sendTextNow(Protocol.CMD_STOPPED)
             releaseStream()
             stopControlReader()
+            stopWifiServer()
             runCatching { accessoryPfd?.close() }
             accessoryPfd = null
             persistent = false
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             Status.running = false
+            Status.transport = ""
+            Status.wifiListening = false
             Status.modeId = ""
         }
         control.shutdownNow()
@@ -130,6 +149,8 @@ class StreamService : Service() {
             Log.d("Camify", "AOA: attach de stream ignorado (controle ativo)")
             return
         }
+        // O USB tem prioridade: desliga o servidor Wi-Fi antes de abrir o fd.
+        stopWifiServer()
         val accessory = accessoryFrom(intent) ?: return
         if (sender != null) {
             // Um novo anexo AOA substitui o stream atual. Precisa fechar o
@@ -165,6 +186,8 @@ class StreamService : Service() {
             return
         }
         if (!enterForeground("Camify pronto")) return
+        // O acessório AOA substitui o listener Wi-Fi.
+        stopWifiServer()
         val accessory = accessoryFrom(intent) ?: run {
             stopSelf()
             return
@@ -189,15 +212,217 @@ class StreamService : Service() {
         Log.d("Camify", "AOA: controle ativo (${cameras.size} câmera(s))")
     }
 
+    // ------------------------------------------------------------------
+    // Wi-Fi (TCP direto)
+    // ------------------------------------------------------------------
+
+    /**
+     * Abre o servidor Wi-Fi e fica aguardando o PC.
+     *
+     * Cada conexão é independente: `probe` devolve só as capacidades;
+     * `start camera=… mode=…` inicia a sessão naquele socket. Quando a sessão
+     * termina, o app volta a aceitar conexões (não desliga o serviço).
+     */
+    private fun startWifi() {
+        if (stopping) return
+        if (persistent || accessoryPfd != null || sender != null) {
+            Log.d("Camify", "Wi-Fi ignorado: transporte USB ativo")
+            return
+        }
+        if (wifiListening) return
+        if (!enterForeground("Wi-Fi — aguardando o PC")) return
+
+        val server = try {
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(Protocol.PORT))
+            }
+        } catch (t: Throwable) {
+            Status.lastError = "Falha ao abrir a porta ${Protocol.PORT}: ${t.message}"
+            Log.e("Camify", "Wi-Fi: falha ao abrir a porta: ${t.message}")
+            stopEverything(notifyHost = false)
+            return
+        }
+
+        wifiServer = server
+        wifiListening = true
+        Status.wifiListening = true
+        Status.wifiPort = Protocol.PORT
+        Status.running = false
+        Status.transport = ""
+        updateIdleNotification()
+        wifiThread = thread(name = "camify-wifi", isDaemon = true) {
+            wifiAcceptLoop(server)
+        }
+
+        val ip = WifiIp.addresses().firstOrNull()?.address ?: "sem IPv4"
+        Log.d("Camify", "Wi-Fi: escutando em $ip:${Protocol.PORT}")
+    }
+
+    private fun wifiAcceptLoop(server: ServerSocket) {
+        while (wifiListening) {
+            val client = try {
+                server.accept()
+            } catch (t: Throwable) {
+                if (wifiListening) {
+                    Log.e("Camify", "Wi-Fi: accept falhou: ${t.message}")
+                }
+                break
+            }
+            try {
+                handleWifiClient(client)
+            } catch (t: Throwable) {
+                Log.w("Camify", "Wi-Fi: conexão encerrada: ${t.message}")
+            } finally {
+                runCatching { client.close() }
+            }
+        }
+        if (wifiListening) {
+            // Servidor caiu sem pedido de parada: não deixa o app preso.
+            Log.w("Camify", "Wi-Fi: servidor encerrado inesperadamente")
+            statusErrorAndStop("servidor Wi-Fi encerrado")
+        }
+    }
+
+    private fun handleWifiClient(client: Socket) {
+        client.tcpNoDelay = true
+        client.soTimeout = 10_000
+        val input = client.getInputStream()
+        val line = readCommandLine(input) ?: return
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return
+
+        if (trimmed.equals(Probe.MODE_PROBE, ignoreCase = true)) {
+            refreshCameras()
+            writeProbeHandshake(client.getOutputStream())
+            return
+        }
+
+        if (!trimmed.startsWith("start")) {
+            Log.w("Camify", "Wi-Fi: comando ignorado: $trimmed")
+            return
+        }
+
+        val camera = controlField(trimmed, "camera")
+        val mode = controlField(trimmed, "mode")
+        client.soTimeout = 0
+
+        val done = CountDownLatch(1)
+        submitWifiSession(client, camera, mode, done)
+        while (wifiListening) {
+            try {
+                if (done.await(1, TimeUnit.SECONDS)) break
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+    }
+
+    /** Lê uma linha de comando UTF-8 sem buffers que consumam o stream. */
+    private fun readCommandLine(input: InputStream, limit: Int = 512): String? {
+        val builder = StringBuilder()
+        while (true) {
+            val value = input.read()
+            if (value < 0) return if (builder.isEmpty()) null else builder.toString()
+            if (value == '\n'.code) break
+            if (value != '\r'.code) builder.append(value.toChar())
+            if (builder.length > limit) return null
+        }
+        return builder.toString()
+    }
+
+    /** Inicia a sessão Wi-Fi na thread de controle; devolve se o stream abriu. */
+    private fun submitWifiSession(
+        client: Socket,
+        camera: String?,
+        mode: String?,
+        done: CountDownLatch
+    ): Boolean = try {
+        control.submit<Boolean> {
+            synchronized(transitionLock) {
+                if (destroyed || !wifiListening) {
+                    false
+                } else {
+                    wifiSessionDone = done
+                    startStreaming(
+                        requestedCamera = camera ?: defaultCameraId(),
+                        requestedMode = mode,
+                        accessory = null,
+                        socket = client
+                    )
+                    if (sender == null) {
+                        finishWifiSession()
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        }.get()
+    } catch (t: Throwable) {
+        Log.e("Camify", "Wi-Fi: falha ao iniciar a sessão: ${t.message}")
+        finishWifiSession()
+        false
+    }
+
+    private fun defaultCameraId(): String =
+        cameras.firstOrNull { it.facing == Facing.FRONT }?.id
+            ?: cameras.firstOrNull()?.id
+            ?: cameraId
+
+    private fun finishWifiSession() {
+        wifiSessionDone?.countDown()
+        wifiSessionDone = null
+    }
+
+    /** Fecha o listener/e sessão Wi-Fi sem tocar no AOA. */
+    private fun stopWifiServer() {
+        wifiListening = false
+        Status.wifiListening = false
+        val server = wifiServer
+        wifiServer = null
+        runCatching { server?.close() }
+        finishWifiSession()
+        val worker = wifiThread
+        wifiThread = null
+        if (worker != null && worker !== Thread.currentThread()) {
+            runCatching { worker.join(500) }
+        }
+    }
+
+    private fun stopStreamAndResumeWifi() {
+        generation++
+        releaseStream()
+        Status.running = false
+        Status.transport = ""
+        if (wifiListening) {
+            updateIdleNotification()
+        } else {
+            stopEverything(notifyHost = false)
+        }
+    }
+
+    private fun statusErrorAndStop(message: String) {
+        Status.lastError = message
+        stopEverything(notifyHost = false)
+    }
+
     private fun writeProbeHandshake(pfd: ParcelFileDescriptor) {
+        try {
+            writeProbeHandshake(FileOutputStream(pfd.fileDescriptor))
+        } catch (t: Throwable) {
+            Log.e("Camify", "AOA: falha ao enviar o probe: ${t.message}")
+        }
+    }
+
+    private fun writeProbeHandshake(out: OutputStream) {
         val default = cameras.firstOrNull { it.facing == Facing.FRONT } ?: cameras.firstOrNull()
         val bytes = Probe.handshake(cameras, default)
         try {
-            val out = FileOutputStream(pfd.fileDescriptor)
             out.write(bytes)
             out.flush()
         } catch (t: Throwable) {
-            Log.e("Camify", "AOA: falha ao enviar o probe: ${t.message}")
+            Log.e("Camify", "falha ao enviar o probe: ${t.message}")
         }
     }
 
@@ -294,11 +519,16 @@ class StreamService : Service() {
 
     private fun handleStreamError(streamGeneration: Int, message: String) {
         if (streamGeneration != generation) return
-        if (persistent) {
-            Status.lastError = message
-            stopStreamAndResumeControl()
-        } else {
-            fail(message)
+        when {
+            persistent -> {
+                Status.lastError = message
+                stopStreamAndResumeControl()
+            }
+            wifiListening -> {
+                Status.lastError = message
+                stopStreamAndResumeWifi()
+            }
+            else -> fail(message)
         }
     }
 
@@ -312,9 +542,19 @@ class StreamService : Service() {
     }
 
     private fun updateIdleNotification() {
+        val text = if (wifiListening) {
+            val ip = WifiIp.addresses().firstOrNull()?.address
+            if (ip != null) {
+                "Wi-Fi — $ip:${Protocol.PORT}"
+            } else {
+                "Wi-Fi — sem endereço IPv4"
+            }
+        } else {
+            "Pronto — aguardando o PC"
+        }
         try {
             val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-            manager.notify(NOTIFICATION_ID, buildNotification("Pronto — aguardando o PC"))
+            manager.notify(NOTIFICATION_ID, buildNotification(text))
         } catch (_: Exception) {
             // Notificação é acessória.
         }
@@ -347,10 +587,12 @@ class StreamService : Service() {
     private fun startStreaming(
         requestedCamera: String,
         requestedMode: String?,
-        accessory: ParcelFileDescriptor? = null
+        accessory: ParcelFileDescriptor? = null,
+        socket: Socket? = null
     ) {
         if (sender != null) return
         stopping = false
+        if (socket == null) stopWifiServer()
 
         // Precisa entrar em foreground rapidamente. Se o sistema recusar
         // (por exemplo, permissão de câmera revogada), encerra sem crash.
@@ -359,16 +601,16 @@ class StreamService : Service() {
 
         refreshCameras()
         val camera = resolveCamera(requestedCamera) ?: run {
-            fail("Nenhuma câmera disponível")
+            failStream("Nenhuma câmera disponível")
             return
         }
         val mode = resolveMode(camera, requestedMode) ?: run {
-            fail("Nenhum modo compatível com ${camera.label}")
+            failStream("Nenhum modo compatível com ${camera.label}")
             return
         }
 
         Status.reset()
-        launchStream(camera, mode, accessory)
+        launchStream(camera, mode, accessory, socket)
         updateNotification()
     }
 
@@ -376,13 +618,19 @@ class StreamService : Service() {
     private fun launchStream(
         camera: CameraInfo,
         mode: Mode,
-        accessory: ParcelFileDescriptor? = null
+        accessory: ParcelFileDescriptor? = null,
+        socket: Socket? = null
     ) {
         cameraId = camera.id
         Status.cameraId = camera.id
         Status.cameraLabel = camera.label
         Status.modeLabel = mode.label
         Status.modeId = mode.id
+        Status.transport = if (socket != null) {
+            Status.TRANSPORT_WIFI
+        } else {
+            Status.TRANSPORT_USB
+        }
         Status.running = true
 
         val streamGeneration = ++generation
@@ -396,23 +644,30 @@ class StreamService : Service() {
             onKeyframeRequest = { source?.requestKeyframe() },
             onStopRequest = {
                 // O host pediu para parar; no modo persistente o acessório
-                // continua aberto e o serviço volta a ler comandos.
+                // continua aberto e o serviço volta a ler comandos. No Wi-Fi
+                // o servidor continua aceitando novas conexões. Um stop
+                // atrasado de uma sessão antiga não pode parar a atual.
                 submit {
-                    if (persistent) stopStreamAndResumeControl()
-                    else stopEverything(notifyHost = false)
+                    if (streamGeneration != generation) return@submit
+                    when {
+                        persistent -> stopStreamAndResumeControl()
+                        wifiListening -> stopStreamAndResumeWifi()
+                        else -> stopEverything(notifyHost = false)
+                    }
                 }
             },
             onError = { message ->
                 submit { handleStreamError(streamGeneration, message) }
             },
-            accessory = accessory
+            accessory = accessory,
+            wifiSocket = socket
         )
         sender = frameSender
 
         try {
             frameSender.start()
         } catch (t: Throwable) {
-            fail("Falha ao iniciar o transporte: ${t.message ?: t.javaClass.simpleName}")
+            failStream("Falha ao iniciar o transporte: ${t.message ?: t.javaClass.simpleName}")
             return
         }
 
@@ -467,7 +722,7 @@ class StreamService : Service() {
         ) {
             return true
         }
-        fail("Permissão de câmera não concedida")
+        failStream("Permissão de câmera não concedida")
         return false
     }
 
@@ -503,6 +758,17 @@ class StreamService : Service() {
             ?: camera.modes.firstOrNull()
     }
 
+    /** Falha de início de stream: no Wi-Fi mantém o servidor aceitando. */
+    private fun failStream(message: String) {
+        Log.e("Camify", "falha no stream: $message")
+        Status.lastError = message
+        if (wifiListening) {
+            stopStreamAndResumeWifi()
+        } else {
+            stopEverything()
+        }
+    }
+
     private fun fail(message: String) {
         Log.e("Camify", "falha no stream: $message")
         Status.lastError = message
@@ -523,6 +789,8 @@ class StreamService : Service() {
         Status.fps = 0
         Status.kbps = 0
         Status.latencyMs = -1
+        Status.transport = ""
+        finishWifiSession()
     }
 
     private fun stopEverything(notifyHost: Boolean = true) {
@@ -539,8 +807,11 @@ class StreamService : Service() {
         releaseStream()
         persistent = false
         stopControlReader()
+        stopWifiServer()
         runCatching { accessoryPfd?.close() }
         accessoryPfd = null
+        Status.wifiListening = false
+        Status.transport = ""
 
         try {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -577,7 +848,8 @@ class StreamService : Service() {
     }
 
     private fun updateNotification() {
-        val text = "${Status.cameraLabel} · ${Status.modeLabel}"
+        val prefix = if (Status.transport == Status.TRANSPORT_WIFI) "Wi-Fi · " else ""
+        val text = "$prefix${Status.cameraLabel} · ${Status.modeLabel}"
         try {
             val manager =
                 getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

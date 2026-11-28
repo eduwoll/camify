@@ -17,6 +17,8 @@ use crate::parse::{
 use crate::process::{self, DaemonConfig, Event};
 
 const LOG_LIMIT: usize = 500;
+/// Porta TCP usada pelo app no modo Wi-Fi (constante do protocolo).
+const WIFI_PORT: u16 = 5000;
 
 const BG: Color32 = Color32::from_rgb(17, 19, 23);
 const CARD_BG: Color32 = Color32::from_rgb(27, 30, 37);
@@ -30,6 +32,21 @@ const ORANGE: Color32 = Color32::from_rgb(240, 155, 84);
 const RED: Color32 = Color32::from_rgb(245, 120, 120);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Transport {
+    Usb,
+    Wifi,
+}
+
+impl Transport {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Usb => "USB (AOA)",
+            Self::Wifi => "Wi-Fi (TCP)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunState {
     Stopped,
     Starting,
@@ -102,6 +119,11 @@ pub struct CamifyApp {
     tx: Sender<Event>,
     rx: Receiver<Event>,
 
+    // Transporte.
+    transport: Transport,
+    wifi_host: String,
+    wifi_probed_host: Option<String>,
+
     // Dispositivos.
     devices: Vec<Device>,
     selected_serial: Option<String>,
@@ -171,6 +193,9 @@ impl CamifyApp {
             desktop_dir: process::desktop_dir(),
             tx,
             rx,
+            transport: Transport::Usb,
+            wifi_host: String::new(),
+            wifi_probed_host: None,
             devices: Vec::new(),
             selected_serial: None,
             known_serial: None,
@@ -219,7 +244,7 @@ impl CamifyApp {
     }
 
     fn refresh_devices(&mut self) {
-        if self.refreshing_devices || self.resetting {
+        if self.refreshing_devices || self.resetting || self.transport != Transport::Usb {
             return;
         }
         self.refreshing_devices = true;
@@ -237,20 +262,31 @@ impl CamifyApp {
     }
 
     fn current_config(&self) -> DaemonConfig {
-        let serial = self
-            .selected_serial
-            .as_ref()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let usb = self.transport == Transport::Usb;
+        let serial = if usb {
+            self.selected_serial
+                .as_ref()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let host = if usb {
+            None
+        } else {
+            Some(self.wifi_host.trim().to_string()).filter(|value| !value.is_empty())
+        };
 
         DaemonConfig {
             binary: self.daemon_path.trim().to_string(),
             serial,
+            host,
             v4l2: self.v4l2.trim().to_string(),
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
             decoder: self.decoder.clone(),
-            attach: true,
+            // No Wi-Fi a sessão conecta direto; não há controle AOA para anexar.
+            attach: usb,
         }
     }
 
@@ -269,6 +305,9 @@ impl CamifyApp {
     /// Registra o aparelho efetivo atual e, se mudou, invalida o estado
     /// específico do aparelho anterior (modos/handshake/modo escolhido).
     fn note_effective_device(&mut self) {
+        if self.transport != Transport::Usb {
+            return;
+        }
         let Some(current) = self.effective_serial() else {
             // Lista vazia: mantém o último serial conhecido para não tratar
             // um sumiço momentâneo do USB como troca de aparelho.
@@ -286,6 +325,9 @@ impl CamifyApp {
     /// aparelho: descarta tudo e consulta as capacidades do novo aparelho
     /// sem iniciar o stream (ou reinicia o daemon, se já estiver rodando).
     fn on_device_changed(&mut self, previous: Option<String>, current: String) {
+        if self.transport != Transport::Usb {
+            return;
+        }
         if self.resetting {
             // O reset vai reiniciar o daemon: aponta o reinício para o
             // aparelho atual em vez do antigo.
@@ -381,7 +423,11 @@ impl CamifyApp {
 
     /// Sobe o controle AOA persistente do aparelho efetivo.
     fn ensure_control(&mut self) {
-        if self.control.is_some() || self.child.is_some() || self.resetting {
+        if self.transport != Transport::Usb
+            || self.control.is_some()
+            || self.child.is_some()
+            || self.resetting
+        {
             return;
         }
         if self.daemon_path.trim().is_empty() {
@@ -440,6 +486,10 @@ impl CamifyApp {
         if self.resetting {
             return;
         }
+        if self.transport == Transport::Wifi {
+            self.disconnect_wifi();
+            return;
+        }
         if let Some(mut session) = self.child.take() {
             let pid = session.id();
             let _ = process::send_sigterm(pid);
@@ -475,7 +525,162 @@ impl CamifyApp {
         self.refresh_devices();
     }
 
-    /// Linha do `camifyd --control`: capacidades e estado do link AOA.
+    /// Estado ocioso coerente com o transporte atual.
+    fn idle_state(&self) -> RunState {
+        match self.transport {
+            Transport::Usb if self.control.is_some() => RunState::Ready,
+            Transport::Wifi if self.control_ready => RunState::Ready,
+            _ => RunState::Stopped,
+        }
+    }
+
+    /// Descarta câmeras/modos/handshake do aparelho anterior.
+    fn clear_capabilities(&mut self) {
+        self.cameras.clear();
+        self.modes.clear();
+        self.probe_modes.clear();
+        self.probe_default_camera = None;
+        self.camera.clear();
+        self.mode.clear();
+        self.handshake.clear();
+        self.stats = Stats::default();
+        self.stats_at = None;
+    }
+
+    /// Encerra sessão/probe do Wi-Fi. Não mexe no USB.
+    fn disconnect_wifi(&mut self) {
+        if let Some(mut session) = self.child.take() {
+            let pid = session.id();
+            let _ = process::send_sigterm(pid);
+            self.push_log(
+                format!("[gui] Wi-Fi: parando sessão (pid {pid})"),
+                LogKind::Info,
+            );
+            shutdown_child(&mut session, 6);
+        }
+        self.child = None;
+        self.stop_deadline = None;
+        self.pending_start = None;
+
+        if let Some(mut probe) = self.control.take() {
+            let pid = probe.id();
+            let _ = process::send_sigterm(pid);
+            self.push_log(
+                format!("[gui] Wi-Fi: encerrando probe (pid {pid})"),
+                LogKind::Info,
+            );
+            shutdown_child(&mut probe, 6);
+        }
+        self.control_ready = false;
+        self.control_serial = None;
+        self.wifi_probed_host = None;
+        self.clear_capabilities();
+        self.state = RunState::Stopped;
+        self.push_log("[gui] Wi-Fi desconectado.", LogKind::Info);
+    }
+
+    /// Consulta as capacidades do app via Wi-Fi (`camifyd --probe --host`).
+    fn connect_wifi(&mut self) {
+        if self.transport != Transport::Wifi
+            || self.control.is_some()
+            || self.child.is_some()
+            || self.resetting
+        {
+            return;
+        }
+        let host = self.wifi_host.trim().to_string();
+        if host.is_empty() {
+            self.last_error = Some("informe o IP do aparelho (Wi-Fi)".to_string());
+            self.push_log("[gui] IP do aparelho vazio; digite o IP mostrado no celular.", LogKind::Error);
+            return;
+        }
+
+        self.clear_capabilities();
+        self.control_ready = false;
+        self.control_serial = None;
+        self.wifi_probed_host = None;
+        self.state = RunState::Starting;
+        self.last_error = None;
+        self.push_log(
+            format!("[gui] consultando capacidades em {host}:{WIFI_PORT} (Wi-Fi)…"),
+            LogKind::Info,
+        );
+
+        match process::spawn_wifi_probe(
+            self.daemon_path.trim(),
+            &host,
+            WIFI_PORT,
+            &self.desktop_dir,
+            self.tx.clone(),
+            self.ctx.clone(),
+        ) {
+            Ok(child) => {
+                let pid = child.id();
+                self.control = Some(child);
+                self.push_log(
+                    format!("[gui] probe Wi-Fi iniciado (pid {pid}); aguardando o handshake…"),
+                    LogKind::Info,
+                );
+            }
+            Err(err) => {
+                self.state = RunState::Stopped;
+                self.last_error = Some(format!("falha ao iniciar o probe Wi-Fi: {err}"));
+                self.push_log(
+                    format!("[gui] falha ao iniciar o probe Wi-Fi: {err}"),
+                    LogKind::Error,
+                );
+            }
+        }
+    }
+
+    /// Troca entre USB e Wi-Fi: limpa o estado específico do transporte.
+    fn on_transport_changed(&mut self) {
+        if self.control.is_some() || self.child.is_some() || self.resetting {
+            return;
+        }
+        self.clear_capabilities();
+        self.control_ready = false;
+        self.control_serial = None;
+        self.wifi_probed_host = None;
+        self.last_error = None;
+        self.state = RunState::Stopped;
+
+        match self.transport {
+            Transport::Usb => {
+                self.known_serial = None;
+                self.push_log(
+                    "[gui] transporte USB (AOA) selecionado. Consultando aparelhos…",
+                    LogKind::Info,
+                );
+                self.refresh_devices();
+            }
+            Transport::Wifi => {
+                self.push_log(
+                    "[gui] transporte Wi-Fi selecionado; digite o IP mostrado no app \
+                     e clique em Conectar.",
+                    LogKind::Info,
+                );
+            }
+        }
+    }
+
+    /// O IP mudou: a consulta anterior não vale mais.
+    fn on_wifi_host_changed(&mut self) {
+        let host = self.wifi_host.trim().to_string();
+        if self.wifi_probed_host.as_deref() == Some(host.as_str()) {
+            return;
+        }
+        self.control_ready = false;
+        self.control_serial = None;
+        self.wifi_probed_host = None;
+        self.clear_capabilities();
+        if self.state == RunState::Ready {
+            self.state = RunState::Stopped;
+        }
+    }
+
+    /// Linha do `camifyd --control` (AOA) ou do `--probe --host` (Wi-Fi):
+    /// capacidades e estado do link.
     fn on_control_line(&mut self, text: &str, stderr: bool) {
         if let Some(cameras) = parse_cameras_line(text) {
             if self.cameras != cameras {
@@ -544,7 +749,14 @@ impl CamifyApp {
         }
         if !self.control_ready {
             self.push_log(
-                "[gui] controle AOA ainda não está pronto; aguarde ou clique em Conectar.",
+                match self.transport {
+                    Transport::Usb => {
+                        "[gui] controle AOA ainda não está pronto; aguarde ou clique em Conectar."
+                    }
+                    Transport::Wifi => {
+                        "[gui] Wi-Fi ainda não consultado; digite o IP e clique em Conectar."
+                    }
+                },
                 LogKind::Warn,
             );
             return;
@@ -577,7 +789,7 @@ impl CamifyApp {
             );
             return;
         }
-        if config.serial.is_none() {
+        if config.host.is_none() && config.serial.is_none() {
             self.push_log(
                 "[gui] nenhum dispositivo selecionado; o controle vai usar o primeiro aparelho USB",
                 LogKind::Warn,
@@ -914,19 +1126,11 @@ impl CamifyApp {
                             self.state = RunState::Stopped;
                             self.start_with_config(config);
                         } else {
-                            self.state = if self.control.is_some() {
-                                RunState::Ready
-                            } else {
-                                RunState::Stopped
-                            };
+                            self.state = self.idle_state();
                         }
                     } else {
                         self.pending_restart = None;
-                        self.state = if self.control.is_some() {
-                            RunState::Ready
-                        } else {
-                            RunState::Stopped
-                        };
+                        self.state = self.idle_state();
                         let detail = match exit_code {
                             Some(126) => {
                                 "autorização negada/cancelada (126)".to_string()
@@ -1036,11 +1240,7 @@ impl CamifyApp {
                 let _ = child.kill();
                 let _ = child.wait();
                 self.stop_deadline = None;
-                self.state = if self.control.is_some() {
-                    RunState::Ready
-                } else {
-                    RunState::Stopped
-                };
+                self.state = self.idle_state();
                 self.push_log(
                     format!(
                         "[gui] camifyd (pid {pid}) não respondeu ao SIGTERM; SIGKILL após 5 s"
@@ -1049,20 +1249,12 @@ impl CamifyApp {
                 );
             } else {
                 self.stop_deadline = None;
-                self.state = if self.control.is_some() {
-                    RunState::Ready
-                } else {
-                    RunState::Stopped
-                };
+                self.state = self.idle_state();
             }
         } else if let Some((pid, code, success)) = finished {
             self.child.take();
             self.stop_deadline = None;
-            self.state = if self.control.is_some() {
-                RunState::Ready
-            } else {
-                RunState::Stopped
-            };
+            self.state = self.idle_state();
             let code = code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "sinal".to_string());
@@ -1081,8 +1273,9 @@ impl CamifyApp {
                 ));
             }
             // Com o controle persistente, o USB continua em AOA; sem ele,
-            // libera um AOA residual e relista o aparelho.
-            if self.control.is_none() {
+            // libera um AOA residual e relista o aparelho. No Wi-Fi não há
+            // USB envolvido.
+            if self.control.is_none() && self.transport == Transport::Usb {
                 self.refresh_devices();
             }
         }
@@ -1101,16 +1294,55 @@ impl CamifyApp {
                 let _ = process::send_sigterm(session.id());
                 shutdown_child(&mut session, 3);
             }
-            self.state = RunState::Stopped;
             self.stop_deadline = None;
             let code = code
                 .map(|code| code.to_string())
                 .unwrap_or_else(|| "sinal".to_string());
-            self.push_log(
-                format!("[gui] controle AOA (pid {pid}) encerrado (código {code})"),
-                if success { LogKind::Info } else { LogKind::Error },
-            );
-            self.refresh_devices();
+
+            if self.transport == Transport::Wifi {
+                // O probe Wi-Fi é um processo único: o sucesso é o próprio
+                // exit code 0 depois de imprimir o handshake de capacidades.
+                if success {
+                    self.control_ready = true;
+                    self.wifi_probed_host = Some(self.wifi_host.trim().to_string());
+                    self.state = RunState::Ready;
+                    self.last_error = None;
+                    self.modes = self.modes_for_selection();
+                    let mode_count = self
+                        .probe_modes
+                        .iter()
+                        .map(|(_, modes)| modes.len())
+                        .sum::<usize>();
+                    self.push_log(
+                        format!(
+                            "[gui] Wi-Fi pronto: {} câmera(s), {} modo(s); câmera padrão {}.",
+                            self.cameras.len(),
+                            mode_count,
+                            self.probe_default_camera.as_deref().unwrap_or("?")
+                        ),
+                        LogKind::Info,
+                    );
+                } else {
+                    self.state = RunState::Stopped;
+                    self.last_error = Some(format!(
+                        "probe Wi-Fi falhou (código {code}); veja o log"
+                    ));
+                    self.push_log(
+                        format!(
+                            "[gui] probe Wi-Fi (pid {pid}) falhou (código {code}). \
+                             Confira o IP e se o app está aberto na mesma rede."
+                        ),
+                        LogKind::Error,
+                    );
+                }
+            } else {
+                self.state = RunState::Stopped;
+                self.push_log(
+                    format!("[gui] controle AOA (pid {pid}) encerrado (código {code})"),
+                    if success { LogKind::Info } else { LogKind::Error },
+                );
+                self.refresh_devices();
+            }
         }
 
         let mut viewer_done = None;
@@ -1187,7 +1419,7 @@ impl CamifyApp {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("webcam Android via USB (AOA)")
+                RichText::new("webcam Android via USB (AOA) ou Wi-Fi")
                     .size(12.0)
                     .color(MUTED),
             );
@@ -1219,103 +1451,221 @@ impl CamifyApp {
         ui.label(RichText::new("Configuração").size(17.0).strong());
         ui.add_space(4.0);
 
-        ui.label(RichText::new("Dispositivo USB").size(12.0).color(MUTED));
-        let selected_text = match self.selected_serial.as_ref() {
-            Some(serial) => self
-                .devices
-                .iter()
-                .find(|device| &device.serial == serial)
-                .map(Device::label)
-                .unwrap_or_else(|| serial.clone()),
-            None => "Automático (primeiro dispositivo)".to_string(),
-        };
-        let choices = std::iter::once((None, "Automático (primeiro dispositivo)".to_string()))
-            .chain(
-                self.devices
-                    .iter()
-                    .map(|device| (Some(device.serial.clone()), device.label())),
-            )
-            .collect::<Vec<_>>();
-
-        let mut refresh = false;
-        let mut connect_now = false;
-        let mut disconnect_now = false;
-        let device_locked = self.control.is_some() || self.child.is_some() || self.resetting;
-        let control_connecting = self.control.is_some() && !self.control_ready;
-
-        ui.add_enabled_ui(!device_locked, |ui| {
-            egui::ComboBox::from_id_salt("device_combo")
+        ui.label(RichText::new("Conexão").size(12.0).color(MUTED));
+        let connection_locked =
+            self.control.is_some() || self.child.is_some() || self.resetting;
+        let mut transport_changed = false;
+        ui.add_enabled_ui(!connection_locked, |ui| {
+            egui::ComboBox::from_id_salt("transport_combo")
                 .width(ui.available_width())
-                .selected_text(selected_text)
+                .selected_text(self.transport.label())
                 .show_ui(ui, |ui| {
-                    for (serial, label) in &choices {
-                        let selected = self.selected_serial.as_ref() == serial.as_ref();
-                        if ui.selectable_label(selected, label).clicked() {
-                            self.selected_serial = serial.clone();
+                    for transport in [Transport::Usb, Transport::Wifi] {
+                        if ui
+                            .selectable_label(self.transport == transport, transport.label())
+                            .clicked()
+                        {
+                            if self.transport != transport {
+                                self.transport = transport;
+                                transport_changed = true;
+                            }
                             ui.close_menu();
                         }
                     }
                 });
         });
-        if device_locked {
+        if connection_locked {
             ui.label(
-                RichText::new("dispositivo bloqueado durante a sessão AOA; use Desconectar")
+                RichText::new("transporte bloqueado durante a conexão/sessão; use Desconectar")
                     .size(10.5)
                     .color(MUTED),
             );
         }
-        // Seleção manual de outro aparelho: invalida os modos do anterior.
-        self.note_effective_device();
 
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!device_locked, egui::Button::new("Atualizar"))
-                .clicked()
-            {
-                refresh = true;
-            }
-            if self.control.is_some() {
-                let button = ui.add_enabled(
-                    !self.resetting,
-                    egui::Button::new("Desconectar"),
-                );
-                let button = button.on_hover_text(
-                    "Encerra a sessão e o controle AOA; o USB volta ao modo normal.",
-                );
-                if button.clicked() {
-                    disconnect_now = true;
+        let mut refresh = false;
+        let mut connect_now = false;
+        let mut disconnect_now = false;
+        let mut host_changed = false;
+        let control_connecting = self.control.is_some() && !self.control_ready;
+
+        match self.transport {
+            Transport::Usb => {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Dispositivo USB").size(12.0).color(MUTED));
+                let selected_text = match self.selected_serial.as_ref() {
+                    Some(serial) => self
+                        .devices
+                        .iter()
+                        .find(|device| &device.serial == serial)
+                        .map(Device::label)
+                        .unwrap_or_else(|| serial.clone()),
+                    None => "Automático (primeiro dispositivo)".to_string(),
+                };
+                let choices = std::iter::once((
+                    None,
+                    "Automático (primeiro dispositivo)".to_string(),
+                ))
+                .chain(
+                    self.devices
+                        .iter()
+                        .map(|device| (Some(device.serial.clone()), device.label())),
+                )
+                .collect::<Vec<_>>();
+
+                ui.add_enabled_ui(!connection_locked, |ui| {
+                    egui::ComboBox::from_id_salt("device_combo")
+                        .width(ui.available_width())
+                        .selected_text(selected_text)
+                        .show_ui(ui, |ui| {
+                            for (serial, label) in &choices {
+                                let selected =
+                                    self.selected_serial.as_ref() == serial.as_ref();
+                                if ui.selectable_label(selected, label).clicked() {
+                                    self.selected_serial = serial.clone();
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                });
+                // Seleção manual de outro aparelho: invalida os modos do anterior.
+                self.note_effective_device();
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!connection_locked, egui::Button::new("Atualizar"))
+                        .clicked()
+                    {
+                        refresh = true;
+                    }
+                    if self.control.is_some() {
+                        let button = ui.add_enabled(
+                            !self.resetting,
+                            egui::Button::new("Desconectar"),
+                        );
+                        let button = button.on_hover_text(
+                            "Encerra a sessão e o controle AOA; o USB volta ao modo normal.",
+                        );
+                        if button.clicked() {
+                            disconnect_now = true;
+                        }
+                    } else {
+                        let button =
+                            ui.add_enabled(!connection_locked, egui::Button::new("Conectar"));
+                        let button = button.on_hover_text(
+                            "Abre o controle AOA (probe) e mantém o USB em acessório.",
+                        );
+                        if button.clicked() {
+                            connect_now = true;
+                        }
+                    }
+                    if control_connecting {
+                        ui.spinner();
+                        ui.label(RichText::new("conectando AOA…").size(11.0).color(MUTED));
+                    } else if self.refreshing_devices {
+                        ui.spinner();
+                        ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
+                    } else if self.devices.is_empty() && !connection_locked {
+                        ui.label(
+                            RichText::new("nenhum dispositivo listado")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    }
+                });
+                if let Some(err) = &self.devices_error {
+                    ui.label(RichText::new(err).size(11.0).color(RED));
                 }
-            } else {
-                let button = ui.add_enabled(!device_locked, egui::Button::new("Conectar"));
-                let button = button.on_hover_text(
-                    "Abre o controle AOA (probe) e mantém o USB em acessório.",
-                );
-                if button.clicked() {
-                    connect_now = true;
-                }
             }
-            if control_connecting {
-                ui.spinner();
-                ui.label(RichText::new("conectando AOA…").size(11.0).color(MUTED));
-            } else if self.refreshing_devices {
-                ui.spinner();
-                ui.label(RichText::new("consultando USB…").size(11.0).color(MUTED));
-            } else if self.devices.is_empty() && !device_locked {
+
+            Transport::Wifi => {
+                ui.add_space(4.0);
+                ui.label(RichText::new("IP do aparelho (Wi-Fi)").size(12.0).color(MUTED));
+                ui.add_enabled_ui(!connection_locked, |ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.wifi_host)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("192.168.0.42"),
+                    );
+                    if response.changed() {
+                        host_changed = true;
+                    }
+                });
                 ui.label(
-                    RichText::new("nenhum dispositivo listado")
-                        .size(11.0)
-                        .color(MUTED),
+                    RichText::new(format!(
+                        "TCP na porta {WIFI_PORT}; o IP aparece na tela do app."
+                    ))
+                    .size(10.5)
+                    .color(MUTED),
                 );
+
+                ui.horizontal(|ui| {
+                    let label = if self.control_ready {
+                        "Reconectar"
+                    } else {
+                        "Conectar"
+                    };
+                    let button = ui.add_enabled(!connection_locked, egui::Button::new(label));
+                    let button = button.on_hover_text(
+                        "Consulta câmeras e modos no app pela rede Wi-Fi.",
+                    );
+                    if button.clicked() {
+                        connect_now = true;
+                    }
+                    if self.control.is_some() || self.child.is_some() {
+                        if ui
+                            .add_enabled(!self.resetting, egui::Button::new("Desconectar"))
+                            .clicked()
+                        {
+                            disconnect_now = true;
+                        }
+                    }
+                    if self.control.is_some() {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("consultando Wi-Fi…").size(11.0).color(MUTED),
+                        );
+                    }
+                });
+                if self.control_ready {
+                    ui.label(
+                        RichText::new(format!(
+                            "pronto: {} câmera(s), {} modo(s) em {}",
+                            self.cameras.len(),
+                            self.probe_modes
+                                .iter()
+                                .map(|(_, modes)| modes.len())
+                                .sum::<usize>(),
+                            self.wifi_probed_host.as_deref().unwrap_or("?")
+                        ))
+                        .size(10.5)
+                        .color(GREEN),
+                    );
+                } else if self.control.is_none() && !connection_locked {
+                    ui.label(
+                        RichText::new(
+                            "O app precisa estar aberto, na mesma rede, com o Wi-Fi ligado.",
+                        )
+                        .size(10.5)
+                        .color(MUTED),
+                    );
+                }
             }
-        });
-        if let Some(err) = &self.devices_error {
-            ui.label(RichText::new(err).size(11.0).color(RED));
+        }
+
+        if transport_changed {
+            self.on_transport_changed();
+        }
+        if host_changed {
+            self.on_wifi_host_changed();
         }
         if refresh {
             self.refresh_devices();
         }
         if connect_now {
-            self.ensure_control();
+            match self.transport {
+                Transport::Usb => self.ensure_control(),
+                Transport::Wifi => self.connect_wifi(),
+            }
         }
         if disconnect_now {
             self.disconnect_control();
@@ -1380,11 +1730,19 @@ impl CamifyApp {
                         .color(MUTED),
                 );
             });
-        } else if cameras.is_empty() && self.control.is_none() {
+        } else if cameras.is_empty()
+            && self.control.is_none()
+            && !(self.transport == Transport::Wifi && self.control_ready)
+        {
             ui.label(
-                RichText::new("Clique em Conectar para abrir o controle AOA.")
-                    .size(11.0)
-                    .color(MUTED),
+                RichText::new(match self.transport {
+                    Transport::Usb => "Clique em Conectar para abrir o controle AOA.",
+                    Transport::Wifi => {
+                        "Digite o IP e clique em Conectar para consultar o app."
+                    }
+                })
+                .size(11.0)
+                .color(MUTED),
             );
         }
 
@@ -1440,7 +1798,7 @@ impl CamifyApp {
             ui.label(
                 RichText::new(
                     "Clique em Conectar para carregar os modos do aparelho; \
-                     eles vêm junto com o controle AOA.",
+                     eles vêm do probe (AOA ou Wi-Fi).",
                 )
                 .size(11.0)
                 .color(MUTED),
@@ -1682,7 +2040,14 @@ impl CamifyApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (text, color) = match self.state {
-                    RunState::Ready => ("• pronto (AOA)", GREEN),
+                    RunState::Ready => (
+                        if self.transport == Transport::Wifi {
+                            "• pronto (Wi-Fi)"
+                        } else {
+                            "• pronto (AOA)"
+                        },
+                        GREEN,
+                    ),
                     RunState::Connected => ("• conectado", GREEN),
                     RunState::Reconnecting => ("• reconectando", ORANGE),
                     RunState::Starting => ("• iniciando", YELLOW),
@@ -2103,6 +2468,9 @@ mod tests {
             desktop_dir: std::env::temp_dir(),
             tx,
             rx,
+            transport: Transport::Usb,
+            wifi_host: String::new(),
+            wifi_probed_host: None,
             devices: Vec::new(),
             selected_serial: None,
             known_serial: None,
@@ -2262,6 +2630,54 @@ mod tests {
         app.camera = "0".to_string();
         assert_eq!(app.modes_for_selection(), vec!["1920x1080@30:h264"]);
         assert!(app.child.is_none());
+    }
+
+    #[test]
+    fn config_wifi_usa_host_sem_serial_nem_attach() {
+        let mut app = app_for_test();
+        app.transport = Transport::Wifi;
+        app.wifi_host = " 192.168.0.42 ".to_string();
+        app.selected_serial = Some("ABC".to_string());
+        app.camera = "1".to_string();
+        app.mode = "1280x720@30:h264".to_string();
+
+        let config = app.current_config();
+        assert_eq!(config.host.as_deref(), Some("192.168.0.42"));
+        assert!(config.serial.is_none());
+        assert!(!config.attach);
+        assert_eq!(config.camera.as_deref(), Some("1"));
+        assert_eq!(config.mode.as_deref(), Some("1280x720@30:h264"));
+
+        // Voltar para USB volta a usar o serial e o attach do controle AOA.
+        app.transport = Transport::Usb;
+        let config = app.current_config();
+        assert!(config.host.is_none());
+        assert_eq!(config.serial.as_deref(), Some("ABC"));
+        assert!(config.attach);
+    }
+
+    #[test]
+    fn trocar_ip_invalida_capacidades() {
+        let mut app = app_for_test();
+        app.transport = Transport::Wifi;
+        app.wifi_host = "192.168.0.42".to_string();
+        app.wifi_probed_host = Some("192.168.0.42".to_string());
+        app.control_ready = true;
+        app.state = RunState::Ready;
+        app.cameras = vec![Camera {
+            id: "1".to_string(),
+            label: "Frontal".to_string(),
+        }];
+        app.modes = vec!["1280x720@30:h264".to_string()];
+
+        app.wifi_host = "192.168.0.43".to_string();
+        app.on_wifi_host_changed();
+
+        assert!(!app.control_ready);
+        assert!(app.wifi_probed_host.is_none());
+        assert!(app.cameras.is_empty());
+        assert!(app.modes.is_empty());
+        assert_eq!(app.state, RunState::Stopped);
     }
 
     #[test]

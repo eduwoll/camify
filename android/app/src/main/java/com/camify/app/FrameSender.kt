@@ -41,7 +41,9 @@ class FrameSender(
     private val onStopRequest: () -> Unit,
     private val onError: (String) -> Unit,
     /** Quando presente, transmite pelo fd do acessório AOA em vez de TCP. */
-    private val accessory: ParcelFileDescriptor? = null
+    private val accessory: ParcelFileDescriptor? = null,
+    /** Quando presente, transmite pela conexão Wi-Fi em vez de TCP local. */
+    private val wifiSocket: Socket? = null
 ) {
     companion object {
         private const val VIDEO_SLOT_CAPACITY = 1
@@ -90,6 +92,7 @@ class FrameSender(
 
     private var acceptThread: Thread? = null
     private var accessoryThread: Thread? = null
+    private var wifiThread: Thread? = null
     private var writerThread: Thread? = null
     private var statsThread: Thread? = null
 
@@ -98,7 +101,11 @@ class FrameSender(
         if (running) return
         running = true
         Status.clientConnected = false
-        if (accessory != null) {
+        if (wifiSocket != null) {
+            wifiThread = thread(name = "camify-wifi-stream", isDaemon = true) {
+                handleWifi(wifiSocket)
+            }
+        } else if (accessory != null) {
             accessoryThread = thread(name = "camify-accessory", isDaemon = true) {
                 handleAccessory(accessory)
             }
@@ -225,7 +232,9 @@ class FrameSender(
 
     @Synchronized
     fun stop() {
-        if (!running && serverSocket == null && clientSocket == null && accessoryThread == null) {
+        if (!running && serverSocket == null && clientSocket == null &&
+            accessoryThread == null && wifiThread == null
+        ) {
             return
         }
         running = false
@@ -235,17 +244,20 @@ class FrameSender(
         closeQuietly(clientSocket)
         clientSocket = null
         clientOut = null
-        // Fechar o fd do acessório desbloqueia as leituras/escritas pendentes.
+        // Fechar o fd/socket desbloqueia leituras e escritas pendentes.
         runCatching { accessory?.close() }
+        runCatching { wifiSocket?.close() }
         videoQueue.clear()
         controlQueue.clear()
 
         val accept = acceptThread
         val accessoryWorker = accessoryThread
+        val wifiWorker = wifiThread
         val writer = writerThread
         val stats = statsThread
         acceptThread = null
         accessoryThread = null
+        wifiThread = null
         writerThread = null
         statsThread = null
 
@@ -257,6 +269,10 @@ class FrameSender(
         if (accessoryWorker != null && accessoryWorker !== current) {
             accessoryWorker.interrupt()
             runCatching { accessoryWorker.join(1000) }
+        }
+        if (wifiWorker != null && wifiWorker !== current) {
+            wifiWorker.interrupt()
+            runCatching { wifiWorker.join(1000) }
         }
         if (writer != null && writer !== current) {
             writer.interrupt()
@@ -344,6 +360,31 @@ class FrameSender(
             if (running) {
                 Log.w("Camify", "AOA encerrado: ${t.message ?: t.javaClass.simpleName}")
                 onError("acessório USB desconectado")
+            }
+        }
+    }
+
+    /** Transmite pela conexão Wi-Fi (socket dedicado da sessão). */
+    private fun handleWifi(socket: Socket) {
+        try {
+            runCatching { socket.tcpNoDelay = true }
+            runCatching { socket.sendBufferSize = SEND_BUFFER }
+            runCatching { socket.receiveBufferSize = RECV_BUFFER }
+            val out = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
+            val input = BufferedInputStream(socket.getInputStream(), RECV_BUFFER)
+            handleStream(input, out, { socket.isClosed }, { closeQuietly(socket) })
+            if (running) {
+                // O host fechou a conexão sem pedir `stop`; o serviço volta
+                // a aceitar novas sessões Wi-Fi.
+                Log.w("Camify", "transporte Wi-Fi encerrado sem pedido de stop")
+                onError("conexão Wi-Fi encerrada")
+            } else {
+                Log.d("Camify", "transporte Wi-Fi encerrado")
+            }
+        } catch (t: Throwable) {
+            if (running) {
+                Log.w("Camify", "Wi-Fi encerrado: ${t.message ?: t.javaClass.simpleName}")
+                onError("conexão Wi-Fi encerrada")
             }
         }
     }
@@ -497,7 +538,7 @@ class FrameSender(
             // para ele não continuar codificando sem host (fd zumbi).
             if (running) {
                 Log.w("Camify", "writer AOA falhou: ${t.message ?: t.javaClass.simpleName}")
-                onError("falha ao enviar no transporte USB")
+                onError("falha ao enviar no transporte")
             }
         }
     }
@@ -617,7 +658,7 @@ class FrameSender(
                 val idleMs = (Clock.elapsedUs() - last) / 1000
                 if (idleMs > 6_000) {
                     Log.w("Camify", "host inativo há ${idleMs}ms; encerrando transporte")
-                    fail("host inativo no transporte USB")
+                    fail("host inativo no transporte")
                     return
                 }
             }

@@ -36,6 +36,7 @@ class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
     private lateinit var errorView: TextView
+    private lateinit var wifiView: TextView
     private lateinit var statsView: TextView
     private lateinit var warningView: TextView
     private lateinit var infoView: TextView
@@ -60,12 +61,14 @@ class MainActivity : Activity() {
         loadCameras()
         maybeStartAccessory()
         requestNeededPermissions()
+        if (hasPermission(Manifest.permission.CAMERA)) maybeStartWifi()
     }
 
     override fun onResume() {
         super.onResume()
         handler.removeCallbacks(refreshTask)
         handler.post(refreshTask)
+        if (hasPermission(Manifest.permission.CAMERA)) maybeStartWifi()
     }
 
     override fun onPause() {
@@ -82,6 +85,7 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         maybeStartAccessory()
+        if (hasPermission(Manifest.permission.CAMERA)) maybeStartWifi()
     }
 
     // ------------------------------------------------------------------
@@ -100,7 +104,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         root.addView(TextView(this).apply {
-            text = "Celular como webcam via USB (AOA)"
+            text = "Celular como webcam via USB (AOA) ou Wi-Fi"
             textSize = 14f
             alpha = 0.7f
         })
@@ -134,6 +138,15 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         )
+
+        wifiView = TextView(this).apply {
+            textSize = 16f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#78BAF5"))
+            setPadding(0, dp(14), 0, 0)
+            text = "Wi-Fi: procurando endereço…"
+        }
+        root.addView(wifiView)
 
         statsView = TextView(this).apply {
             textSize = 14f
@@ -248,6 +261,31 @@ class MainActivity : Activity() {
         startAccessoryService(accessory, control = false, camera = camera, mode = mode)
     }
 
+    /** Há um acessório AOA conectado (o USB está no controle/stream). */
+    private fun hasAccessory(): Boolean {
+        val usb = getSystemService(USB_SERVICE) as? UsbManager ?: return false
+        return !usb.accessoryList.isNullOrEmpty()
+    }
+
+    /**
+     * Liga o servidor Wi-Fi do serviço quando não há AOA.
+     *
+     * O app fica escutando na porta do protocolo e mostra o IP nesta tela;
+     * o PC conecta direto, sem USB. Se um acessório AOA estiver presente, o
+     * `StreamService` tem prioridade e ignora o pedido de Wi-Fi.
+     */
+    private fun maybeStartWifi() {
+        if (intent?.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
+        if (hasAccessory()) return
+        val service = Intent(this, StreamService::class.java)
+            .setAction(StreamService.ACTION_WIFI)
+        try {
+            startForegroundService(service)
+        } catch (t: Throwable) {
+            Log.e("Camify", "Wi-Fi: startService falhou: ${t.message}")
+        }
+    }
+
     /**
      * Inicia o serviço com o `UsbAccessory` (Parcelable, sem fd). O serviço
      * abre o acessório depois de fechar um stream anterior.
@@ -315,6 +353,7 @@ class MainActivity : Activity() {
 
         if (cameras.isEmpty()) loadCameras()
         if (pendingAccessory) maybeStartAccessory()
+        maybeStartWifi()
     }
 
     /** Resolve o extra `mode` em (câmera, modo): id novo ou label antigo. */
@@ -359,13 +398,20 @@ class MainActivity : Activity() {
 
     private fun refreshUi() {
         val running = Status.running
+        val usbStream = running && Status.transport == Status.TRANSPORT_USB
 
         statusView.text = when {
-            running -> "Transmitindo"
+            usbStream -> "Transmitindo (USB)"
+            running -> "Transmitindo (Wi-Fi)"
+            Status.wifiListening -> "Wi-Fi ativo — aguardando o PC"
             else -> "Aguardando o PC"
         }
         statusView.setTextColor(
-            if (running) Color.parseColor("#66BB6A") else Color.LTGRAY
+            when {
+                running -> Color.parseColor("#66BB6A")
+                Status.wifiListening -> Color.parseColor("#78BAF5")
+                else -> Color.LTGRAY
+            }
         )
 
         val error = Status.lastError ?: uiError
@@ -375,6 +421,10 @@ class MainActivity : Activity() {
         } else {
             errorView.visibility = View.GONE
         }
+
+        // O IP é a informação principal quando não há stream USB (inclusive
+        // durante uma sessão Wi-Fi ou ocioso esperando o PC).
+        updateWifiView(usbStream)
 
         statsView.text = if (running) {
             buildString {
@@ -397,13 +447,43 @@ class MainActivity : Activity() {
             "aguardando início"
         }
 
-        infoView.text = if (running) {
-            "A transmissão é controlada pela GUI do Camify no PC."
-        } else {
-            "Aguardando a GUI do Camify no PC iniciar a transmissão."
+        infoView.text = when {
+            running && Status.transport == Status.TRANSPORT_USB ->
+                "A transmissão USB é controlada pela GUI do Camify no PC."
+            running ->
+                "Sessão Wi-Fi ativa. Pare pela GUI do Camify no PC."
+            Status.wifiListening ->
+                "No PC, escolha Wi-Fi na GUI, digite o IP acima e clique em Conectar."
+            else ->
+                "Aguardando a GUI do Camify no PC iniciar a transmissão."
         }
 
         updateRawWarning()
+    }
+
+    /** Mostra o IPv4/porta do modo Wi-Fi, exceto durante o stream USB. */
+    private fun updateWifiView(usbStream: Boolean) {
+        if (usbStream) {
+            wifiView.visibility = View.GONE
+            return
+        }
+        wifiView.visibility = View.VISIBLE
+
+        val addresses = WifiIp.addresses()
+        val intro = when {
+            Status.running && Status.transport == Status.TRANSPORT_WIFI ->
+                "Wi-Fi ativo — sessão em andamento:"
+            Status.wifiListening ->
+                "Wi-Fi ativo — digite o IP no PC:"
+            else ->
+                "Wi-Fi — endereço deste aparelho (servidor inativo):"
+        }
+        wifiView.text = if (addresses.isEmpty()) {
+            "$intro\nsem IPv4 (conecte o celular a uma rede Wi-Fi)"
+        } else {
+            val lines = addresses.joinToString("\n") { "  ${it.interfaceName}: ${it.address}" }
+            "$intro\n${addresses.first().address}  •  porta ${Status.wifiPort}\n$lines"
+        }
     }
 
     /** Aviso de banda para o modo raw ativo acima do link estimado. */
