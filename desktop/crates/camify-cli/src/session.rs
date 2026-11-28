@@ -285,7 +285,7 @@ fn run_stream(
             } else {
                 None
             };
-            let mut spawned = match ffmpeg::spawn_decode(input_format, scale, args.decoder) {
+            let mut spawned = match ffmpeg::spawn_decode(input_format, scale, args.decoder, fps) {
                 Ok(child) => child,
                 Err(message) => return SessionEnd::Failed(message),
             };
@@ -726,6 +726,15 @@ fn print_session_header(
         " medição     : chegada (sensor→host), ffmpeg (stdin→stdout), \
          escrita (sink), total (sensor→sink)"
     );
+    let fps_num = handshake.u32_field("fps").unwrap_or(30);
+    if fps_num > 60 && !args.dry_run {
+        let mbps =
+            (SINK_WIDTH as u64 * SINK_HEIGHT as u64 * 3 / 2 * fps_num as u64) / 1_000_000;
+        println!(
+            " aviso       : {fps_num} fps no sink {SINK_WIDTH}x{SINK_HEIGHT} ≈ {mbps} MB/s; \
+             use NVDEC e um viewer leve (ou --dry-run)"
+        );
+    }
     println!("{border}\n");
 }
 

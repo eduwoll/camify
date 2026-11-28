@@ -31,11 +31,12 @@ modes=1920x1080@30:8000000:h264,1280x720@30:4000000:h264,1920x1080@30:5000000:he
 - `cameras` é a lista de câmeras do aparelho no formato `ID:RÓTULO`, separada
   por vírgulas (o rótulo pode conter espaços). Serve para a GUI montar o
   seletor de câmera; o campo `camera` indica a ativa.
-- `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas (sem o
-  sufixo `#encoder`; os encoders são escolha local do app).
+- `modes` é uma lista `WxH@FPS:BITRATE:CODEC` separada por vírgulas. O sufixo
+  `#encoder` é escolha local do app; as variantes `#ll10ms`/`#ll5ms` são
+  preservadas para a GUI poder manter a seleção de exposição curta.
 - `CODEC` é `h264`, `hevc`, `mpeg4` ou `raw`.
-- `mode` é o modo ativo no início do stream (mesmo formato da lista, pode
-  incluir `#tag` do encoder no app, mas o token enviado ao host não inclui).
+- `mode` é o modo ativo no início do stream (mesmo formato da lista e pode
+  incluir `#tag` do encoder ou da variante de exposição).
 - `codec` é `avc`, `hevc`, `mpeg4` ou `raw` e descreve o modo ativo.
 - No modo raw o payload é **NV12 compacto** (sem padding de linha), e o
   `bitrate` anunciado é a banda bruta (`W*H*3/2*FPS*8`).
@@ -86,8 +87,9 @@ modes.1=1280x720@30:4000000:h264#qcom-hw,640x480@30:110592000:raw
   antes do primeiro `start`.
 - `camera`/`modes` descrevem a câmera padrão (a mesma que o app escolheria
   sem `camera` explícito); `facing` é `front`, `back` ou `external`.
-- `modes.<id>` traz a lista completa da câmera `<id>`, com o sufixo
-  `#encoder` do app (o host normaliza antes de exibir).
+- `modes.<id>` traz a lista completa da câmera `<id>`, com sufixos opcionais
+  do app: `#encoder` (removido pelo host ao exibir) ou `#ll10ms`/`#ll5ms`
+  (variantes H.264 com exposição manual de 10/5 ms, preservadas na seleção).
 - O probe não exige a permissão de câmera; só enumera Camera2 + MediaCodec.
 - O `--probe` avulso usa o mesmo handshake e o mesmo serial `...|||probe`,
   mas fecha o fd e reseta a porta ao terminar; serve para diagnóstico.
@@ -156,7 +158,9 @@ stream resiliente a reconexões e reinícios do decoder.
 `pts_us` está na base de `SystemClock.elapsedRealtimeNanos()` (CLOCK_BOOTTIME),
 em µs. O app converte o PTS do MediaCodec (CLOCK_MONOTONIC) e o timestamp do
 ImageReader para essa base. O PONG devolve `device_ts_us` na mesma base.
-O host estima o offset com PING/PONG usando a amostra de menor RTT:
+O host usa um relógio monotônico (CLOCK_MONOTONIC) para `host_ts_us` e estima o
+offset com PING/PONG usando a amostra de menor RTT dos últimos ~60 s (janela
+de 30 PONGs), o que acompanha o drift dos relógios:
 
 ```
 offset = host_recv_us - (device_ts_us + rtt_us/2)

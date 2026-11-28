@@ -150,8 +150,9 @@ pub fn spawn_decode(
     input_format: &str,
     scale: Option<(u32, u32)>,
     decoder: Decoder,
+    fps: u32,
 ) -> Result<Child, String> {
-    let args = decode_args(input_format, scale, decoder)?;
+    let args = decode_args(input_format, scale, decoder, fps)?;
     spawn_with(&args)
 }
 
@@ -160,6 +161,7 @@ fn decode_args(
     input_format: &str,
     scale: Option<(u32, u32)>,
     decoder: Decoder,
+    fps: u32,
 ) -> Result<Vec<String>, String> {
     let input_format = input_format.trim().to_ascii_lowercase();
     let demuxer = demuxer_for(&input_format).ok_or_else(|| {
@@ -170,6 +172,23 @@ fn decode_args(
     })?;
 
     let mut args: Vec<String> = FFMPEG_DECODE_ARGS.iter().map(|s| s.to_string()).collect();
+
+    // Em fps alto o decode em CPU precisa de mais threads para acompanhar a
+    // chegada dos frames. O NVDEC já usa a GPU e fica em 1 thread.
+    let threads = if decoder.is_nvdec() {
+        "1"
+    } else if fps > 120 {
+        "4"
+    } else if fps > 60 {
+        "2"
+    } else {
+        "1"
+    };
+    if let Some(pos) = args.iter().position(|arg| arg == "-threads") {
+        if pos + 1 < args.len() {
+            args[pos + 1] = threads.to_string();
+        }
+    }
     // O demuxer m4v em pipe vivo não lida bem com probesize/analyzeduration
     // agressivos (a sessão para após 2 frames). Para MPEG-4, deixe o ffmpeg
     // probar naturalmente.
@@ -196,7 +215,7 @@ fn decode_args(
         }
     }
     if let Some(pos) = args.iter().position(|arg| arg == "-an") {
-        args.splice(pos..pos, ["-vf".to_string(), decode_filter(scale)]);
+        args.splice(pos..pos, ["-vf".to_string(), decode_filter(scale, fps)]);
     }
     Ok(args)
 }
@@ -213,11 +232,17 @@ fn cuvid_decoder(demuxer: &str) -> Option<&'static str> {
 
 /// Filtro de vídeo do decode: resize/letterbox (quando necessário) e, sempre,
 /// conversão de faixa limitada para completa.
-fn decode_filter(scale: Option<(u32, u32)>) -> String {
+///
+/// Em fps acima de 60 o upscale usa bilinear rápido: o custo do `scale` entra
+/// no caminho crítico e a diferença visual é pequena para webcam.
+fn decode_filter(scale: Option<(u32, u32)>, fps: u32) -> String {
     match scale {
-        Some((width, height)) => format!(
-            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,{RANGE_TO_FULL}"
-        ),
+        Some((width, height)) => {
+            let flags = if fps > 60 { ":flags=fast_bilinear" } else { "" };
+            format!(
+                "scale={width}:{height}:force_original_aspect_ratio=decrease{flags},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,{RANGE_TO_FULL}"
+            )
+        }
         None => RANGE_TO_FULL.to_string(),
     }
 }
@@ -267,8 +292,8 @@ mod tests {
 
     #[test]
     fn rejeita_formato_de_entrada_desconhecido() {
-        assert!(decode_args("vp9", None, Decoder::Cpu).is_err());
-        assert!(decode_args("", None, Decoder::Cpu).is_err());
+        assert!(decode_args("vp9", None, Decoder::Cpu, 30).is_err());
+        assert!(decode_args("", None, Decoder::Cpu, 30).is_err());
     }
 
     #[test]
@@ -286,7 +311,7 @@ mod tests {
             ("hevc", "hevc_cuvid"),
             ("mpeg4", "mpeg4_cuvid"),
         ] {
-            let args = decode_args(format, None, Decoder::Nvdec).expect("args");
+            let args = decode_args(format, None, Decoder::Nvdec, 30).expect("args");
             let pos = args.iter().position(|arg| arg == "-c:v").expect("-c:v");
             assert_eq!(args[pos + 1], cuvid);
             let input = args.iter().position(|arg| arg == "-i").expect("-i");
@@ -296,7 +321,7 @@ mod tests {
 
     #[test]
     fn cpu_nao_usa_cuvid() {
-        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu).expect("args");
+        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu, 30).expect("args");
         assert!(!args.iter().any(|arg| arg == "-c:v"));
         assert!(!args.iter().any(|arg| arg.ends_with("_cuvid")));
         assert!(args.iter().any(|arg| arg == "-vf"));
@@ -304,14 +329,33 @@ mod tests {
 
     #[test]
     fn decode_sempre_converte_para_faixa_completa() {
-        assert!(decode_filter(None).starts_with("lutyuv="));
-        assert!(decode_filter(None).contains("(val-16)*255/219"));
+        assert!(decode_filter(None, 30).starts_with("lutyuv="));
+        assert!(decode_filter(None, 30).contains("(val-16)*255/219"));
 
-        let com_resize = decode_filter(Some((1920, 1080)));
+        let com_resize = decode_filter(Some((1920, 1080)), 30);
         assert!(com_resize.starts_with(
             "scale=1920:1080:force_original_aspect_ratio=decrease"
         ));
         assert!(com_resize.contains(",lutyuv=y='clip((val-16)*255/219"));
+    }
+
+    #[test]
+    fn fps_alto_usa_mais_threads_e_scale_rapido() {
+        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu, 120).expect("args");
+        let pos = args.iter().position(|arg| arg == "-threads").expect("-threads");
+        assert_eq!(args[pos + 1], "2");
+        assert!(args.iter().any(|arg| arg.contains("flags=fast_bilinear")));
+
+        // Em 30 fps continua 1 thread e scale padrão.
+        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu, 30).expect("args");
+        let pos = args.iter().position(|arg| arg == "-threads").expect("-threads");
+        assert_eq!(args[pos + 1], "1");
+        assert!(!args.iter().any(|arg| arg.contains("fast_bilinear")));
+
+        // 240 fps usa 4 threads em CPU.
+        let args = decode_args("h264", Some((1920, 1080)), Decoder::Cpu, 240).expect("args");
+        let pos = args.iter().position(|arg| arg == "-threads").expect("-threads");
+        assert_eq!(args[pos + 1], "4");
     }
 
     #[test]

@@ -428,8 +428,8 @@ class FrameSender(
         fps = mode.fps,
         bitrate = mode.bitrate,
         codec = mode.codec.handshake,
-        mode = mode.token,
-        modes = modes.map { it.token }.distinct(),
+        mode = mode.selectionToken,
+        modes = modes.map { it.selectionToken }.distinct(),
         cameras = cameras
     )
 

@@ -250,8 +250,9 @@ pub fn update_handshake(line: &str, handshake: &mut Handshake) {
     }
 }
 
-/// Converte um token do handshake `WxH@FPS:BITRATE:CODEC[#encoder]`
-/// no formato aceito por `--mode`: `WxH@FPS:CODEC`.
+/// Converte um token do handshake `WxH@FPS:BITRATE:CODEC[#variante]`
+/// no formato aceito por `--mode`: `WxH@FPS:CODEC`. Tags de encoder são
+/// removidas; as variantes de exposição `#ll10ms`/`#ll5ms` são preservadas.
 pub fn convert_mode_token(token: &str) -> Option<String> {
     let token = token.trim();
     let (size, rest) = token.split_once(':')?;
@@ -274,11 +275,16 @@ pub fn convert_mode_token(token: &str) -> Option<String> {
             "h264"
         }
     };
+    let variant = token
+        .split_once('#')
+        .map(|(_, value)| value.trim())
+        .filter(|value| matches!(*value, "ll10ms" | "ll5ms"));
     let codec = codec.split('#').next().unwrap_or(codec).trim();
     if codec.is_empty() {
         return None;
     }
-    Some(format!("{size}:{}", codec.to_ascii_lowercase()))
+    let suffix = variant.map(|value| format!("#{value}")).unwrap_or_default();
+    Some(format!("{size}:{}{suffix}", codec.to_ascii_lowercase()))
 }
 
 /// Normaliza uma lista de tokens `WxH@FPS:BITRATE:CODEC[:#encoder]` e
@@ -513,6 +519,29 @@ mod tests {
                 "1920x1080@60:hevc"
             ]
         );
+    }
+
+    #[test]
+    fn preserva_variantes_de_exposicao_curta() {
+        let line = " modos 1     : 1920x1080@30:8000:h264#ll10ms,\
+                    1920x1080@30:8000:h264#ll5ms,1920x1080@30:8000:h264#qcom-hw";
+        let (id, modes) = parse_camera_modes_line(line).expect("modos low-latency");
+        assert_eq!(id, "1");
+        assert_eq!(
+            modes,
+            vec![
+                "1920x1080@30:h264#ll10ms",
+                "1920x1080@30:h264#ll5ms",
+                "1920x1080@30:h264"
+            ]
+        );
+
+        let mut handshake = Handshake::default();
+        update_handshake(
+            " modo        : 1920x1080@30:8000:h264#ll10ms   codec: avc (efetivo: H.264)",
+            &mut handshake,
+        );
+        assert_eq!(handshake.mode, "1920x1080@30:h264#ll10ms");
     }
 
     #[test]

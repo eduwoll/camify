@@ -22,10 +22,10 @@ object Probe {
             sdk = Build.VERSION.SDK_INT,
             defaultCameraId = default?.id ?: "",
             facing = default?.facing?.wire ?: "",
-            modes = default?.modes?.map { it.token }?.distinct().orEmpty(),
+            modes = default?.modes?.map { it.selectionToken }?.distinct().orEmpty(),
             cameras = cameras.map { it.id to it.label },
             modesByCamera = cameras.map { camera ->
-                camera.id to camera.modes.map { mode -> mode.token }.distinct()
+                camera.id to camera.modes.map { mode -> mode.selectionToken }.distinct()
             }
         )
 }

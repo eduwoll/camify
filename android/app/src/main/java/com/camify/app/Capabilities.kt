@@ -4,12 +4,14 @@ import android.content.Context
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import java.util.Locale
 import kotlin.math.min
@@ -56,14 +58,27 @@ data class Mode(
     /** Encoder MediaCodec específico (null = automático). */
     val encoderName: String? = null,
     /** Tag curta do encoder: "qcom-hw", "aosp-sw", etc. */
-    val encoderTag: String? = null
+    val encoderTag: String? = null,
+    /** Sessão constrained high-speed (o Camera2 limita exposição/3A). */
+    val highSpeed: Boolean = false,
+    /** Exposição manual opcional para reduzir a latência sensor→host. */
+    val exposureTimeNs: Long? = null,
+    val exposureIso: Int? = null
 ) {
     /** Identificador estável usado pelo extra `mode`. */
     val id: String
         get() = buildString {
             append("${w}x${h}@$fps:${codec.wire}")
-            encoderTag?.let { append("#$it") }
+            if (exposureTimeNs != null) {
+                append("#ll${exposureTimeNs / 1_000_000L}ms")
+            } else {
+                encoderTag?.let { append("#$it") }
+            }
         }
+
+    /** Token do probe com a variante selecionável, quando houver. */
+    val selectionToken: String
+        get() = if (exposureTimeNs == null) token else "$token#ll${exposureTimeNs / 1_000_000L}ms"
 
     /** Label antigo, sem codec (compatibilidade com clis antigos). */
     val legacyLabel: String get() = "${w}x${h}@$fps"
@@ -76,7 +91,12 @@ data class Mode(
             } else {
                 append("$legacyLabel ${codec.display} (${formatRate(bitrate.toLong())} Mbps)")
             }
-            encoderTag?.let { append(" · $it") }
+            if (exposureTimeNs != null) {
+                append(" · baixa latência (${exposureTimeNs / 1_000_000L} ms)")
+            } else {
+                encoderTag?.let { append(" · $it") }
+            }
+            if (highSpeed) append(" · high-speed")
         }
 
     /** Banda efetiva: vídeo = bitrate/8; raw = W*H*3/2*FPS. */
@@ -142,6 +162,14 @@ object Capabilities {
     /** Raw é liberado para toda resolução YUV até 1080p (limite de webcam). */
     private const val RAW_MAX_PIXELS = 1920 * 1080
 
+    /**
+     * High-speed constrained está implementado, mas o HAL deste S20 FE
+     * entrega frames pretos no modo high-speed (ISP com `WB gain 0` e erros
+     * de buffer), mesmo com exposição/ISO/ganhos manuais. Mantenha desligado
+     * até validar em outro aparelho/firmware.
+     */
+    private const val HIGH_SPEED_ENABLED = false
+
     /** 60 primeiro; 30 como fallback. */
     private val FPS_CANDIDATES = listOf(60, 30)
     /** Raw em USB 2.0: 24 fps cabe em 720p (33 MB/s); 30 fps satura o link. */
@@ -174,6 +202,33 @@ object Capabilities {
             }
         } catch (_: Throwable) {
             // Sem lista de codecs.
+        }
+    }
+
+    /**
+     * Diagnóstico: o que o HAL anuncia no caminho constrained high-speed.
+     * Útil quando nenhum modo high-speed aparece na lista.
+     */
+    private fun logHighSpeedCaps(cameraId: String, chars: CameraCharacteristics) {
+        try {
+            val map = streamMap(chars) ?: return
+            val sizes = map.getHighSpeedVideoSizes()
+            if (sizes.isEmpty()) {
+                Log.d("Camify", "camera $cameraId sem high-speed")
+                return
+            }
+            val detail = sizes.joinToString { size ->
+                val ranges = try {
+                    map.getHighSpeedVideoFpsRangesFor(size)
+                        .joinToString(",") { "${it.lower}-${it.upper}" }
+                } catch (_: Exception) {
+                    "?"
+                }
+                "${size.width}x${size.height}[$ranges]"
+            }
+            Log.d("Camify", "camera $cameraId high-speed: $detail")
+        } catch (_: Throwable) {
+            // Câmera sem suporte a high-speed.
         }
     }
 
@@ -215,6 +270,7 @@ object Capabilities {
             } catch (_: Exception) {
                 emptySet()
             }
+            logHighSpeedCaps(id, chars)
 
             val modes = selectModes(chars, encoderSizes, rawSizes, encodersByCodec)
             val label = when (facing) {
@@ -333,6 +389,17 @@ object Capabilities {
         raw.sortWith(compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps })
         modes.addAll(raw)
 
+        // High-speed fica por último para não virar o modo padrão da GUI.
+        if (HIGH_SPEED_ENABLED) {
+            val normalKeys = modes.map { "${it.w}x${it.h}@${it.fps}:${it.codec.wire}" }
+                .toHashSet()
+            val highSpeed = highSpeedModes(chars, encodersByCodec, normalKeys)
+            if (highSpeed.isNotEmpty()) {
+                Log.d("Camify", "high-speed: ${highSpeed.joinToString { it.label }}")
+                modes.addAll(highSpeed)
+            }
+        }
+
         if (modes.isNotEmpty()) return modes
 
         // Último recurso: mantém a câmera selecionável.
@@ -349,6 +416,7 @@ object Capabilities {
         aeMax: Int
     ): ArrayList<Mode> {
         val modes = ArrayList<Mode>()
+        val manualExposure = supportsManualExposure(chars)
 
         for (base in bases) {
             if ((base.w to base.h) !in encoderSizes) continue
@@ -367,11 +435,67 @@ object Capabilities {
                         encoderName = encoder.name,
                         encoderTag = encoder.tag
                     )
-                    if (supports(encoder, mode)) modes.add(mode)
+                    if (supports(encoder, mode)) {
+                        modes.add(mode)
+                        if (codec == Codec.H264 && encoder.hardware && base.w == 1920 &&
+                            fps == 30 && manualExposure
+                        ) {
+                            // Alternativas opt-in: a exposição curta reduz o
+                            // atraso real, mas pode exigir mais luz/ISO.
+                            modes.add(
+                                mode.copy(
+                                    encoderTag = "ll10ms",
+                                    exposureTimeNs = 10_000_000L,
+                                    exposureIso = 12_800
+                                )
+                            )
+                            modes.add(
+                                mode.copy(
+                                    encoderTag = "ll5ms",
+                                    exposureTimeNs = 5_000_000L,
+                                    exposureIso = 32_000
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
         return modes
+    }
+
+    /** Só anuncia `ll*` quando o request manual existe nesta câmera. */
+    private fun supportsManualExposure(chars: CameraCharacteristics): Boolean {
+        val aeModes = try {
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        if (!aeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF)) return false
+
+        val requestKeys = try {
+            chars.availableCaptureRequestKeys
+        } catch (_: Exception) {
+            return false
+        }
+        if (!requestKeys.contains(CaptureRequest.SENSOR_EXPOSURE_TIME) ||
+            !requestKeys.contains(CaptureRequest.SENSOR_SENSITIVITY)
+        ) {
+            return false
+        }
+
+        val exposure = try {
+            chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val iso = try {
+            chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        return 5_000_000L in exposure.lower..exposure.upper &&
+            10_000_000L in exposure.lower..exposure.upper && iso.lower < iso.upper
     }
 
     /** Banda bruta em bits/s, anunciada no handshake do modo raw. */
@@ -495,12 +619,91 @@ object Capabilities {
         return "$vendor-${if (hardware) "hw" else "sw"}"
     }
 
-    private fun supports(encoder: Encoder, mode: Mode): Boolean {
+    /**
+     * Modos do caminho constrained high-speed. O Camera2 expõe tamanhos e
+     * faixas de fps separados do caminho normal; o encoder precisa aceitar a
+     * mesma combinação. Raw fica de fora (não cabe no USB 2.0).
+     */
+    private fun highSpeedModes(
+        chars: CameraCharacteristics,
+        encodersByCodec: Map<Codec, List<Encoder>>,
+        normalKeys: Set<String>
+    ): List<Mode> {
+        val map = streamMap(chars) ?: return emptyList()
+        val sizes = try {
+            map.getHighSpeedVideoSizes()
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (sizes.isEmpty()) return emptyList()
+
+        val modes = ArrayList<Mode>()
+        for (size in sizes) {
+            if (size.width < 320 || size.height < 240) continue
+            if (size.width.toLong() * size.height > RAW_MAX_PIXELS) continue
+            val ranges = try {
+                map.getHighSpeedVideoFpsRangesFor(size)
+            } catch (_: Exception) {
+                continue
+            }
+            for (range in ranges) {
+                for (fps in highSpeedFps(range)) {
+                    for ((codec, bases) in CODEC_BASES) {
+                        if (codec == Codec.RAW) continue
+                        val base = bases.firstOrNull {
+                            it.w == size.width && it.h == size.height
+                        } ?: continue
+                        val key = "${size.width}x${size.height}@$fps:${codec.wire}"
+                        if (key in normalKeys) continue
+                        for (encoder in encodersByCodec[codec].orEmpty()) {
+                            // A sessão constrained exige surface de encoder de
+                            // hardware; encoder de software é recusado pelo HAL.
+                            if (!encoder.hardware) continue
+                            if (!supports(encoder, size.width, size.height, fps)) continue
+                            modes.add(
+                                Mode(
+                                    size.width,
+                                    size.height,
+                                    fps,
+                                    base.bitrate30 * fps / 30,
+                                    codec,
+                                    encoderName = encoder.name,
+                                    encoderTag = encoder.tag,
+                                    highSpeed = true
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        return modes
+            .distinctBy { "${it.w}x${it.h}@${it.fps}:${it.codec.wire}" }
+            .sortedWith(
+                compareByDescending<Mode> { it.w * it.h }.thenByDescending { it.fps }
+            )
+    }
+
+    /** Fps úteis de uma faixa high-speed (60, 120, 240). */
+    private fun highSpeedFps(range: Range<Int>): List<Int> {
+        val result = LinkedHashSet<Int>()
+        for (fps in intArrayOf(range.upper, range.lower)) {
+            if (fps in 60..240) result.add(fps)
+        }
+        // Faixas variáveis (ex.: 30-120) também permitem 60 fps.
+        if (range.lower <= 60 && 60 <= range.upper) result.add(60)
+        return result.toList()
+    }
+
+    private fun supports(encoder: Encoder, mode: Mode): Boolean =
+        supports(encoder, mode.w, mode.h, mode.fps)
+
+    private fun supports(encoder: Encoder, w: Int, h: Int, fps: Int): Boolean {
         val caps = encoder.caps
         return try {
-            if (!caps.isSizeSupported(mode.w, mode.h)) return false
-            val range = caps.getSupportedFrameRatesFor(mode.w, mode.h)
-            mode.fps.toDouble() >= range.lower && mode.fps.toDouble() <= range.upper
+            if (!caps.isSizeSupported(w, h)) return false
+            val range = caps.getSupportedFrameRatesFor(w, h)
+            fps.toDouble() >= range.lower && fps.toDouble() <= range.upper
         } catch (_: Exception) {
             false
         }

@@ -4,9 +4,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.RggbChannelVector
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -18,6 +22,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import kotlin.concurrent.thread
 
@@ -48,10 +53,71 @@ class CameraStreamer(
     private var encoder: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var drainThread: Thread? = null
+    /** Ponte GL câmera high-speed -> surface do encoder. */
+    private var glSink: GlEncoderSink? = null
+
+    /**
+     * Diagnóstico do high-speed: mostra a exposição/ISO que o HAL está
+     * aplicando. A imagem preta costuma ser exposição 0 ou AE inativo.
+     */
+    private val highSpeedCallback = object : CameraCaptureSession.CaptureCallback() {
+        private var frames = 0L
+
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            frames++
+            if (frames % 60L != 1L) return
+            Log.d(
+                "Camify",
+                "hs frame=$frames exp=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}ns " +
+                    "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
+                    "ae=${result.get(CaptureResult.CONTROL_AE_STATE)} " +
+                    "aeMode=${result.get(CaptureResult.CONTROL_AE_MODE)}"
+            )
+        }
+    }
+
+    /** Separa o atraso até o resultado do Camera2 do atraso adicional do encoder. */
+    private val captureLatencyCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            timestamp: Long,
+            frameNumber: Long
+        ) {
+            if (frameNumber % 30L != 1L) return
+            val latMs = (Clock.elapsedUs() - Clock.toElapsedUs(timestamp / 1000L)) / 1000
+            Log.d("Camify", "cap_start=${latMs}ms frame=$frameNumber")
+        }
+
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            if (result.frameNumber % 30L != 1L) return
+            val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+            val latMs = (Clock.elapsedUs() - Clock.toElapsedUs(timestamp / 1000L)) / 1000
+            Log.d(
+                "Camify",
+                "cap_done=${latMs}ms frame=${result.frameNumber} " +
+                    "exp=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)}ns " +
+                    "iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)}"
+            )
+        }
+    }
 
     private var fpsRange: Range<Int> = Range(mode.fps, mode.fps)
     private var afMode: Int = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
     private var antibanding: Int = CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO
+    /** Exposição/ISO manuais do high-speed (o AE não roda nesse modo). */
+    private var highSpeedExposureNs: Long = 0L
+    private var highSpeedIso: Int = 0
+    private var lowLatencyExposureNs: Long = 0L
+    private var lowLatencyIso: Int = 0
 
     @Synchronized
     override fun start() {
@@ -136,7 +202,7 @@ class CameraStreamer(
 
         // Tenta com perfil/level e ajustes low-latency; se o encoder recusar,
         // degrada para uma configuração mínima. Perfil só existe no AVC.
-        val attempts = if (mode.codec == Codec.H264) {
+        val attempts = if (mode.codec == Codec.H264 && !mode.highSpeed) {
             listOf(
                 Triple(true, true, true),
                 Triple(false, true, true),
@@ -457,7 +523,43 @@ class CameraStreamer(
         } catch (_: Exception) {
             null
         }
-        fpsRange = pickFpsRange(ranges)
+        fpsRange = if (mode.highSpeed) {
+            pickHighSpeedFpsRange(chars)
+        } else {
+            pickFpsRange(ranges)
+        }
+        val exposureRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        lowLatencyExposureNs = mode.exposureTimeNs?.let { wanted ->
+            exposureRange?.let { wanted.coerceIn(it.lower, it.upper) } ?: wanted
+        } ?: 0L
+        lowLatencyIso = mode.exposureIso?.let { wanted ->
+            isoRange?.let { wanted.coerceIn(it.lower, it.upper) } ?: wanted
+        } ?: 0
+        if (lowLatencyExposureNs > 0) {
+            Log.d("Camify", "low_latency exp=$lowLatencyExposureNs iso=$lowLatencyIso")
+        }
+        if (mode.highSpeed) {
+            val exposure = exposureRange
+            val iso = isoRange
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+            val frameNs = 1_000_000_000L / mode.fps.coerceAtLeast(1)
+            // O AE não roda no high-speed neste aparelho: sem exposição/ISO
+            // manuais ele fica em 99.900 ns + ISO 50 (imagem preta). Metade do
+            // período do frame evita motion blur sem escurecer demais.
+            val wantedExposure = (frameNs / 2).coerceAtLeast(100_000L)
+            highSpeedExposureNs = exposure?.let {
+                wantedExposure.coerceIn(it.lower, it.upper)
+            } ?: wantedExposure
+            val wantedIso = 800
+            highSpeedIso = iso?.let { wantedIso.coerceIn(it.lower, it.upper) } ?: wantedIso
+            Log.d(
+                "Camify",
+                "hs caps fps=$fpsRange exp=$exposure iso=$iso " +
+                    "ae=${aeModes?.joinToString(",")} -> " +
+                    "manual exp=$highSpeedExposureNs iso=$highSpeedIso"
+            )
+        }
 
         val afModes = try {
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
@@ -496,6 +598,24 @@ class CameraStreamer(
         return ranges.maxByOrNull { it.upper } ?: Range(mode.fps, mode.fps)
     }
 
+    /**
+     * Faixa de fps de uma sessão constrained high-speed. As faixas ficam em
+     * `getHighSpeedVideoFpsRangesFor`, que pode não aparecer em
+     * `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES`.
+     */
+    private fun pickHighSpeedFpsRange(chars: CameraCharacteristics): Range<Int> {
+        val ranges = try {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getHighSpeedVideoFpsRangesFor(Size(mode.w, mode.h))
+        } catch (_: Exception) {
+            null
+        }
+        if (ranges.isNullOrEmpty()) return Range(mode.fps, mode.fps)
+        ranges.firstOrNull { it.lower == mode.fps && it.upper == mode.fps }?.let { return it }
+        ranges.firstOrNull { mode.fps in it.lower..it.upper }?.let { return it }
+        return ranges.maxByOrNull { it.upper } ?: Range(mode.fps, mode.fps)
+    }
+
     private fun createSession(device: CameraDevice) {
         val gen = cameraGen
         val surface = inputSurface ?: run {
@@ -504,37 +624,175 @@ class CameraStreamer(
         }
         val cameraHandler = handler ?: Handler(Looper.getMainLooper())
 
+        // O HAL não entrega high-speed direto na surface do MediaCodec;
+        // a câmera escreve numa SurfaceTexture e o GL desenha na surface do
+        // encoder, preservando o timestamp.
+        val gl = if (mode.highSpeed) {
+            val sink = GlEncoderSink(mode.w, mode.h, surface)
+            if (sink.start() == null) {
+                sink.release()
+                fail("Ponte GL high-speed indisponível")
+                return
+            }
+            sink
+        } else {
+            null
+        }
+        glSink = gl
+
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
-            builder.addTarget(surface)
+            if (gl != null) {
+                // A câmera escreve só no preview; o GL alimenta o encoder.
+                gl.previewSurface?.let { builder.addTarget(it) }
+            } else {
+                builder.addTarget(surface)
+            }
             builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
-            builder.set(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-            )
-            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antibanding)
+            if (mode.highSpeed) {
+                // Sem AE/AWB no high-speed: fixa exposição, ISO e ganhos de
+                // branco. O AWB do HAL zera os ganhos nesse modo e a imagem
+                // sai preta. AWB off + ganhos manuais evita isso.
+                builder.set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_OFF
+                )
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, highSpeedExposureNs)
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, highSpeedIso)
+                builder.set(
+                    CaptureRequest.SENSOR_FRAME_DURATION,
+                    1_000_000_000L / mode.fps.coerceAtLeast(1)
+                )
+                builder.set(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CaptureRequest.CONTROL_AWB_MODE_OFF
+                )
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_MODE_FAST
+                )
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_GAINS,
+                    RggbChannelVector(1.5f, 1.0f, 1.0f, 1.5f)
+                )
+            } else {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+                builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antibanding)
+                if (lowLatencyExposureNs > 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, lowLatencyExposureNs)
+                    if (lowLatencyIso > 0) {
+                        builder.set(CaptureRequest.SENSOR_SENSITIVITY, lowLatencyIso)
+                    }
+                }
+            }
             val request = builder.build()
 
-            @Suppress("DEPRECATION")
-            device.createCaptureSession(listOf(surface), object :
-                CameraCaptureSession.StateCallback() {
-                override fun onConfigured(configured: CameraCaptureSession) {
-                    if (gen != cameraGen || !running) {
-                        runCatching { configured.close() }
-                        return
+            if (mode.highSpeed) {
+                createHighSpeedSession(
+                    device,
+                    listOfNotNull(gl?.previewSurface),
+                    request,
+                    cameraHandler
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                device.createCaptureSession(listOf(surface), object :
+                    CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(configured: CameraCaptureSession) {
+                        if (gen != cameraGen || !running) {
+                            runCatching { configured.close() }
+                            return
+                        }
+                        applySession(configured, request, cameraHandler)
                     }
-                    applySession(configured, request, cameraHandler)
-                }
 
-                override fun onConfigureFailed(configured: CameraCaptureSession) {
-                    if (gen != cameraGen) return
-                    fail("Falha ao configurar a sessão de captura")
-                }
-            }, cameraHandler)
+                    override fun onConfigureFailed(configured: CameraCaptureSession) {
+                        if (gen != cameraGen) return
+                        fail("Falha ao configurar a sessão de captura")
+                    }
+                }, cameraHandler)
+            }
         } catch (e: Exception) {
             fail("Sessão de câmera: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Cria a sessão constrained high-speed. O Camera2 exige uma requisição
+     * cuja faixa de fps seja uma das anunciadas em
+     * `getHighSpeedVideoFpsRangesFor`; a lista de requisições é gerada pelo
+     * próprio sistema (`createHighSpeedRequestList`) e enviada com
+     * `setRepeatingBurst`.
+     */
+    @Suppress("DEPRECATION")
+    private fun createHighSpeedSession(
+        device: CameraDevice,
+        surfaces: List<Surface>,
+        request: CaptureRequest,
+        cameraHandler: Handler
+    ) {
+        val gen = cameraGen
+        try {
+            device.createConstrainedHighSpeedCaptureSession(
+                surfaces,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(configured: CameraCaptureSession) {
+                        if (gen != cameraGen || !running) {
+                            runCatching { configured.close() }
+                            return
+                        }
+                        val highSpeed =
+                            configured as? CameraConstrainedHighSpeedCaptureSession
+                        if (highSpeed == null) {
+                            runCatching { configured.close() }
+                            fail("Sessão high-speed inválida para ${mode.w}x${mode.h}")
+                            return
+                        }
+                        applyHighSpeedSession(highSpeed, request, cameraHandler)
+                    }
+
+                    override fun onConfigureFailed(configured: CameraCaptureSession) {
+                        if (gen != cameraGen) return
+                        fail(
+                            "Falha ao configurar high-speed " +
+                                "${mode.w}x${mode.h}@${mode.fps}: " +
+                                "o HAL pode não aceitar encoder nesse modo"
+                        )
+                    }
+                },
+                cameraHandler
+            )
+        } catch (e: Exception) {
+            fail("Sessão high-speed: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    @Synchronized
+    private fun applyHighSpeedSession(
+        configured: CameraConstrainedHighSpeedCaptureSession,
+        request: CaptureRequest,
+        cameraHandler: Handler
+    ) {
+        if (!running) {
+            runCatching { configured.close() }
+            return
+        }
+        session = configured
+        try {
+            val requests = configured.createHighSpeedRequestList(request)
+            configured.setRepeatingBurst(requests, highSpeedCallback, cameraHandler)
+            if (switchingKeyframe) {
+                switchingKeyframe = false
+                requestKeyframe()
+            }
+        } catch (e: Exception) {
+            fail("Falha ao iniciar captura high-speed: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
@@ -550,7 +808,7 @@ class CameraStreamer(
         }
         session = configured
         try {
-            configured.setRepeatingRequest(request, null, cameraHandler)
+            configured.setRepeatingRequest(request, captureLatencyCallback, cameraHandler)
             if (switchingKeyframe) {
                 switchingKeyframe = false
                 requestKeyframe()
@@ -566,6 +824,7 @@ class CameraStreamer(
 
     private fun fail(message: String) {
         if (!running) return
+        Log.e("Camify", "falha: $message")
         running = false
         Status.lastError = message
         // Garante que a limpeza ocorra na thread principal, sem corrida com
@@ -617,6 +876,11 @@ class CameraStreamer(
         cameraDevice = null
         if (device != null) {
             runCatching { device.close() }
+        }
+        val gl = glSink
+        glSink = null
+        if (gl != null) {
+            runCatching { gl.release() }
         }
     }
 
