@@ -82,6 +82,11 @@ decodificador. **Salvar fonte** lembra a conexão e essas configurações;
 **Abrir** reabre a mesma janela para a fonte. O stream continua rodando se
 você fechar a janela de edição; abrir outra fonte encerra a anterior.
 
+Na lista, **Mostrar previews** liga thumbnails de 160×90 a 5 fps da fonte que
+está transmitindo (as demais mostram “sem transmissão” ou a última imagem).
+O preview é um `ffmpeg` separado lendo o mesmo `/dev/videoN`; fica desligado
+por padrão para não gastar CPU.
+
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
 quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte
 salva). A primeira transmissão de uma fonte nova pode pedir autorização; o

@@ -16,6 +16,18 @@ use eframe::egui;
 
 use crate::parse::{parse_usb_devices, Device};
 
+/// Tamanho do thumbnail de preview na listagem.
+pub const PREVIEW_WIDTH: u32 = 320;
+pub const PREVIEW_HEIGHT: u32 = 180;
+
+/// Um frame RGBA pronto para virar textura na GUI.
+pub struct PreviewFrame {
+    pub source_id: u64,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
 /// Eventos entregues à UI pelo canal.
 pub enum Event {
     /// Uma linha do stdout/stderr do daemon (sessão).
@@ -33,6 +45,8 @@ pub enum Event {
         success: bool,
         exit_code: Option<i32>,
     },
+    /// Frame do preview (ffmpeg lendo o /dev/videoN da fonte ativa).
+    PreviewFrame(PreviewFrame),
 }
 
 /// Parâmetros para iniciar o `camifyd`.
@@ -479,6 +493,91 @@ fn pump<R: Read + Send + 'static>(
     });
 }
 
+/// Argumentos do ffmpeg que gera o thumbnail RGBA do sink.
+fn preview_args(device: &str) -> Vec<String> {
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "nobuffer".into(),
+        "-flags".into(),
+        "low_delay".into(),
+        "-f".into(),
+        "v4l2".into(),
+        "-input_format".into(),
+        "nv12".into(),
+        "-video_size".into(),
+        "1920x1080".into(),
+        "-i".into(),
+        device.to_string(),
+        "-vf".into(),
+        format!("fps=5,scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}"),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pix_fmt".into(),
+        "rgba".into(),
+        "-".into(),
+    ]
+}
+
+/// Sobe um ffmpeg só para o preview: lê o `/dev/videoN` em NV12 e entrega
+/// frames RGBA reduzidos para virarem textura. Não bloqueia a UI.
+pub fn spawn_preview(
+    device: &str,
+    source_id: u64,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> std::io::Result<Child> {
+    let device = device.trim();
+    if device.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "dispositivo v4l2 vazio",
+        ));
+    }
+
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(preview_args(device))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = command.spawn()?;
+    if let Some(stdout) = child.stdout.take() {
+        thread::spawn(move || read_preview_frames(stdout, source_id, tx, ctx));
+    }
+
+    Ok(child)
+}
+
+/// Lê frames RGBA de tamanho fixo do pipe do ffmpeg e envia para a UI.
+fn read_preview_frames<R: Read>(
+    mut stream: R,
+    source_id: u64,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
+    let frame_size = (PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize;
+    let mut buffer = vec![0u8; frame_size];
+    loop {
+        if stream.read_exact(&mut buffer).is_err() {
+            break;
+        }
+        let frame = PreviewFrame {
+            source_id,
+            width: PREVIEW_WIDTH as usize,
+            height: PREVIEW_HEIGHT as usize,
+            rgba: buffer.clone(),
+        };
+        if tx.send(Event::PreviewFrame(frame)).is_err() {
+            break;
+        }
+        ctx.request_repaint();
+    }
+}
+
 /// Envia SIGTERM ao processo (Linux/Unix).
 #[cfg(unix)]
 pub fn send_sigterm(pid: u32) -> bool {
@@ -653,7 +752,7 @@ fn reset_log(tx: &Sender<Event>, ctx: &egui::Context, text: impl Into<String>, s
 
 #[cfg(test)]
 mod tests {
-    use super::DaemonConfig;
+    use super::*;
 
     #[test]
     fn comando_nao_usa_adb_nem_launch() {
@@ -694,5 +793,37 @@ mod tests {
         assert!(line.contains("--host 192.168.0.42"));
         assert!(!line.contains("--device"));
         assert!(!line.contains("--attach"));
+    }
+
+    #[test]
+    fn argumentos_do_preview() {
+        let args = super::preview_args("/dev/video11");
+        assert!(args.iter().any(|arg| arg == "/dev/video11"));
+        assert!(args
+            .iter()
+            .any(|arg| arg == "fps=5,scale=320:180"));
+        assert!(args.iter().any(|arg| arg == "rgba"));
+        assert!(args.iter().any(|arg| arg == "rawvideo"));
+        assert_eq!(args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn le_frames_do_preview() {
+        use std::io::Cursor;
+        let frame_size = (super::PREVIEW_WIDTH * super::PREVIEW_HEIGHT * 4) as usize;
+        let data = vec![7u8; frame_size * 2];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        super::read_preview_frames(Cursor::new(data), 42, tx, ctx);
+
+        let mut frames = 0;
+        while let Ok(event) = rx.try_recv() {
+            if let Event::PreviewFrame(frame) = event {
+                assert_eq!(frame.source_id, 42);
+                assert_eq!(frame.width as usize * frame.height as usize * 4, frame_size);
+                frames += 1;
+            }
+        }
+        assert_eq!(frames, 2);
     }
 }

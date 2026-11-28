@@ -4,6 +4,7 @@
 //! do daemon/viewer chegam por um `mpsc`. O `update` só drena o canal e
 //! desenha o estado.
 
+use std::collections::HashMap;
 use std::process::Child;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -116,6 +117,13 @@ pub struct CamifyApp {
     delete_confirm: Option<u64>,
     save_status: Option<(String, Instant)>,
 
+    // Preview da listagem de fontes (ffmpeg lê o /dev/videoN ativo).
+    preview_enabled: bool,
+    preview_child: Option<Child>,
+    preview_source: Option<u64>,
+    preview_retry_at: Option<Instant>,
+    preview_textures: HashMap<u64, egui::TextureHandle>,
+
     // Transporte.
     transport: Transport,
     wifi_host: String,
@@ -200,6 +208,11 @@ impl CamifyApp {
             source_name: String::new(),
             delete_confirm: None,
             save_status: None,
+            preview_enabled: false,
+            preview_child: None,
+            preview_source: None,
+            preview_retry_at: None,
+            preview_textures: HashMap::new(),
             transport: Transport::Usb,
             wifi_host: String::new(),
             wifi_probed_host: None,
@@ -464,6 +477,7 @@ impl CamifyApp {
 
     /// Encerra a sessão/controle da fonte anterior (troca de fonte).
     fn stop_runtime(&mut self) {
+        self.stop_preview();
         if self.child.is_some() || self.control.is_some() {
             self.push_log(
                 "[gui] encerrando a fonte anterior antes de abrir outra…",
@@ -480,6 +494,86 @@ impl CamifyApp {
         self.pending_restart = None;
         self.wifi_probed_host = None;
         self.clear_capabilities();
+    }
+
+    /// Liga/desliga o preview da listagem (um ffmpeg por sessão ativa).
+    fn toggle_preview(&mut self) {
+        self.preview_enabled = !self.preview_enabled;
+        if self.preview_enabled {
+            self.preview_retry_at = None;
+            self.push_log("[gui] preview da listagem ativado.", LogKind::Info);
+        } else {
+            self.stop_preview();
+            self.preview_retry_at = None;
+            self.push_log("[gui] preview da listagem desativado.", LogKind::Info);
+        }
+    }
+
+    fn stop_preview(&mut self) {
+        if let Some(mut child) = self.preview_child.take() {
+            let pid = child.id();
+            let _ = process::send_sigterm(pid);
+            shutdown_child(&mut child, 2);
+        }
+        self.preview_source = None;
+    }
+
+    /// Garante o ffmpeg do preview quando há uma sessão conectada e o
+    /// usuário ligou os previews. Não mexe em nada quando o daemon está
+    /// parado/reconectando.
+    fn ensure_preview(&mut self) {
+        let want = if self.preview_enabled
+            && self.child.is_some()
+            && self.state == RunState::Connected
+        {
+            self.active_id
+        } else {
+            None
+        };
+
+        let Some(id) = want else {
+            if self.preview_child.is_some() {
+                self.stop_preview();
+            }
+            return;
+        };
+
+        if self.preview_child.is_some() {
+            if self.preview_source == Some(id) {
+                return;
+            }
+            self.stop_preview();
+        }
+        if self
+            .preview_retry_at
+            .map(|at| Instant::now() < at)
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
+        let device = source.v4l2_path();
+        match process::spawn_preview(&device, id, self.tx.clone(), self.ctx.clone()) {
+            Ok(child) => {
+                self.preview_child = Some(child);
+                self.preview_source = Some(id);
+                self.preview_retry_at = None;
+                self.push_log(
+                    format!("[gui] preview: {} ({device})", source.label()),
+                    LogKind::Info,
+                );
+            }
+            Err(err) => {
+                self.preview_retry_at = Some(Instant::now() + Duration::from_secs(3));
+                self.push_log(
+                    format!("[gui] falha ao abrir o preview de {}: {err}", source.label()),
+                    LogKind::Warn,
+                );
+            }
+        }
     }
 
     /// Abre a tela atual (config/status/log) para uma fonte salva.
@@ -639,6 +733,10 @@ impl CamifyApp {
             self.stop_runtime();
         }
         self.store.sources.retain(|entry| entry.id != id);
+        self.preview_textures.remove(&id);
+        if self.preview_source == Some(id) {
+            self.stop_preview();
+        }
         self.persist_store();
         if self.selected_id == Some(id) {
             self.selected_id = None;
@@ -916,6 +1014,7 @@ impl CamifyApp {
         if self.resetting {
             return;
         }
+        self.stop_preview();
         if self.transport == Transport::Wifi {
             self.disconnect_wifi();
             return;
@@ -986,6 +1085,7 @@ impl CamifyApp {
 
     /// Encerra sessão/probe do Wi-Fi. Não mexe no USB.
     fn disconnect_wifi(&mut self) {
+        self.stop_preview();
         if let Some(mut session) = self.child.take() {
             let pid = session.id();
             let _ = process::send_sigterm(pid);
@@ -1391,6 +1491,7 @@ impl CamifyApp {
         self.stop_deadline = None;
         self.resetting = true;
         self.state = RunState::Resetting;
+        self.stop_preview();
         self.last_error = None;
         self.stats = Stats::default();
         self.stats_at = None;
@@ -1556,6 +1657,25 @@ impl CamifyApp {
                 Event::ViewerLine { text, stderr } => {
                     let kind = classify_line(&text, stderr);
                     self.push_log(format!("[viewer] {text}"), kind);
+                }
+                Event::PreviewFrame(frame) => {
+                    if self.store.source(frame.source_id).is_none() {
+                        continue;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &frame.rgba,
+                    );
+                    if let Some(texture) = self.preview_textures.get_mut(&frame.source_id) {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        let texture = self.ctx.load_texture(
+                            format!("preview-{}", frame.source_id),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.preview_textures.insert(frame.source_id, texture);
+                    }
                 }
                 Event::Devices(result) => {
                     self.refreshing_devices = false;
@@ -1877,6 +1997,21 @@ impl CamifyApp {
             self.push_log(format!("[gui] viewer encerrado ({status})"), kind);
         }
 
+        // O ffmpeg do preview pode sair sozinho (sink sem frames, modo
+        // trocado etc.). Libera o slot e tenta de novo depois de 2 s, sem
+        // encher o log.
+        let mut preview_done = false;
+        if let Some(child) = self.preview_child.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                preview_done = true;
+            }
+        }
+        if preview_done {
+            self.preview_child = None;
+            self.preview_source = None;
+            self.preview_retry_at = Some(Instant::now() + Duration::from_secs(2));
+        }
+
         // Reinício pendente (troca de aparelho) só começa depois que o
         // processo anterior saiu de fato.
         if self.child.is_none() && !self.resetting {
@@ -1915,6 +2050,7 @@ impl CamifyApp {
 
     /// Encerra a sessão e o controle AOA (o controle reseta o USB ao sair).
     fn shutdown_all(&mut self) {
+        self.stop_preview();
         if self.draft.is_none() && self.selected_id.is_some() {
             if let Err(err) = sources::save(&self.store_path, &self.store) {
                 self.push_log(
@@ -2777,6 +2913,21 @@ impl CamifyApp {
                 {
                     add = true;
                 }
+                let label = if self.preview_enabled {
+                    "Ocultar previews"
+                } else {
+                    "Mostrar previews"
+                };
+                if ui
+                    .add(egui::Button::new(label).min_size(egui::vec2(142.0, 32.0)))
+                    .on_hover_text(
+                        "Mostra um thumbnail ao vivo da fonte que está transmitindo \
+                         (e a última imagem das demais).",
+                    )
+                    .clicked()
+                {
+                    self.toggle_preview();
+                }
             });
         });
         ui.add_space(2.0);
@@ -2840,6 +2991,13 @@ impl CamifyApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        if self.preview_enabled {
+                            let texture = self.preview_textures.get(&source.id);
+                            let streaming =
+                                self.active_id == Some(source.id) && self.child.is_some();
+                            preview_widget(ui, texture, streaming);
+                            ui.add_space(4.0);
+                        }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -3285,6 +3443,7 @@ impl eframe::App for CamifyApp {
 
         self.drain_events();
         self.poll_processes();
+        self.ensure_preview();
 
         // Janela principal: lista de fontes (sempre visível).
         egui::TopBottomPanel::top("header_main")
@@ -3422,6 +3581,49 @@ fn classify_line(text: &str, stderr: bool) -> LogKind {    let trimmed = text.tr
     }
 }
 
+fn preview_widget(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    streaming: bool,
+) {
+    let size = egui::vec2(160.0, 90.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(9, 11, 14));
+
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    match texture {
+        Some(texture) => {
+            painter.image(texture.id(), rect, uv, Color32::WHITE);
+            if !streaming {
+                painter.rect_filled(rect, 6.0, Color32::from_black_alpha(130));
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "parado",
+                    egui::FontId::proportional(11.0),
+                    Color32::from_rgb(190, 196, 205),
+                );
+            }
+        }
+        None => {
+            let label = if streaming {
+                "aguardando vídeo…"
+            } else {
+                "sem transmissão"
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(11.0),
+                MUTED,
+            );
+        }
+    }
+    painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, BORDER));
+}
+
 fn card_widget(ui: &mut egui::Ui, card: &CardData) {
     egui::Frame::none()
         .fill(CARD_BG)
@@ -3484,6 +3686,11 @@ mod tests {
             source_name: String::new(),
             delete_confirm: None,
             save_status: None,
+            preview_enabled: false,
+            preview_child: None,
+            preview_source: None,
+            preview_retry_at: None,
+            preview_textures: HashMap::new(),
             transport: Transport::Usb,
             wifi_host: String::new(),
             wifi_probed_host: None,

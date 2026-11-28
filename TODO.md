@@ -92,6 +92,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Tela inicial com a lista de fontes; a tela de configuração abre ao selecionar/criar
 - [x] Configuração de caminho v4l2 removida (sempre automático por fonte)
 - [x] Troca de aparelho ADB limpa os modos e reinicia o daemon na GUI
+- [x] Preview opcional (thumbnail 320×180 a 5 fps) de cada fonte na listagem, com botão Mostrar/ocultar
 - [ ] Tray/autostart
 - [ ] Documentação de uso e solução de problemas
 - [ ] Matriz de testes: OBS, Chrome, Firefox, Zoom, Teams
