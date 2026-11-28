@@ -428,10 +428,12 @@ fn pump_control<R: Read + Send + 'static>(
 /// Executa o viewer configurado, com cwd na pasta `desktop`.
 ///
 /// `device` é o `/dev/videoN` da fonte aberta (antes o script assumia o
-/// `/dev/video10` fixo).
+/// `/dev/video10` fixo). `title` vai em `CAMIFY_VIEWER_TITLE` para o script
+/// usar como título da janela (o `view.sh` mostra o nome da fonte).
 pub fn spawn_viewer(
     configured: &str,
     device: &str,
+    title: &str,
     cwd: &Path,
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -466,6 +468,7 @@ pub fn spawn_viewer(
 
     command
         .arg(device)
+        .env("CAMIFY_VIEWER_TITLE", title)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -856,6 +859,44 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "rgba"));
         assert!(args.iter().any(|arg| arg == "rawvideo"));
         assert_eq!(args.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn viewer_recebe_nome_da_fonte_no_titulo() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let script = std::env::temp_dir().join(format!(
+            "camify-viewer-title-{}.sh",
+            std::process::id()
+        ));
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s\\n' \"$CAMIFY_VIEWER_TITLE\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let cwd = std::env::temp_dir();
+        let mut child = spawn_viewer(
+            script.to_str().unwrap(),
+            "/dev/video10",
+            "Sala",
+            &cwd,
+            tx,
+            ctx,
+        )
+        .unwrap();
+        let _ = child.wait();
+
+        let mut titulo = None;
+        while titulo.is_none() {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Event::ViewerLine { text, .. }) => titulo = Some(text),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let _ = std::fs::remove_file(&script);
+        assert_eq!(titulo.as_deref(), Some("Sala"));
     }
 
     #[test]

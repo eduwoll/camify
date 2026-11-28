@@ -35,8 +35,9 @@ fi
 SIZE="${SIZE:-1920x1080}"
 
 echo "Camify: abrindo $DEV em $SIZE (Ctrl+C para sair)"
+TITLE="${CAMIFY_VIEWER_TITLE:-Camify}"
 exec ffplay -hide_banner -loglevel warning \
   -fflags nobuffer -flags low_delay -framedrop \
   -f v4l2 -input_format nv12 -video_size "$SIZE" \
   -i "$DEV" \
-  -window_title "Camify $SIZE"
+  -window_title "$TITLE"

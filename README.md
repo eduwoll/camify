@@ -72,9 +72,10 @@ cargo build --release -p camify-cli -p camify-gui
 
 A janela abre na lista **Fontes de vídeo**. Cada fonte é um aparelho já
 conectado (USB/AOA ou Wi-Fi) lembrado em `~/.config/camify/gui.conf`
-(`$XDG_CONFIG_HOME/camify/gui.conf`), com um nome escolhido por você. Para
-OBS/Chrome/Zoom a fonte aparece como **`Camify (nome)`** e recebe um
-`/dev/videoN` automático (10, 11, …) — não existe mais campo de caminho v4l2.
+(`$XDG_CONFIG_HOME/camify/gui.conf`), com um nome escolhido por você. Dentro
+da GUI a fonte aparece só por esse nome; para OBS/Chrome/Zoom ela aparece
+como **`Camify (nome)`** e recebe um `/dev/videoN` automático (10, 11, …) —
+não existe mais campo de caminho v4l2.
 
 **+ Adicionar aparelho** abre a configuração em uma **janela separada**, em
 modo de criação: nome, conexão (USB ou IP Wi-Fi), câmera, modo e
@@ -90,8 +91,8 @@ imagem). Cada preview é um `ffmpeg` separado lendo o seu `/dev/videoN`; fica
 desligado por padrão para não gastar CPU.
 
 Cada fonte também tem o seu próprio **viewer** (`ffplay`) no `/dev/videoN`
-dela: abrir o viewer de outra fonte não fecha o primeiro. O botão fica na
-janela de edição da fonte.
+dela: abrir o viewer de outra fonte não fecha o primeiro e o título da janela
+mostra o nome da fonte. O botão fica na janela de edição da fonte.
 
 Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
 quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte

@@ -342,9 +342,10 @@ impl CamifyApp {
             .unwrap_or(false)
     }
 
-    fn active_label(&self) -> String {
+    /// Nome da fonte ativa como aparece na GUI (sem o prefixo `Camify`).
+    fn active_name(&self) -> String {
         self.active_source()
-            .map(Source::label)
+            .map(Source::display_name)
             .unwrap_or_else(|| "Nova fonte".to_string())
     }
 
@@ -465,7 +466,7 @@ impl CamifyApp {
             _ => {}
         }
 
-        let previous_label = self.active_label();
+        let previous_label = self.active_name();
         self.sync_working_fields();
         if self.draft.is_some() {
             if self.store.sources.len() >= sources::MAX_SOURCES {
@@ -486,7 +487,7 @@ impl CamifyApp {
             self.selected_id = Some(id);
             self.push_log(
                 format!(
-                    "[gui] fonte criada: Camify ({name}) em /dev/video{video_nr} ({})",
+                    "[gui] fonte criada: {name} em /dev/video{video_nr} ({})",
                     transport.label()
                 ),
                 LogKind::Info,
@@ -508,7 +509,7 @@ impl CamifyApp {
         }
 
         self.persist_store();
-        let label = self.active_label();
+        let label = self.active_name();
         let active = self
             .selected_runtime()
             .map(|runtime| runtime.child.is_some() || runtime.control.is_some())
@@ -608,7 +609,7 @@ impl CamifyApp {
                         runtime.preview_retry_at = None;
                     }
                     self.push_log(
-                        format!("[gui] preview: {} ({device})", source.label()),
+                        format!("[gui] preview: {} ({device})", source.display_name()),
                         LogKind::Info,
                     );
                 }
@@ -620,7 +621,7 @@ impl CamifyApp {
                     self.push_log(
                         format!(
                             "[gui] falha ao abrir o preview de {}: {err}",
-                            source.label()
+                            source.display_name()
                         ),
                         LogKind::Warn,
                     );
@@ -647,7 +648,7 @@ impl CamifyApp {
         self.push_log(
             format!(
                 "[gui] fonte aberta: {} — {} — {}",
-                source.label(),
+                source.display_name(),
                 source.connection(),
                 source.v4l2_path()
             ),
@@ -809,7 +810,7 @@ impl CamifyApp {
         self.push_log(
             format!(
                 "[gui] fonte removida: {} ({}); o /dev/video{} fica livre para outra fonte.",
-                source.label(),
+                source.display_name(),
                 source.connection(),
                 source.video_nr
             ),
@@ -1254,7 +1255,7 @@ impl CamifyApp {
         let label = self
             .store
             .source(source)
-            .map(Source::label)
+            .map(Source::display_name)
             .unwrap_or_else(|| format!("fonte {source}"));
         let is_wifi = self
             .store
@@ -1432,7 +1433,7 @@ impl CamifyApp {
             self.push_log(
                 format!(
                     "[gui] preparando {} ({} fonte(s)); um pkexec pode pedir autorização…",
-                    self.active_label(),
+                    self.active_name(),
                     self.store.sources.len()
                 ),
                 LogKind::Info,
@@ -1478,7 +1479,7 @@ impl CamifyApp {
         let label = self
             .store
             .source(id)
-            .map(Source::label)
+            .map(Source::display_name)
             .unwrap_or_else(|| format!("fonte {id}"));
         let stored_camera = self
             .store
@@ -1661,7 +1662,7 @@ impl CamifyApp {
             .store
             .sources
             .iter()
-            .map(|source| format!("{}={}", source.label(), source.v4l2_path()))
+            .map(|source| format!("{}={}", source.display_name(), source.v4l2_path()))
             .collect::<Vec<_>>()
             .join(", ");
         self.push_log(
@@ -1767,7 +1768,7 @@ impl CamifyApp {
         self.push_log(
             format!(
                 "[gui] {}: abrindo viewer em {device}: {}",
-                source.label(),
+                source.display_name(),
                 self.viewer_path.trim()
             ),
             LogKind::Info,
@@ -1775,6 +1776,7 @@ impl CamifyApp {
         match process::spawn_viewer(
             &self.viewer_path,
             &device,
+            &source.display_name(),
             &self.desktop_dir,
             self.tx.clone(),
             self.ctx.clone(),
@@ -1785,14 +1787,14 @@ impl CamifyApp {
                 self.push_log(
                     format!(
                         "[gui] {}: viewer iniciado (pid {pid}, {device})",
-                        source.label()
+                        source.display_name()
                     ),
                     LogKind::Info,
                 );
             }
             Err(err) => {
                 self.push_log(
-                    format!("[gui] {}: {err}", source.label()),
+                    format!("[gui] {}: {err}", source.display_name()),
                     LogKind::Error,
                 );
             }
@@ -1988,7 +1990,7 @@ impl CamifyApp {
         let label = self
             .store
             .source(source)
-            .map(Source::label)
+            .map(Source::display_name)
             .unwrap_or_else(|| format!("fonte {source}"));
         let mut cameras_changed = false;
 
@@ -2089,7 +2091,7 @@ impl CamifyApp {
         let label = self
             .store
             .source(id)
-            .map(Source::label)
+            .map(Source::display_name)
             .unwrap_or_else(|| format!("fonte {id}"));
         let transport = self
             .store
@@ -2389,7 +2391,7 @@ impl CamifyApp {
                 let title = if self.draft.is_some() {
                     "Nova fonte".to_string()
                 } else {
-                    self.active_label()
+                    self.active_name()
                 };
                 ui.label(
                     RichText::new(title)
@@ -2508,10 +2510,10 @@ impl CamifyApp {
             self.save_status = None;
         }
         let preview_name = self.source_name.trim();
-        let label = if preview_name.is_empty() {
+        let preview_label = if preview_name.is_empty() {
             "Camify".to_string()
         } else {
-            format!("Camify ({preview_name})")
+            preview_name.to_string()
         };
         let video_nr = self
             .active_source()
@@ -2519,7 +2521,7 @@ impl CamifyApp {
             .unwrap_or(sources::FIRST_VIDEO_NR);
         ui.label(
             RichText::new(format!(
-                "câmera virtual: {label} — /dev/video{video_nr} (automático)"
+                "câmera virtual: {preview_label} — /dev/video{video_nr} (automático)"
             ))
             .size(10.5)
             .color(ACCENT),
@@ -3364,7 +3366,7 @@ impl CamifyApp {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(source.label())
+                                    RichText::new(source.display_name())
                                         .size(16.5)
                                         .strong()
                                         .color(Color32::from_rgb(232, 236, 242)),
@@ -3846,7 +3848,7 @@ impl eframe::App for CamifyApp {
             let title = if self.draft.is_some() {
                 "Camify — Nova fonte".to_string()
             } else {
-                self.active_label()
+                self.active_name()
             };
             let builder = egui::ViewportBuilder::default()
                 .with_title(title)
@@ -4357,6 +4359,7 @@ mod tests {
         let source = &app.store.sources[0];
         assert_eq!(source.name, "Sala");
         assert_eq!(source.label(), "Camify (Sala)");
+        assert_eq!(source.display_name(), "Sala");
         assert_eq!(source.serial.as_deref(), Some("A"));
         assert_eq!(source.transport, Transport::Usb);
         assert_eq!(source.camera, "1");

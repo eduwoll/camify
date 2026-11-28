@@ -66,12 +66,26 @@ pub struct Source {
 }
 
 impl Source {
+    /// Rótulo da câmera virtual no sistema (`card_label` do v4l2loopback).
+    ///
+    /// Use apenas para o nome exposto ao kernel/OBS/Chrome/Zoom; dentro da GUI
+    /// mostre [`Source::display_name`].
     pub fn label(&self) -> String {
         let name = self.name.trim();
         if name.is_empty() {
             "Camify".to_string()
         } else {
             format!("Camify ({name})")
+        }
+    }
+
+    /// Nome da fonte mostrado dentro da GUI (sem o prefixo `Camify`).
+    pub fn display_name(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() {
+            "Camify".to_string()
+        } else {
+            name.to_string()
         }
     }
 
@@ -578,6 +592,7 @@ mod tests {
     fn rotulo_e_caminho_automaticos() {
         let source = source(1, "Sala", 11);
         assert_eq!(source.label(), "Camify (Sala)");
+        assert_eq!(source.display_name(), "Sala");
         assert_eq!(source.v4l2_path(), "/dev/video11");
         assert_eq!(source.bridge_port(), 5001);
         assert_eq!(source.connection(), "USB — SERIAL1");
@@ -587,6 +602,11 @@ mod tests {
         wifi.serial = None;
         wifi.host = "192.168.0.42".to_string();
         assert_eq!(wifi.connection(), "Wi-Fi — 192.168.0.42");
+
+        let mut sem_nome = source.clone();
+        sem_nome.name = "  ".to_string();
+        assert_eq!(sem_nome.label(), "Camify");
+        assert_eq!(sem_nome.display_name(), "Camify");
     }
 
     #[test]
