@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Visualiza a câmera virtual com o tamanho atual do /dev/video10.
+# Visualiza a câmera virtual no formato atual (padrão /dev/video10, ou $1).
 # Funciona após trocar de resolução/modo; não fixe -video_size manualmente.
 set -euo pipefail
 

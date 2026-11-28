@@ -376,8 +376,12 @@ fn pump_control<R: Read + Send + 'static>(
 }
 
 /// Executa o viewer configurado, com cwd na pasta `desktop`.
+///
+/// `device` é o `/dev/videoN` da fonte aberta (antes o script assumia o
+/// `/dev/video10` fixo).
 pub fn spawn_viewer(
     configured: &str,
+    device: &str,
     cwd: &Path,
     tx: Sender<Event>,
     ctx: egui::Context,
@@ -411,6 +415,7 @@ pub fn spawn_viewer(
     };
 
     command
+        .arg(device)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -490,22 +495,15 @@ pub fn send_sigterm(_pid: u32) -> bool {
     false
 }
 
-/// Script exato passado para `pkexec sh -c`.
-pub fn v4l2_reset_script(video_nr: u32) -> String {
-    format!(
-        "modprobe -r v4l2loopback 2>/dev/null; \
-         modprobe v4l2loopback video_nr={video_nr} card_label=Camify \
-         exclusive_caps=1 max_buffers=2"
-    )
-}
-
 /// Recarrega o v4l2loopback via pkexec numa thread.
 ///
 /// O daemon e o viewer já vêm com SIGTERM enviado pela UI; esta thread espera
 /// os processos saírem (com SIGKILL de segurança) antes de chamar o pkexec.
+/// `script` é montado em [`crate::sources::v4l2_module_script`] a partir das
+/// fontes salvas (um `/dev/videoN` com rótulo `Camify (nome)` por fonte).
 /// Nada aqui bloqueia a UI.
 pub fn reset_v4l2_async(
-    video_nr: u32,
+    script: String,
     daemon: Option<Child>,
     viewer: Option<Child>,
     tx: Sender<Event>,
@@ -519,11 +517,10 @@ pub fn reset_v4l2_async(
             stop_child_for_reset(child, "viewer", &tx, &ctx);
         }
 
-        let script = v4l2_reset_script(video_nr);
         reset_log(
             &tx,
             &ctx,
-            format!("[reset] pkexec sh -c '{script}'"),
+            format!("[reset] pkexec sh -c {script}"),
             false,
         );
 
@@ -656,17 +653,7 @@ fn reset_log(tx: &Sender<Event>, ctx: &egui::Context, text: impl Into<String>, s
 
 #[cfg(test)]
 mod tests {
-    use super::{v4l2_reset_script, DaemonConfig};
-
-    #[test]
-    fn script_de_reset() {
-        assert_eq!(
-            v4l2_reset_script(10),
-            "modprobe -r v4l2loopback 2>/dev/null; modprobe v4l2loopback \
-             video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=2"
-        );
-        assert!(v4l2_reset_script(7).contains("video_nr=7"));
-    }
+    use super::DaemonConfig;
 
     #[test]
     fn comando_nao_usa_adb_nem_launch() {

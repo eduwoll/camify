@@ -267,6 +267,9 @@ baixa latência e para links USB 3.0 no futuro.
 ## Sink v4l2loopback (2026-11-26)
 
 - Módulo: `v4l2loopback video_nr=10 card_label=Camify exclusive_caps=1 max_buffers=2`.
+- A GUI de fontes recarrega o módulo com `video_nr=10,11,…` e
+  `card_label=Camify (nome),…` (um `/dev/videoN` por fonte salva); o caminho
+  v4l2 deixou de ser configurável.
 - Formato anunciado: `nv12 1920x1080` (confirmado por `ffmpeg -list_formats`).
 - `ffmpeg` capturou 1 frame → PNG 1920x1080 válido (imagem real da câmera).
 - GStreamer (`v4l2src num-buffers=30 ! fakesink`) consumiu 30 buffers sem erro.

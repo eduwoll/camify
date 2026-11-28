@@ -6,6 +6,7 @@
 mod app;
 mod parse;
 mod process;
+mod sources;
 
 use eframe::egui;
 

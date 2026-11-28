@@ -70,21 +70,35 @@ cargo build --release -p camify-cli -p camify-gui
 ./target/release/camify-gui
 ```
 
-A janela tem um seletor **Conexão — USB (AOA) / Wi-Fi (TCP)**. No USB ela
-mostra os aparelhos que suportam AOA; no Wi-Fi ela pede o IP exibido na tela
-do app. Em ambos os casos há caminho v4l2, modo, botões Iniciar/Parar, Abrir
-viewer, cards de fps/bitrate/latência/drops e o log do daemon.
+A janela abre na lista **Fontes de vídeo**. Cada fonte é um aparelho já
+conectado (USB/AOA ou Wi-Fi) lembrado em `~/.config/camify/gui.conf`
+(`$XDG_CONFIG_HOME/camify/gui.conf`), com um nome escolhido por você. Para
+OBS/Chrome/Zoom a fonte aparece como **`Camify (nome)`** e recebe um
+`/dev/videoN` automático (10, 11, …) — não existe mais campo de caminho v4l2.
 
-No USB, ao abrir, a GUI conecta sozinha ao aparelho listado e sobe um
-`camifyd --control` **persistente**: o probe de capacidades roda uma única vez
-e o USB fica em modo acessório (`18d1`) enquanto o controle estiver aberto.
-Câmeras e modos vêm desse controle; não existe mais o botão **Sondar**.
+**＋ Adicionar aparelho** abre a tela atual em modo de criação: nome, conexão
+(USB ou IP Wi-Fi), câmera, modo e decodificador. **Salvar fonte** lembra a
+conexão e essas configurações; **Abrir** reabre a mesma tela para a fonte.
+O stream continua rodando se você voltar para a lista; abrir outra fonte
+encerra a anterior.
 
-No Wi-Fi, escolha o transporte, digite o IP mostrado no app e clique em
-**Conectar**: a GUI roda `camifyd --probe --host IP` para carregar câmeras e
-modos. **Iniciar** abre um `camifyd --host IP` que conecta direto no app e
-transmite pela rede; **Parar** encerra só essa sessão. Não há controle
-persistente nem reset de USB nesse modo.
+Para o rótulo existir no kernel, a GUI recarrega o `v4l2loopback` via `pkexec`
+quando necessário (um `/dev/videoN` com `card_label="Camify (nome)"` por fonte
+salva). A primeira transmissão de uma fonte nova pode pedir autorização; o
+botão **Recriar fontes** faz o mesmo manualmente. Nomes com vírgula são
+recusados porque ela separa os rótulos do módulo.
+
+No USB, ao abrir uma fonte, a GUI conecta sozinha ao aparelho listado e sobe
+um `camifyd --control` **persistente**: o probe de capacidades roda uma única
+vez e o USB fica em modo acessório (`18d1`) enquanto o controle estiver
+aberto. Câmeras e modos vêm desse controle; não existe mais o botão **Sondar**.
+
+No Wi-Fi, escolha o transporte, informe o IP mostrado no app (ou use um
+aparelho já lembrado) e clique em **Conectar**: a GUI roda
+`camifyd --probe --host IP` para carregar câmeras e modos. **Iniciar** abre um
+`camifyd --host IP` que conecta direto no app e transmite pela rede; **Parar**
+encerra só essa sessão. Não há controle persistente nem reset de USB nesse
+modo.
 
 No USB, **Iniciar** abre uma sessão `camifyd --attach` sobre o mesmo link AOA
 e **Parar** encerra só a sessão — o controle continua, então não há
@@ -164,16 +178,18 @@ cargo run --release -p camify-cli -- --device R58M123ABC --decoder nvdec
 
 Se o daemon falhar com `VIDIOC_S_FMT ... Invalid argument`, a GUI recarrega o
 v4l2loopback automaticamente via `pkexec` (autentique no diálogo) e reinicia o
-daemon. O botão **Reset v4l2** faz o mesmo manualmente.
+daemon. O botão **Recriar fontes** faz o mesmo manualmente.
 
 A GUI não faz polling do USB. Ao trocar o aparelho, clique em **Atualizar**
 (com o controle desconectado) para relistar. O seletor de dispositivo fica
 bloqueado enquanto o controle estiver aberto; use **Desconectar** antes de
 trocar de aparelho.
 
-Depois selecione **Camify** como câmera no OBS/Chrome/Zoom. Para a imagem
-sair na orientação correta, monte o celular na horizontal (a rotação automática
-no host está no roadmap do M2).
+Depois selecione **`Camify (nome)`** (o nome da fonte) como câmera no
+OBS/Chrome/Zoom. Cada fonte salva tem o seu próprio `/dev/videoN`, então é
+possível manter várias câmeras virtuais cadastradas e escolher qual iniciar.
+Para a imagem sair na orientação correta, monte o celular na horizontal (a
+rotação automática no host está no roadmap do M2).
 
 ## Estrutura
 

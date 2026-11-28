@@ -87,6 +87,10 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - [x] Controle AOA persistente: Iniciar/Parar usam `--attach` sem reenumerar o USB nem abrir o popup de MTP
 - [x] Desconectar/fechar a GUI encerra o controle, reseta o USB e relista o aparelho
 - [x] Reset automático/manual do v4l2 via pkexec na GUI
+- [x] GUI com múltiplas fontes salvas: aparelhos USB/Wi-Fi lembrados, nome livre e
+      câmera virtual `Camify (nome)` com `/dev/videoN` automático (`~/.config/camify/gui.conf`)
+- [x] Tela inicial com a lista de fontes; a tela de configuração abre ao selecionar/criar
+- [x] Configuração de caminho v4l2 removida (sempre automático por fonte)
 - [x] Troca de aparelho ADB limpa os modos e reinicia o daemon na GUI
 - [ ] Tray/autostart
 - [ ] Documentação de uso e solução de problemas
@@ -112,4 +116,7 @@ Legenda: `[ ]` pendente · `[x]` concluído · `[~]` bloqueado/aguardando ação
 - H.264 é o caminho principal em USB 2.0; raw só em resoluções pequenas.
 - Teto do S20 FE no Camera2: **1080p30** (120/240 fps só em sessão high-speed restrita).
 - v4l2loopback exige root (`pkexec`); script e `modprobe.d`.
+- Cada fonte salva na GUI vira uma câmera virtual `Camify (nome)` com `/dev/videoN`
+  automático; o módulo é recarregado com todos os rótulos ao iniciar uma fonte
+  cujo dispositivo ainda não existe no kernel.
 - Rust sem dependências externas no M1 para não depender de crates.io.

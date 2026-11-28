@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
 
 use crate::parse::{
-    parse_camera_modes_line, parse_cameras_line, parse_default_camera_line, parse_modes_line,
-    parse_stats, update_handshake, video_nr_from_path, Camera, Device, Handshake, Stats,
+    parse_camera_modes_line, parse_cameras_line, parse_default_camera_line,
+    parse_device_name_line, parse_modes_line, parse_stats, update_handshake, Camera, Device,
+    Handshake, Stats,
 };
 use crate::process::{self, DaemonConfig, Event};
+use crate::sources::{self, Source, SourceStore, Transport};
 
 const LOG_LIMIT: usize = 500;
 /// Porta TCP usada pelo app no modo Wi-Fi (constante do protocolo).
@@ -31,19 +33,12 @@ const YELLOW: Color32 = Color32::from_rgb(235, 193, 92);
 const ORANGE: Color32 = Color32::from_rgb(240, 155, 84);
 const RED: Color32 = Color32::from_rgb(245, 120, 120);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    Usb,
-    Wifi,
-}
-
-impl Transport {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Usb => "USB (AOA)",
-            Self::Wifi => "Wi-Fi (TCP)",
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    /// Lista das fontes salvas (tela inicial).
+    Sources,
+    /// Tela atual: configuração/status/log da fonte selecionada.
+    Config,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +61,7 @@ impl RunState {
             Self::Connected => "Conectado",
             Self::Reconnecting => "Reconectando",
             Self::Stopping => "Parando",
-            Self::Resetting => "Resetando v4l2…",
+            Self::Resetting => "Recriando fontes…",
         }
     }
 
@@ -119,6 +114,17 @@ pub struct CamifyApp {
     tx: Sender<Event>,
     rx: Receiver<Event>,
 
+    // Fontes persistentes (uma câmera virtual "Camify (nome)" por fonte).
+    store: SourceStore,
+    store_path: std::path::PathBuf,
+    screen: Screen,
+    draft: Option<Source>,
+    selected_id: Option<u64>,
+    active_id: Option<u64>,
+    source_name: String,
+    delete_confirm: Option<u64>,
+    save_status: Option<(String, Instant)>,
+
     // Transporte.
     transport: Transport,
     wifi_host: String,
@@ -138,8 +144,7 @@ pub struct CamifyApp {
     probe_default_camera: Option<String>,
     probe_modes: Vec<(String, Vec<String>)>,
 
-    // Configuração.
-    v4l2: String,
+    // Configuração de trabalho da fonte aberta.
     camera: String,
     mode: String,
     decoder: String,
@@ -188,11 +193,23 @@ impl CamifyApp {
         });
 
         let (tx, rx) = mpsc::channel();
+        let store_path = sources::config_path();
+        let store = sources::load(&store_path);
+        let source_count = store.sources.len();
         let mut app = Self {
             ctx,
             desktop_dir: process::desktop_dir(),
             tx,
             rx,
+            store,
+            store_path,
+            screen: Screen::Sources,
+            draft: None,
+            selected_id: None,
+            active_id: None,
+            source_name: String::new(),
+            delete_confirm: None,
+            save_status: None,
             transport: Transport::Usb,
             wifi_host: String::new(),
             wifi_probed_host: None,
@@ -206,7 +223,6 @@ impl CamifyApp {
             control_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
-            v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),
             decoder: "cpu".to_string(),
@@ -232,7 +248,15 @@ impl CamifyApp {
         };
 
         app.push_log(
-            "[gui] Camify Desktop pronto. Escolha o dispositivo e clique em Iniciar.",
+            "[gui] Camify Desktop pronto. Escolha uma fonte ou adicione um aparelho.",
+            LogKind::Info,
+        );
+        app.push_log(
+            format!(
+                "[gui] {} fonte(s) salva(s) em {}",
+                source_count,
+                app.store_path.display()
+            ),
             LogKind::Info,
         );
         app.push_log(
@@ -243,6 +267,412 @@ impl CamifyApp {
         app
     }
 
+    /// Fonte aberta na tela atual (rascunho novo ou fonte salva).
+    fn active_source(&self) -> Option<&Source> {
+        self.draft
+            .as_ref()
+            .or_else(|| self.selected_id.and_then(|id| self.store.source(id)))
+    }
+
+    fn active_label(&self) -> String {
+        self.active_source()
+            .map(Source::label)
+            .unwrap_or_else(|| "Nova fonte".to_string())
+    }
+
+    fn active_v4l2_path(&self) -> String {
+        self.active_source()
+            .map(Source::v4l2_path)
+            .unwrap_or_else(|| "/dev/video10".to_string())
+    }
+
+    /// Copia a fonte aberta para os campos de trabalho da tela.
+    ///
+    /// Não mexe em câmeras/modos/handshake: quem troca de fonte encerra a
+    /// sessão antes; quem reabre a fonte ativa preserva as capacidades do probe.
+    fn load_working_fields(&mut self, source: &Source) {
+        self.source_name = source.name.clone();
+        self.transport = source.transport;
+        self.wifi_host = source.host.clone();
+        self.selected_serial = source.serial.clone();
+        self.camera = source.camera.clone();
+        self.mode = source.mode.clone();
+        self.decoder = source.decoder.clone();
+        self.wifi_probed_host = None;
+        self.delete_confirm = None;
+        self.save_status = None;
+        self.last_error = None;
+    }
+
+    /// Copia os campos de trabalho para o rascunho ou para a fonte salva.
+    fn sync_working_fields(&mut self) {
+        let name = self.source_name.trim().to_string();
+        let transport = self.transport;
+        let host = self.wifi_host.trim().to_string();
+        let serial = self
+            .selected_serial
+            .as_ref()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let camera = self.camera.trim().to_string();
+        let mode = self.mode.trim().to_string();
+        let decoder = self.decoder.clone();
+
+        let target = if let Some(draft) = self.draft.as_mut() {
+            Some(draft)
+        } else {
+            self.selected_id.and_then(|id| self.store.source_mut(id))
+        };
+        if let Some(source) = target {
+            source.name = name;
+            source.transport = transport;
+            source.host = host;
+            source.serial = serial;
+            source.camera = camera;
+            source.mode = mode;
+            source.decoder = decoder;
+        }
+    }
+
+    /// Copia câmera/modo/decodificador para a fonte salva (persistência
+    /// automática dessas opções, sem validar nome/conexão).
+    fn sync_stream_fields(&mut self) {
+        let camera = self.camera.trim().to_string();
+        let mode = self.mode.trim().to_string();
+        let decoder = self.decoder.clone();
+        let target = if let Some(draft) = self.draft.as_mut() {
+            Some(draft)
+        } else {
+            self.selected_id.and_then(|id| self.store.source_mut(id))
+        };
+        if let Some(source) = target {
+            source.camera = camera;
+            source.mode = mode;
+            source.decoder = decoder;
+        }
+    }
+
+    fn persist_store(&mut self) {
+        match sources::save(&self.store_path, &self.store) {
+            Ok(()) => {}
+            Err(err) => {
+                let message = format!("não foi possível salvar as fontes: {err}");
+                self.last_error = Some(message.clone());
+                self.push_log(format!("[gui] {message}"), LogKind::Error);
+            }
+        }
+    }
+
+    /// Valida nome/conexão e persiste a fonte aberta.
+    ///
+    /// `explicit == true` mostra o resultado no log e nos avisos; o salvamento
+    /// automático (ao iniciar ou editar) é silencioso.
+    fn save_current_source(&mut self, explicit: bool) -> bool {
+        let editing = self.selected_id.filter(|_| self.draft.is_none());
+        let name = match sources::validate_name(&self.source_name, &self.store, editing) {
+            Ok(name) => name,
+            Err(err) => {
+                self.show_save_error(err);
+                return false;
+            }
+        };
+
+        let transport = self.transport;
+        let serial = self
+            .selected_serial
+            .as_ref()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let host = self.wifi_host.trim().to_string();
+        match transport {
+            Transport::Usb if serial.is_none() => {
+                self.show_save_error(
+                    "selecione um aparelho USB (ou use Atualizar para listar)".to_string(),
+                );
+                return false;
+            }
+            Transport::Wifi if host.is_empty() => {
+                self.show_save_error("informe o IP do aparelho no Wi-Fi".to_string());
+                return false;
+            }
+            _ => {}
+        }
+
+        let previous_label = self.active_label();
+        self.sync_working_fields();
+        if self.draft.is_some() {
+            if self.store.sources.len() >= sources::MAX_SOURCES {
+                self.show_save_error(format!(
+                    "limite de {} fontes atingido",
+                    sources::MAX_SOURCES
+                ));
+                return false;
+            }
+            let Some(mut draft) = self.draft.take() else {
+                return false;
+            };
+            draft.id = self.store.allocate_id();
+            draft.name = name.clone();
+            let id = draft.id;
+            let video_nr = draft.video_nr;
+            self.store.sources.push(draft);
+            self.selected_id = Some(id);
+            self.push_log(
+                format!(
+                    "[gui] fonte criada: Camify ({name}) em /dev/video{video_nr} ({})",
+                    transport.label()
+                ),
+                LogKind::Info,
+            );
+        } else if let Some(id) = self.selected_id {
+            let Some(source) = self.store.source_mut(id) else {
+                self.show_save_error("a fonte aberta não existe mais".to_string());
+                return false;
+            };
+            source.name = name.clone();
+            source.transport = transport;
+            source.host = host;
+            source.serial = serial;
+            source.camera = self.camera.trim().to_string();
+            source.mode = self.mode.trim().to_string();
+            source.decoder = self.decoder.clone();
+        } else {
+            return false;
+        }
+
+        self.persist_store();
+        let label = self.active_label();
+        if label != previous_label
+            && (self.child.is_some() || self.control.is_some())
+        {
+            self.push_log(
+                format!(
+                    "[gui] a fonte agora se chama {label}; o rótulo do v4l2 é \
+                     atualizado ao reiniciar a fonte."
+                ),
+                LogKind::Warn,
+            );
+        }
+        if explicit {
+            self.save_status = Some((format!("{label} salva"), Instant::now()));
+            self.last_error = None;
+            self.push_log(format!("[gui] {label} salva."), LogKind::Info);
+            if self.screen == Screen::Config
+                && self.child.is_none()
+                && self.control.is_none()
+                && !self.resetting
+            {
+                match self.transport {
+                    Transport::Usb => self.ensure_control(),
+                    Transport::Wifi if !self.control_ready => self.connect_wifi(),
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn show_save_error(&mut self, message: String) {
+        self.last_error = Some(message.clone());
+        self.save_status = None;
+        self.push_log(format!("[gui] {message}"), LogKind::Warn);
+    }
+
+    /// Encerra a sessão/controle da fonte anterior (troca de fonte).
+    fn stop_runtime(&mut self) {
+        if self.child.is_some() || self.control.is_some() {
+            self.push_log(
+                "[gui] encerrando a fonte anterior antes de abrir outra…",
+                LogKind::Info,
+            );
+            self.shutdown_all();
+        }
+        self.active_id = None;
+        self.state = RunState::Stopped;
+        self.stop_deadline = None;
+        self.pending_start = None;
+        self.pending_restart = None;
+        self.wifi_probed_host = None;
+        self.clear_capabilities();
+    }
+
+    /// Abre a tela atual (config/status/log) para uma fonte salva.
+    fn open_source(&mut self, id: u64) {
+        if self.resetting {
+            self.push_log(
+                "[gui] aguarde o reset do v4l2 terminar para trocar de fonte.",
+                LogKind::Warn,
+            );
+            return;
+        }
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
+        let runtime_live = self.active_id == Some(id)
+            && (self.control.is_some() || self.child.is_some());
+        if !runtime_live {
+            self.stop_runtime();
+        }
+        self.selected_id = Some(id);
+        self.draft = None;
+        self.screen = Screen::Config;
+        self.load_working_fields(&source);
+        // Deixa o primeiro resultado da listagem definir o aparelho efetivo:
+        // evita confundir a abertura da fonte com uma troca física e descartar
+        // a câmera/modo salvos.
+        self.known_serial = None;
+        self.push_log(
+            format!(
+                "[gui] fonte aberta: {} — {} — {}",
+                source.label(),
+                source.connection(),
+                source.v4l2_path()
+            ),
+            LogKind::Info,
+        );
+
+        if runtime_live {
+            return;
+        }
+        match self.transport {
+            Transport::Usb => {
+                if let Some(serial) = self.selected_serial.as_ref() {
+                    if !self.devices.is_empty()
+                        && !self.devices.iter().any(|device| &device.serial == serial)
+                    {
+                        self.push_log(
+                            format!(
+                                "[gui] o aparelho {serial} da fonte não está conectado; \
+                                 conecte o cabo e clique em Atualizar."
+                            ),
+                            LogKind::Warn,
+                        );
+                    }
+                }
+                // A lista de USB decide o controle; o refresh também relista
+                // um aparelho que tenha ficado em AOA. O `ensure_control` roda
+                // quando o resultado chega, sem disputar o `--reset-usb`.
+                self.refresh_devices();
+            }
+            Transport::Wifi => self.connect_wifi(),
+        }
+    }
+
+    /// Abre a tela atual em modo de criação de fonte.
+    fn new_source(&mut self) {
+        if self.resetting {
+            self.push_log(
+                "[gui] aguarde o reset do v4l2 terminar para adicionar uma fonte.",
+                LogKind::Warn,
+            );
+            return;
+        }
+        self.stop_runtime();
+        self.selected_id = None;
+
+        let selected_ready = self.selected_serial.as_ref().filter(|serial| {
+            self.devices
+                .iter()
+                .any(|device| device.ready() && &device.serial == *serial)
+        });
+        let serial = selected_ready
+            .cloned()
+            .or_else(|| {
+                self.devices
+                    .iter()
+                    .find(|device| device.ready())
+                    .map(|device| device.serial.clone())
+            })
+            .or_else(|| self.store.known_usb.first().map(|entry| entry.serial.clone()));
+        let host = self
+            .store
+            .known_wifi
+            .first()
+            .map(|entry| entry.host.clone())
+            .unwrap_or_default();
+        let transport = if serial.is_some() {
+            Transport::Usb
+        } else if !host.is_empty() {
+            Transport::Wifi
+        } else {
+            Transport::Usb
+        };
+
+        let draft = Source {
+            id: 0,
+            name: String::new(),
+            transport,
+            serial: if transport == Transport::Usb { serial } else { None },
+            host: if transport == Transport::Wifi { host } else { String::new() },
+            camera: String::new(),
+            mode: String::new(),
+            decoder: "cpu".to_string(),
+            video_nr: self.store.allocate_video_nr(),
+        };
+        self.load_working_fields(&draft);
+        self.draft = Some(draft);
+        self.screen = Screen::Config;
+        self.push_log(
+            "[gui] nova fonte: defina o nome e a conexão; o caminho v4l2 é automático.",
+            LogKind::Info,
+        );
+
+        if self.transport == Transport::Usb {
+            self.known_serial = self.effective_serial();
+            if self.known_serial.is_some() {
+                self.ensure_control();
+            }
+        }
+    }
+
+    /// Volta para a lista de fontes.
+    ///
+    /// O stream continua rodando em segundo plano; um controle AOA aberto sem
+    /// transmissão é encerrado para devolver o aparelho ao MTP.
+    fn back_to_sources(&mut self) {
+        if self.draft.is_some() {
+            self.push_log("[gui] rascunho de fonte descartado.", LogKind::Info);
+            self.draft = None;
+        }
+        self.screen = Screen::Sources;
+        self.delete_confirm = None;
+        self.save_status = None;
+        if self.child.is_none() && self.control.is_some() {
+            self.disconnect_control();
+        }
+        self.selected_id = None;
+    }
+
+    /// Remove uma fonte (encerrando a sessão, se for a ativa).
+    fn delete_source(&mut self, id: u64) {
+        if self.resetting {
+            return;
+        }
+        let Some(source) = self.store.source(id).cloned() else {
+            return;
+        };
+        if self.active_id == Some(id) {
+            self.stop_runtime();
+        }
+        self.store.sources.retain(|entry| entry.id != id);
+        self.persist_store();
+        if self.selected_id == Some(id) {
+            self.selected_id = None;
+            self.screen = Screen::Sources;
+            self.draft = None;
+        }
+        self.delete_confirm = None;
+        self.push_log(
+            format!(
+                "[gui] fonte removida: {} ({}); o /dev/video{} fica livre para outra fonte.",
+                source.label(),
+                source.connection(),
+                source.video_nr
+            ),
+            LogKind::Info,
+        );
+    }
+
     fn refresh_devices(&mut self) {
         if self.refreshing_devices || self.resetting || self.transport != Transport::Usb {
             return;
@@ -250,9 +680,10 @@ impl CamifyApp {
         self.refreshing_devices = true;
         self.devices_error = None;
         self.push_log("[gui] consultando dispositivos USB (AOA)…", LogKind::Info);
-        // Sem daemon ativo, libera um aparelho que possa ter ficado em AOA
-        // após um probe interrompido. Com stream ativo, não mexe no USB.
-        let reset_aoa = self.child.is_none();
+        // Sem daemon/controle ativo, libera um aparelho que possa ter ficado
+        // em AOA após um probe interrompido. Nunca mexe no USB com stream ou
+        // controle vivo.
+        let reset_aoa = self.child.is_none() && self.control.is_none();
         process::refresh_devices(
             self.daemon_path.trim().to_string(),
             reset_aoa,
@@ -281,7 +712,8 @@ impl CamifyApp {
             binary: self.daemon_path.trim().to_string(),
             serial,
             host,
-            v4l2: self.v4l2.trim().to_string(),
+            // O caminho v4l2 é sempre automático: vem da fonte aberta.
+            v4l2: self.active_v4l2_path(),
             camera: Some(self.camera.trim().to_string()).filter(|value| !value.is_empty()),
             mode: Some(self.mode.trim().to_string()).filter(|value| !value.is_empty()),
             decoder: self.decoder.clone(),
@@ -290,16 +722,25 @@ impl CamifyApp {
         }
     }
 
-    /// Serial que o daemon usaria agora: o selecionado, se pronto, ou o
-    /// primeiro aparelho pronto (comportamento "Automático").
+    /// Serial que o daemon usaria agora.
+    ///
+    /// Uma fonte salva aponta para um serial específico: se ele não estiver
+    /// pronto (desconectado), não troca sozinho para outro aparelho — isso
+    /// quebraria a conexão lembrada. Só o modo "Automático" (serial `None`)
+    /// cai no primeiro aparelho pronto.
     fn effective_serial(&self) -> Option<String> {
         let ready = self.devices.iter().filter(|device| device.ready());
         if let Some(serial) = self.selected_serial.as_ref() {
-            if ready.clone().any(|device| &device.serial == serial) {
-                return Some(serial.clone());
-            }
+            let found = ready
+                .filter(|device| &device.serial == serial)
+                .map(|device| device.serial.clone())
+                .next();
+            return found;
         }
-        ready.map(|device| device.serial.clone()).next()
+        self.devices
+            .iter()
+            .find(|device| device.ready())
+            .map(|device| device.serial.clone())
     }
 
     /// Registra o aparelho efetivo atual e, se mudou, invalida o estado
@@ -315,6 +756,13 @@ impl CamifyApp {
         };
         let previous = self.known_serial.replace(current.clone());
         if previous.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        if previous.is_none() {
+            // Primeira observação desta tela/fonte: não confunde a abertura
+            // de uma fonte salva com uma troca de aparelho. As configurações
+            // carregadas do disco continuam valendo.
+            self.ensure_control();
             return;
         }
         self.on_device_changed(previous, current);
@@ -423,7 +871,9 @@ impl CamifyApp {
 
     /// Sobe o controle AOA persistente do aparelho efetivo.
     fn ensure_control(&mut self) {
-        if self.transport != Transport::Usb
+        if self.screen != Screen::Config
+            || (self.selected_id.is_none() && self.draft.is_none())
+            || self.transport != Transport::Usb
             || self.control.is_some()
             || self.child.is_some()
             || self.resetting
@@ -438,7 +888,7 @@ impl CamifyApp {
             .or_else(|| self.selected_serial.clone());
         let Some(serial) = serial else {
             self.push_log(
-                "[gui] nenhum aparelho USB para conectar (use Atualizar).",
+                "[gui] aparelho USB da fonte não encontrado; conecte o cabo e clique em Atualizar.",
                 LogKind::Warn,
             );
             return;
@@ -450,6 +900,7 @@ impl CamifyApp {
         self.probe_default_camera = None;
         self.control_ready = false;
         self.control_serial = Some(serial.clone());
+        self.active_id = self.selected_id;
         self.state = RunState::Starting;
         self.last_error = None;
         self.push_log(
@@ -475,6 +926,7 @@ impl CamifyApp {
             Err(err) => {
                 self.state = RunState::Stopped;
                 self.control_serial = None;
+                self.active_id = None;
                 self.last_error = Some(format!("falha ao iniciar o controle: {err}"));
                 self.push_log(format!("[gui] falha ao iniciar o controle: {err}"), LogKind::Error);
             }
@@ -514,6 +966,7 @@ impl CamifyApp {
         }
         self.control_ready = false;
         self.control_serial = None;
+        self.active_id = None;
         self.state = RunState::Stopped;
         self.cameras.clear();
         self.modes.clear();
@@ -536,12 +989,18 @@ impl CamifyApp {
 
     /// Descarta câmeras/modos/handshake do aparelho anterior.
     fn clear_capabilities(&mut self) {
+        self.clear_probe();
+        self.camera.clear();
+        self.mode.clear();
+    }
+
+    /// Descarta só as capacidades do probe, preservando a câmera/modo
+    /// escolhidos (configurações salvas da fonte).
+    fn clear_probe(&mut self) {
         self.cameras.clear();
         self.modes.clear();
         self.probe_modes.clear();
         self.probe_default_camera = None;
-        self.camera.clear();
-        self.mode.clear();
         self.handshake.clear();
         self.stats = Stats::default();
         self.stats_at = None;
@@ -574,7 +1033,8 @@ impl CamifyApp {
         self.control_ready = false;
         self.control_serial = None;
         self.wifi_probed_host = None;
-        self.clear_capabilities();
+        self.active_id = None;
+        self.clear_probe();
         self.state = RunState::Stopped;
         self.push_log("[gui] Wi-Fi desconectado.", LogKind::Info);
     }
@@ -594,8 +1054,13 @@ impl CamifyApp {
             self.push_log("[gui] IP do aparelho vazio; digite o IP mostrado no celular.", LogKind::Error);
             return;
         }
+        if self.daemon_path.trim().is_empty() {
+            self.last_error = Some("caminho do camifyd vazio".to_string());
+            self.push_log("[gui] caminho do camifyd vazio; preencha em Executáveis.", LogKind::Error);
+            return;
+        }
 
-        self.clear_capabilities();
+        self.clear_probe();
         self.control_ready = false;
         self.control_serial = None;
         self.wifi_probed_host = None;
@@ -624,6 +1089,7 @@ impl CamifyApp {
             }
             Err(err) => {
                 self.state = RunState::Stopped;
+                self.active_id = None;
                 self.last_error = Some(format!("falha ao iniciar o probe Wi-Fi: {err}"));
                 self.push_log(
                     format!("[gui] falha ao iniciar o probe Wi-Fi: {err}"),
@@ -655,8 +1121,13 @@ impl CamifyApp {
                 self.refresh_devices();
             }
             Transport::Wifi => {
+                if self.wifi_host.trim().is_empty() {
+                    if let Some(entry) = self.store.known_wifi.first() {
+                        self.wifi_host = entry.host.clone();
+                    }
+                }
                 self.push_log(
-                    "[gui] transporte Wi-Fi selecionado; digite o IP mostrado no app \
+                    "[gui] transporte Wi-Fi selecionado; confira o IP mostrado no app \
                      e clique em Conectar.",
                     LogKind::Info,
                 );
@@ -673,7 +1144,8 @@ impl CamifyApp {
         self.control_ready = false;
         self.control_serial = None;
         self.wifi_probed_host = None;
-        self.clear_capabilities();
+        self.active_id = None;
+        self.clear_probe();
         if self.state == RunState::Ready {
             self.state = RunState::Stopped;
         }
@@ -682,6 +1154,14 @@ impl CamifyApp {
     /// Linha do `camifyd --control` (AOA) ou do `--probe --host` (Wi-Fi):
     /// capacidades e estado do link.
     fn on_control_line(&mut self, text: &str, stderr: bool) {
+        if let Some(model) = parse_device_name_line(text) {
+            if self.transport == Transport::Wifi {
+                let host = self.wifi_host.trim().to_string();
+                if self.store.remember_wifi(&host, &model) {
+                    self.persist_store();
+                }
+            }
+        }
         if let Some(cameras) = parse_cameras_line(text) {
             if self.cameras != cameras {
                 let names = cameras
@@ -713,6 +1193,7 @@ impl CamifyApp {
         let trimmed = text.trim();
         if trimmed.contains("controle pronto") {
             self.control_ready = true;
+            self.active_id = self.selected_id;
             if self.state == RunState::Starting {
                 self.state = RunState::Ready;
             }
@@ -747,14 +1228,23 @@ impl CamifyApp {
         if self.child.is_some() || self.resetting {
             return;
         }
+        if self.active_source().is_none() {
+            self.push_log("[gui] abra ou crie uma fonte antes de iniciar.", LogKind::Warn);
+            return;
+        }
+        // Iniciar também persiste as configurações atuais da fonte.
+        if !self.save_current_source(false) {
+            return;
+        }
         if !self.control_ready {
             self.push_log(
                 match self.transport {
                     Transport::Usb => {
-                        "[gui] controle AOA ainda não está pronto; aguarde ou clique em Conectar."
+                        "[gui] controle AOA ainda não está pronto; aguarde a conexão \
+                         (ou clique em Conectar)."
                     }
                     Transport::Wifi => {
-                        "[gui] Wi-Fi ainda não consultado; digite o IP e clique em Conectar."
+                        "[gui] Wi-Fi ainda não consultado; confira o IP e clique em Conectar."
                     }
                 },
                 LogKind::Warn,
@@ -764,6 +1254,22 @@ impl CamifyApp {
         // Um novo Start do usuário rearma o reset automático do v4l2.
         self.auto_reset_used = false;
         let config = self.current_config();
+
+        // O caminho v4l2 é sempre automático: antes de abrir a sessão,
+        // garante que o módulo tem um /dev/videoN com o rótulo de cada fonte.
+        if !sources::module_ready(&self.store.sources) {
+            self.push_log(
+                format!(
+                    "[gui] preparando {} ({} fonte(s)); um pkexec pode pedir autorização…",
+                    self.active_label(),
+                    self.store.sources.len()
+                ),
+                LogKind::Info,
+            );
+            self.begin_reset(Some(config), false);
+            return;
+        }
+
         self.start_with_config(config);
     }
 
@@ -777,8 +1283,9 @@ impl CamifyApp {
         }
 
         if config.v4l2.is_empty() {
-            self.last_error = Some("informe o caminho v4l2 (ex.: /dev/video10)".to_string());
-            self.push_log("[gui] caminho v4l2 vazio", LogKind::Error);
+            self.last_error =
+                Some("o caminho v4l2 automático da fonte ficou vazio".to_string());
+            self.push_log("[gui] caminho v4l2 automático vazio", LogKind::Error);
             return;
         }
 
@@ -811,6 +1318,7 @@ impl CamifyApp {
                 let pid = child.id();
                 self.child = Some(child);
                 self.last_config = Some(config);
+                self.active_id = self.selected_id;
                 self.state = RunState::Starting;
                 self.stop_deadline = None;
                 self.last_error = None;
@@ -857,9 +1365,11 @@ impl CamifyApp {
 
     /// Para o daemon/viewer e recarrega o módulo v4l2loopback via pkexec.
     ///
-    /// `automatic == true` só é aceito uma vez por Start e exige um daemon
-    /// da própria GUI em execução.
-    fn begin_reset(&mut self, automatic: bool) {
+    /// `restart` é a configuração que volta a rodar quando o módulo estiver
+    /// pronto (pré-Start, troca de nome/rótulo ou reset manual com stream
+    /// ativo). `automatic == true` só é aceito uma vez por Start e exige um
+    /// daemon da própria GUI em execução.
+    fn begin_reset(&mut self, restart: Option<DaemonConfig>, automatic: bool) {
         if self.resetting {
             return;
         }
@@ -870,36 +1380,36 @@ impl CamifyApp {
         let was_running = self.child.is_some()
             && self.stop_deadline.is_none()
             && self.state != RunState::Stopping;
-        let config = if was_running {
-            Some(
-                self.last_config
-                    .clone()
-                    .unwrap_or_else(|| self.current_config()),
-            )
-        } else {
-            None
-        };
-
-        let v4l2 = config
-            .as_ref()
-            .map(|config| config.v4l2.clone())
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| self.v4l2.trim().to_string());
-        let video_nr = video_nr_from_path(&v4l2);
+        let pending = restart.or_else(|| {
+            if was_running {
+                Some(
+                    self.last_config
+                        .clone()
+                        .unwrap_or_else(|| self.current_config()),
+                )
+            } else {
+                None
+            }
+        });
 
         if automatic {
             self.push_log(
                 "[gui] VIDIOC_S_FMT falhou; reset automático do v4l2 (uma vez por Start).",
                 LogKind::Warn,
             );
+        } else if pending.is_some() && was_running {
+            self.push_log(
+                "[gui] reset do v4l2 solicitado; a fonte é reiniciada depois.",
+                LogKind::Info,
+            );
         } else {
-            self.push_log("[gui] reset manual do v4l2 solicitado.", LogKind::Info);
+            self.push_log("[gui] preparando as câmeras virtuais (v4l2)…", LogKind::Info);
         }
 
         // Qualquer reset consome a tentativa automática desta execução.
         self.auto_reset_used = true;
         self.pending_start = None;
-        self.pending_restart = config;
+        self.pending_restart = pending;
         self.stop_deadline = None;
         self.resetting = true;
         self.state = RunState::Resetting;
@@ -942,12 +1452,27 @@ impl CamifyApp {
             );
         }
 
+        let devices = self
+            .store
+            .sources
+            .iter()
+            .map(|source| format!("{}={}", source.label(), source.v4l2_path()))
+            .collect::<Vec<_>>()
+            .join(", ");
         self.push_log(
-            format!("[gui] reset v4l2: video_nr={video_nr}; aguardando o pkexec…"),
+            format!(
+                "[gui] reset v4l2: {}; aguardando o pkexec…",
+                if devices.is_empty() {
+                    "Camify=/dev/video10 (sem fontes)".to_string()
+                } else {
+                    devices
+                }
+            ),
             LogKind::Info,
         );
 
-        process::reset_v4l2_async(video_nr, daemon, viewer, self.tx.clone(), self.ctx.clone());
+        let script = sources::v4l2_module_script(&self.store.sources);
+        process::reset_v4l2_async(script, daemon, viewer, self.tx.clone(), self.ctx.clone());
     }
 
     fn maybe_auto_reset(&mut self, text: &str) {
@@ -960,7 +1485,7 @@ impl CamifyApp {
             return;
         }
         if is_s_fmt_error(text) {
-            self.begin_reset(true);
+            self.begin_reset(None, true);
         }
     }
 
@@ -1005,11 +1530,16 @@ impl CamifyApp {
             return;
         }
         self.push_log(
-            format!("[gui] abrindo viewer: {}", self.viewer_path.trim()),
+            format!(
+                "[gui] abrindo viewer: {} {}",
+                self.viewer_path.trim(),
+                self.active_v4l2_path()
+            ),
             LogKind::Info,
         );
         match process::spawn_viewer(
             &self.viewer_path,
+            &self.active_v4l2_path(),
             &self.desktop_dir,
             self.tx.clone(),
             self.ctx.clone(),
@@ -1056,21 +1586,24 @@ impl CamifyApp {
                             let count = devices.len();
                             let changed = self.devices != devices;
                             // Lista vazia = aparelho momentaneamente em AOA;
-                            // preserva o serial selecionado. Só troca se um
-                            // aparelho realmente sumiu da lista não vazia.
-                            if !devices.is_empty()
-                                && self
-                                    .selected_serial
-                                    .as_ref()
-                                    .map(|serial| !devices.iter().any(|d| &d.serial == serial))
-                                    .unwrap_or(true)
-                            {
+                            // preserva o serial selecionado. Uma fonte salva
+                            // mantém o serial lembrado mesmo desconectado.
+                            if self.selected_serial.is_none() && !devices.is_empty() {
                                 self.selected_serial = devices
                                     .iter()
                                     .find(|device| device.ready())
                                     .map(|device| device.serial.clone());
                             }
                             self.devices = devices;
+                            let mut learned = false;
+                            for device in &self.devices {
+                                if self.store.remember_usb(&device.serial, &device.model) {
+                                    learned = true;
+                                }
+                            }
+                            if learned {
+                                self.persist_store();
+                            }
                             self.devices_error = None;
                             if changed {
                                 if count == 0 {
@@ -1275,6 +1808,9 @@ impl CamifyApp {
             // Com o controle persistente, o USB continua em AOA; sem ele,
             // libera um AOA residual e relista o aparelho. No Wi-Fi não há
             // USB envolvido.
+            if self.control.is_none() {
+                self.active_id = None;
+            }
             if self.control.is_none() && self.transport == Transport::Usb {
                 self.refresh_devices();
             }
@@ -1290,6 +1826,7 @@ impl CamifyApp {
             self.control.take();
             self.control_ready = false;
             self.control_serial = None;
+            self.active_id = None;
             if let Some(mut session) = self.child.take() {
                 let _ = process::send_sigterm(session.id());
                 shutdown_child(&mut session, 3);
@@ -1324,6 +1861,7 @@ impl CamifyApp {
                     );
                 } else {
                     self.state = RunState::Stopped;
+                    self.active_id = None;
                     self.last_error = Some(format!(
                         "probe Wi-Fi falhou (código {code}); veja o log"
                     ));
@@ -1399,6 +1937,14 @@ impl CamifyApp {
 
     /// Encerra a sessão e o controle AOA (o controle reseta o USB ao sair).
     fn shutdown_all(&mut self) {
+        if self.draft.is_none() && self.selected_id.is_some() {
+            if let Err(err) = sources::save(&self.store_path, &self.store) {
+                self.push_log(
+                    format!("[gui] não foi possível salvar as fontes ao sair: {err}"),
+                    LogKind::Warn,
+                );
+            }
+        }
         self.shutdown_daemon_blocking();
         if let Some(mut control) = self.control.take() {
             let pid = control.id();
@@ -1409,20 +1955,46 @@ impl CamifyApp {
         self.control_serial = None;
     }
 
-    fn header_ui(&self, ui: &mut egui::Ui) {
+    fn header_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Camify Desktop")
-                    .size(25.0)
-                    .strong()
-                    .color(Color32::from_rgb(235, 238, 242)),
-            );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("webcam Android via USB (AOA) ou Wi-Fi")
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            if self.screen == Screen::Config {
+                let back = ui
+                    .button(RichText::new("← Fontes").size(13.0))
+                    .on_hover_text("Volta à lista de fontes; o stream continua se estiver ativo.");
+                if back.clicked() {
+                    self.back_to_sources();
+                }
+                ui.add_space(4.0);
+                let title = if self.draft.is_some() {
+                    "Nova fonte".to_string()
+                } else {
+                    self.active_label()
+                };
+                ui.label(
+                    RichText::new(title)
+                        .size(22.0)
+                        .strong()
+                        .color(Color32::from_rgb(235, 238, 242)),
+                );
+                ui.label(
+                    RichText::new(format!("{} • {}", self.active_v4l2_path(), self.transport.label()))
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Camify Desktop")
+                        .size(25.0)
+                        .strong()
+                        .color(Color32::from_rgb(235, 238, 242)),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("câmeras virtuais por aparelho — USB (AOA) ou Wi-Fi")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, color) = (self.state.label(), self.state.color());
@@ -1448,10 +2020,132 @@ impl CamifyApp {
     }
 
     fn config_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Configuração").size(17.0).strong());
-        ui.add_space(4.0);
+        let is_draft = self.draft.is_some();
+        if is_draft {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(30, 38, 32))
+                .stroke(egui::Stroke::new(1.0_f32, GREEN.linear_multiply(0.5)))
+                .rounding(egui::Rounding::same(8.0))
+                .inner_margin(egui::Margin::same(9.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Nova fonte")
+                            .strong()
+                            .color(GREEN),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Escolha o nome e a conexão; ao salvar, a câmera virtual \
+                             \"Camify (nome)\" é criada automaticamente.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+            ui.add_space(4.0);
+        }
 
-        ui.label(RichText::new("Conexão").size(12.0).color(MUTED));
+        ui.label(RichText::new("Fonte").size(17.0).strong());
+        ui.add_space(2.0);
+        ui.label(RichText::new("Nome").size(12.0).color(MUTED));
+        let name_edit = ui.add(
+            egui::TextEdit::singleline(&mut self.source_name)
+                .desired_width(f32::INFINITY)
+                .hint_text("ex.: Sala"),
+        );
+        if name_edit.changed() {
+            self.save_status = None;
+        }
+        let preview_name = self.source_name.trim();
+        let label = if preview_name.is_empty() {
+            "Camify".to_string()
+        } else {
+            format!("Camify ({preview_name})")
+        };
+        let video_nr = self
+            .active_source()
+            .map(|source| source.video_nr)
+            .unwrap_or(sources::FIRST_VIDEO_NR);
+        ui.label(
+            RichText::new(format!(
+                "câmera virtual: {label} — /dev/video{video_nr} (automático)"
+            ))
+            .size(10.5)
+            .color(ACCENT),
+        );
+
+        let mut save_now = false;
+        let mut delete_now = false;
+        let mut cancel_delete = false;
+        ui.horizontal(|ui| {
+            let button = egui::Button::new(RichText::new("Salvar fonte").strong())
+                .fill(Color32::from_rgb(38, 92, 62))
+                .min_size(egui::vec2(112.0, 28.0));
+            if ui
+                .add(button)
+                .on_hover_text(
+                    "Lembra o nome, a conexão e a câmera/modo/decodificador atuais.",
+                )
+                .clicked()
+            {
+                save_now = true;
+            }
+            if is_draft {
+                if ui
+                    .button("Voltar")
+                    .on_hover_text("Descarta esta nova fonte.")
+                    .clicked()
+                {
+                    cancel_delete = true;
+                }
+            } else if self.delete_confirm == self.selected_id {
+                let button = egui::Button::new(RichText::new("Confirmar remoção").strong())
+                    .fill(Color32::from_rgb(104, 43, 43))
+                    .min_size(egui::vec2(150.0, 28.0));
+                if ui.add(button).clicked() {
+                    delete_now = true;
+                }
+                if ui.button("Cancelar").clicked() {
+                    cancel_delete = true;
+                }
+            } else {
+                let button = egui::Button::new("Remover")
+                    .fill(Color32::from_rgb(72, 40, 40))
+                    .min_size(egui::vec2(80.0, 28.0));
+                if ui
+                    .add(button)
+                    .on_hover_text("Remove a fonte e encerra a sessão, se estiver ativa.")
+                    .clicked()
+                {
+                    self.delete_confirm = self.selected_id;
+                }
+            }
+            if let Some((message, at)) = self.save_status.as_ref() {
+                if at.elapsed() < Duration::from_secs(6) {
+                    ui.label(RichText::new(message).size(11.0).color(GREEN));
+                }
+            }
+        });
+        if save_now {
+            self.save_current_source(true);
+        }
+        if delete_now {
+            if let Some(id) = self.selected_id {
+                self.delete_source(id);
+                return;
+            }
+        }
+        if cancel_delete {
+            if is_draft {
+                self.back_to_sources();
+                return;
+            }
+            self.delete_confirm = None;
+        }
+
+        ui.add_space(6.0);
+        ui.label(RichText::new("Conexão").size(17.0).strong());
+        ui.add_space(2.0);
         let connection_locked =
             self.control.is_some() || self.child.is_some() || self.resetting;
         let mut transport_changed = false;
@@ -1476,7 +2170,7 @@ impl CamifyApp {
         });
         if connection_locked {
             ui.label(
-                RichText::new("transporte bloqueado durante a conexão/sessão; use Desconectar")
+                RichText::new("conexão bloqueada durante a sessão; use Desconectar para editar")
                     .size(10.5)
                     .color(MUTED),
             );
@@ -1492,25 +2186,36 @@ impl CamifyApp {
             Transport::Usb => {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Dispositivo USB").size(12.0).color(MUTED));
-                let selected_text = match self.selected_serial.as_ref() {
-                    Some(serial) => self
+                let mut choices = vec![(
+                    None,
+                    "Automático (primeiro dispositivo)".to_string(),
+                )];
+                for device in &self.devices {
+                    choices.push((Some(device.serial.clone()), device.label()));
+                }
+                for known in &self.store.known_usb {
+                    if self
                         .devices
                         .iter()
-                        .find(|device| &device.serial == serial)
-                        .map(Device::label)
+                        .any(|device| device.serial == known.serial)
+                    {
+                        continue;
+                    }
+                    let label = if known.model.trim().is_empty() {
+                        format!("{} — desconectado", known.serial)
+                    } else {
+                        format!("{} — {} (desconectado)", known.model, known.serial)
+                    };
+                    choices.push((Some(known.serial.clone()), label));
+                }
+                let selected_text = match self.selected_serial.as_ref() {
+                    Some(serial) => choices
+                        .iter()
+                        .find(|(value, _)| value.as_ref() == Some(serial))
+                        .map(|(_, label)| label.clone())
                         .unwrap_or_else(|| serial.clone()),
                     None => "Automático (primeiro dispositivo)".to_string(),
                 };
-                let choices = std::iter::once((
-                    None,
-                    "Automático (primeiro dispositivo)".to_string(),
-                ))
-                .chain(
-                    self.devices
-                        .iter()
-                        .map(|device| (Some(device.serial.clone()), device.label())),
-                )
-                .collect::<Vec<_>>();
 
                 ui.add_enabled_ui(!connection_locked, |ui| {
                     egui::ComboBox::from_id_salt("device_combo")
@@ -1598,6 +2303,41 @@ impl CamifyApp {
                     .color(MUTED),
                 );
 
+                if !self.store.known_wifi.is_empty() {
+                    let known = self.store.known_wifi.clone();
+                    ui.add_enabled_ui(!connection_locked, |ui| {
+                        egui::ComboBox::from_id_salt("wifi_known_combo")
+                            .width(ui.available_width())
+                            .selected_text(if self.wifi_host.trim().is_empty() {
+                                "Aparelhos já conectados…".to_string()
+                            } else {
+                                self.wifi_host.trim().to_string()
+                            })
+                            .show_ui(ui, |ui| {
+                                for entry in &known {
+                                    let label = if entry.model.trim().is_empty() {
+                                        entry.host.clone()
+                                    } else {
+                                        format!("{} — {}", entry.model, entry.host)
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            self.wifi_host.trim() == entry.host,
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        if self.wifi_host.trim() != entry.host {
+                                            self.wifi_host = entry.host.clone();
+                                            host_changed = true;
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                    });
+                }
+
                 ui.horizontal(|ui| {
                     let label = if self.control_ready {
                         "Reconectar"
@@ -1672,13 +2412,6 @@ impl CamifyApp {
         }
 
         ui.add_space(6.0);
-        ui.label(RichText::new("Caminho v4l2").size(12.0).color(MUTED));
-        ui.add(
-            egui::TextEdit::singleline(&mut self.v4l2)
-                .desired_width(f32::INFINITY)
-                .hint_text("/dev/video10"),
-        );
-
         ui.label(RichText::new("Câmera").size(12.0).color(MUTED));
         let selected_camera = if self.camera.trim().is_empty() {
             "Automático (frontal/padrão)".to_string()
@@ -1974,13 +2707,13 @@ impl CamifyApp {
             if ui.add_enabled(can_stop, button).clicked() {
                 stop = true;
             }
-            let button = egui::Button::new(RichText::new("Reset v4l2").strong())
+            let button = egui::Button::new(RichText::new("Recriar fontes").strong())
                 .fill(Color32::from_rgb(88, 68, 30))
-                .min_size(egui::vec2(108.0, 34.0));
+                .min_size(egui::vec2(118.0, 34.0));
             let response = ui.add_enabled(can_reset, button);
             let response = response.on_hover_text(
-                "Recarrega o módulo v4l2loopback via pkexec.\n\
-                 Pode pedir autorização no desktop.\n\
+                "Recarrega o módulo v4l2loopback via pkexec com um /dev/videoN\n\
+                 para cada fonte salva (rótulo \"Camify (nome)\").\n\
                  Se o daemon estiver rodando, ele é reiniciado após o reset.",
             );
             if response.clicked() {
@@ -1992,7 +2725,7 @@ impl CamifyApp {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(
-                    RichText::new("Resetando v4l2… pkexec pode pedir autorização")
+                    RichText::new("Recriando as câmeras v4l2… pkexec pode pedir autorização")
                         .size(11.5)
                         .color(ORANGE),
                 );
@@ -2016,7 +2749,216 @@ impl CamifyApp {
             self.stop_daemon();
         }
         if reset {
-            self.begin_reset(false);
+            self.begin_reset(None, false);
+        }
+
+        // Camera/modo/decodificador fazem parte das configurações da fonte:
+        // persiste sem exigir um novo clique em Salvar.
+        if camera_changed || mode_changed || decoder_changed {
+            self.sync_stream_fields();
+            if self.draft.is_none() {
+                self.persist_store();
+            }
+        }
+    }
+
+    fn sources_ui(&mut self, ui: &mut egui::Ui) {
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Fontes de vídeo").size(21.0).strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} salva(s) • aparelho lembrado: {} USB, {} Wi-Fi",
+                    self.store.sources.len(),
+                    self.store.known_usb.len(),
+                    self.store.known_wifi.len()
+                ))
+                .size(11.0)
+                .color(MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = egui::Button::new(RichText::new("＋ Adicionar aparelho").strong())
+                    .fill(Color32::from_rgb(38, 92, 62))
+                    .min_size(egui::vec2(170.0, 32.0));
+                if ui
+                    .add(button)
+                    .on_hover_text(
+                        "Lembra um aparelho já conectado e cria a câmera virtual \
+                         \"Camify (nome)\" com as configurações atuais.",
+                    )
+                    .clicked()
+                {
+                    add = true;
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Selecione uma fonte para abrir a tela de configuração/status. \
+                 Cada fonte aparece para OBS/Chrome/Zoom como \"Camify (nome)\"; \
+                 o /dev/videoN é atribuído automaticamente.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+        ui.add_space(10.0);
+        if add {
+            self.new_source();
+            return;
+        }
+
+        if self.store.sources.is_empty() {
+            egui::Frame::none()
+                .fill(CARD_BG)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .rounding(egui::Rounding::same(10.0))
+                .inner_margin(egui::Margin::same(18.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Nenhuma fonte ainda")
+                            .size(16.0)
+                            .strong()
+                            .color(Color32::from_rgb(220, 226, 234)),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Conecte um aparelho por USB (AOA) ou informe o IP no Wi-Fi \
+                             e clique em Adicionar aparelho. Ele fica lembrado para as \
+                             próximas execuções.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                });
+            return;
+        }
+
+        let mut open = None;
+        let mut remove = None;
+        let mut confirm = None;
+        let mut cancel = false;
+        for source in self.store.sources.clone() {
+            let active = self.active_id == Some(source.id);
+            egui::Frame::none()
+                .fill(CARD_BG)
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if active { GREEN.linear_multiply(0.7) } else { BORDER },
+                ))
+                .rounding(egui::Rounding::same(10.0))
+                .inner_margin(egui::Margin::symmetric(14.0, 11.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(source.label())
+                                        .size(16.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(232, 236, 242)),
+                                );
+                                if active {
+                                    egui::Frame::none()
+                                        .fill(Color32::from_rgb(30, 48, 37))
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            GREEN.linear_multiply(0.5),
+                                        ))
+                                        .rounding(egui::Rounding::same(9.0))
+                                        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("• ativa")
+                                                    .size(10.5)
+                                                    .color(GREEN)
+                                                    .strong(),
+                                            );
+                                        });
+                                }
+                                if let Some((message, at)) = self.save_status.as_ref() {
+                                    if at.elapsed() < Duration::from_secs(6)
+                                        && message.contains(&source.name)
+                                    {
+                                        ui.label(
+                                            RichText::new(message).size(10.5).color(GREEN),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} • {}  —  {}",
+                                    source.connection(),
+                                    source.v4l2_path(),
+                                    if source.mode.trim().is_empty() {
+                                        "modo automático"
+                                    } else {
+                                        source.mode.as_str()
+                                    }
+                                ))
+                                .size(11.0)
+                                .color(MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Abrir").strong())
+                                        .fill(Color32::from_rgb(45, 62, 88))
+                                        .min_size(egui::vec2(74.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                open = Some(source.id);
+                            }
+                            if self.delete_confirm == Some(source.id) {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Confirmar remoção").strong(),
+                                        )
+                                        .fill(Color32::from_rgb(104, 43, 43))
+                                        .min_size(egui::vec2(150.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    remove = Some(source.id);
+                                }
+                                if ui.button("Cancelar").clicked() {
+                                    cancel = true;
+                                }
+                            } else if ui
+                                .add(
+                                    egui::Button::new("Remover")
+                                        .fill(Color32::from_rgb(72, 40, 40))
+                                        .min_size(egui::vec2(78.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                confirm = Some(source.id);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(id) = open {
+            self.open_source(id);
+        }
+        if let Some(id) = remove {
+            self.delete_source(id);
+        }
+        if let Some(id) = confirm {
+            self.delete_confirm = Some(id);
+        }
+        if cancel {
+            self.delete_confirm = None;
         }
     }
 
@@ -2052,7 +2994,7 @@ impl CamifyApp {
                     RunState::Reconnecting => ("• reconectando", ORANGE),
                     RunState::Starting => ("• iniciando", YELLOW),
                     RunState::Stopping => ("• parando", YELLOW),
-                    RunState::Resetting => ("• resetando v4l2", ORANGE),
+                    RunState::Resetting => ("• recriando fontes", ORANGE),
                     RunState::Stopped => ("• parado", MUTED),
                 };
                 ui.label(RichText::new(text).size(12.0).color(color));
@@ -2138,7 +3080,7 @@ impl CamifyApp {
             self.handshake.resolution.clone()
         };
         let sink = if self.handshake.sink.is_empty() {
-            self.v4l2.clone()
+            self.active_v4l2_path()
         } else {
             self.handshake.sink.clone()
         };
@@ -2316,26 +3258,28 @@ impl eframe::App for CamifyApp {
             )
             .show(ctx, |ui| self.header_ui(ui));
 
-        // O painel de configuração ocupa toda a altura restante; o log fica
-        // só na coluna da direita, para que os botões não fiquem escondidos.
-        egui::SidePanel::left("config")
-            .resizable(false)
-            .exact_width(360.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(Color32::from_rgb(20, 23, 29))
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
-            )
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.config_ui(ui));
-            });
+        if self.screen == Screen::Config {
+            // O painel de configuração ocupa toda a altura restante; o log
+            // fica na parte de baixo, para que os botões não fiquem escondidos.
+            egui::SidePanel::left("config")
+                .resizable(false)
+                .exact_width(360.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(20, 23, 29))
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.config_ui(ui));
+                });
+        }
 
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
-            .default_height(220.0)
-            .min_height(120.0)
+            .default_height(if self.screen == Screen::Config { 220.0 } else { 170.0 })
+            .min_height(100.0)
             .frame(
                 egui::Frame::none()
                     .fill(Color32::from_rgb(14, 16, 20))
@@ -2343,6 +3287,7 @@ impl eframe::App for CamifyApp {
             )
             .show(ctx, |ui| self.log_ui(ui));
 
+        let sources_screen = self.screen == Screen::Sources;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -2352,7 +3297,13 @@ impl eframe::App for CamifyApp {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| self.status_ui(ui));
+                    .show(ui, |ui| {
+                        if sources_screen {
+                            self.sources_ui(ui);
+                        } else {
+                            self.status_ui(ui);
+                        }
+                    });
             });
     }
 
@@ -2463,11 +3414,20 @@ mod tests {
 
     fn app_for_test() -> CamifyApp {
         let (tx, rx) = mpsc::channel();
-        CamifyApp {
+        let mut app = CamifyApp {
             ctx: egui::Context::default(),
             desktop_dir: std::env::temp_dir(),
             tx,
             rx,
+            store: SourceStore::default(),
+            store_path: std::env::temp_dir().join("camify-gui-test.conf"),
+            screen: Screen::Sources,
+            draft: None,
+            selected_id: None,
+            active_id: None,
+            source_name: String::new(),
+            delete_confirm: None,
+            save_status: None,
             transport: Transport::Usb,
             wifi_host: String::new(),
             wifi_probed_host: None,
@@ -2481,7 +3441,6 @@ mod tests {
             control_serial: None,
             probe_default_camera: None,
             probe_modes: Vec::new(),
-            v4l2: "/dev/video10".to_string(),
             camera: String::new(),
             mode: String::new(),
             decoder: "cpu".to_string(),
@@ -2504,7 +3463,15 @@ mod tests {
             modes: Vec::new(),
             log: Vec::new(),
             auto_scroll: true,
-        }
+        };
+        // Evita que o Drop do teste tente salvar em um arquivo compartilhado.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        app.store_path = std::env::temp_dir().join(format!(
+            "camify-gui-test-{}-{seq}.conf",
+            std::process::id()
+        ));
+        app
     }
 
     fn device(serial: &str) -> Device {
@@ -2690,5 +3657,116 @@ mod tests {
         ));
         assert!(!is_s_fmt_error("VIDIOC_S_FMT ok em /dev/video10"));
         assert!(!is_s_fmt_error("Invalid argument em outro ioctl"));
+    }
+
+    #[test]
+    fn criar_fonte_lembra_conexao_e_configuracoes() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A")];
+        app.selected_serial = Some("A".to_string());
+        app.new_source();
+        assert!(app.draft.is_some());
+        assert_eq!(app.screen, Screen::Config);
+
+        app.source_name = " Sala ".to_string();
+        app.camera = "1".to_string();
+        app.mode = "1280x720@30:h264".to_string();
+        app.decoder = "nvdec".to_string();
+        assert!(app.save_current_source(true));
+
+        assert!(app.draft.is_none());
+        assert_eq!(app.store.sources.len(), 1);
+        let source = &app.store.sources[0];
+        assert_eq!(source.name, "Sala");
+        assert_eq!(source.label(), "Camify (Sala)");
+        assert_eq!(source.serial.as_deref(), Some("A"));
+        assert_eq!(source.transport, Transport::Usb);
+        assert_eq!(source.camera, "1");
+        assert_eq!(source.mode, "1280x720@30:h264");
+        assert_eq!(source.decoder, "nvdec");
+        assert_eq!(source.video_nr, sources::FIRST_VIDEO_NR);
+        assert_eq!(app.selected_id, Some(source.id));
+
+        // Persistiu no disco e recarrega com os mesmos campos.
+        let loaded = sources::load(&app.store_path);
+        assert_eq!(loaded.sources.len(), 1);
+        assert_eq!(loaded.sources[0].label(), "Camify (Sala)");
+        assert_eq!(loaded.sources[0].decoder, "nvdec");
+    }
+
+    #[test]
+    fn cada_fonte_recebe_um_video_nr_automatico() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A"), device("B")];
+
+        app.selected_serial = Some("A".to_string());
+        app.new_source();
+        app.source_name = "Sala".to_string();
+        assert!(app.save_current_source(true));
+
+        app.back_to_sources();
+        app.selected_serial = Some("B".to_string());
+        app.new_source();
+        app.source_name = "Quarto".to_string();
+        assert!(app.save_current_source(true));
+
+        assert_eq!(app.store.sources.len(), 2);
+        let first = &app.store.sources[0];
+        let second = &app.store.sources[1];
+        assert_eq!(first.video_nr, 10);
+        assert_eq!(second.video_nr, 11);
+        assert_eq!(second.serial.as_deref(), Some("B"));
+        assert_eq!(
+            second.v4l2_path(),
+            format!("/dev/video{}", second.video_nr)
+        );
+    }
+
+    #[test]
+    fn nome_repetido_nao_cria_fonte() {
+        let mut app = app_for_test();
+        app.devices = vec![device("A"), device("B")];
+        app.selected_serial = Some("A".to_string());
+        app.new_source();
+        app.source_name = "Sala".to_string();
+        assert!(app.save_current_source(true));
+
+        app.back_to_sources();
+        app.selected_serial = Some("B".to_string());
+        app.new_source();
+        app.source_name = "sala".to_string();
+        assert!(!app.save_current_source(true));
+        assert_eq!(app.store.sources.len(), 1);
+        assert!(app.draft.is_some());
+    }
+
+    #[test]
+    fn abrir_fonte_carrega_os_campos_salvos() {
+        let mut app = app_for_test();
+        let source = Source {
+            id: app.store.allocate_id(),
+            name: "Quarto".to_string(),
+            transport: Transport::Wifi,
+            serial: None,
+            host: "192.168.0.42".to_string(),
+            camera: "1".to_string(),
+            mode: "640x480@30:raw".to_string(),
+            decoder: "nvdec".to_string(),
+            video_nr: 12,
+        };
+        let id = source.id;
+        app.store.sources.push(source);
+
+        app.open_source(id);
+
+        assert_eq!(app.screen, Screen::Config);
+        assert_eq!(app.selected_id, Some(id));
+        assert_eq!(app.source_name, "Quarto");
+        assert_eq!(app.transport, Transport::Wifi);
+        assert_eq!(app.wifi_host, "192.168.0.42");
+        assert_eq!(app.camera, "1");
+        assert_eq!(app.mode, "640x480@30:raw");
+        assert_eq!(app.decoder, "nvdec");
+        assert_eq!(app.active_v4l2_path(), "/dev/video12");
     }
 }

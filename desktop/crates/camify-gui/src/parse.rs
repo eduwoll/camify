@@ -355,6 +355,22 @@ pub fn parse_camera_modes_line(line: &str) -> Option<(String, Vec<String>)> {
     }
 }
 
+/// Faz o parsing de `dispositivo : SM-A576B (Android 17, sdk 37)` (probe).
+pub fn parse_device_name_line(line: &str) -> Option<String> {
+    let text = line.trim();
+    let rest = text.strip_prefix("dispositivo")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix(':')?.trim();
+    let model = rest.split_whitespace().next()?.trim();
+    if model.is_empty() {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
 /// Faz o parsing de `câmera : <id>[:rótulo]` (probe). Não confunde com a
 /// linha `câmeras : ...`.
 pub fn parse_default_camera_line(line: &str) -> Option<String> {
@@ -372,35 +388,9 @@ pub fn parse_default_camera_line(line: &str) -> Option<String> {
     }
 }
 
-/// Extrai o número de `/dev/videoN` (default 10).
-///
-/// Usado no comando de reset do v4l2loopback. Caminhos sem dígitos no final
-/// caem no valor padrão.
-pub fn video_nr_from_path(path: &str) -> u32 {
-    let digits: String = path
-        .trim()
-        .chars()
-        .rev()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    digits.parse().unwrap_or(10)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn video_nr() {
-        assert_eq!(video_nr_from_path("/dev/video10"), 10);
-        assert_eq!(video_nr_from_path("/dev/video0"), 0);
-        assert_eq!(video_nr_from_path("/dev/video42"), 42);
-        assert_eq!(video_nr_from_path("/dev/video"), 10);
-        assert_eq!(video_nr_from_path(""), 10);
-    }
 
     #[test]
     fn usb_devices() {
@@ -542,6 +532,16 @@ mod tests {
             &mut handshake,
         );
         assert_eq!(handshake.mode, "1920x1080@30:h264#ll10ms");
+    }
+
+    #[test]
+    fn dispositivo_do_probe() {
+        assert_eq!(
+            parse_device_name_line(" dispositivo : SM-A576B (Android 17, sdk 37)"),
+            Some("SM-A576B".to_string())
+        );
+        assert!(parse_device_name_line(" dispositivo : ").is_none());
+        assert!(parse_device_name_line(" câmera : 1").is_none());
     }
 
     #[test]
